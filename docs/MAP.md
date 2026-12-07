@@ -9,7 +9,7 @@ Este archivo es el plan y lo que cada sesión tomó. Las decisiones están en
 
 | # | Parte | Estado |
 | ---: | --- | --- |
-| 1 | Kinect nativo: webcam a esqueleto Kinect (ADR-003). [Diseño](superpowers/specs/2026-12-07-kinect-nativo-design.md), [plan](superpowers/plans/2026-12-07-kinect-nativo.md) | open |
+| 1 | Kinect nativo: webcam a esqueleto Kinect (ADR-003). [Diseño](superpowers/specs/2026-12-07-kinect-nativo-design.md), [plan](superpowers/plans/2026-12-07-kinect-nativo.md). Hecho: `crates/kinect` y el visor `kinect-view`. Medido 2026-12-07 sin nadie de pie frente a la cámara: 25-27 esqueletos/s y 51-52 ms (meta 30/s y <50 ms), pose en la GPU Intel; 0 cuadros en espera. Falta: llegar a 30/s, y probar con el usuario de pie los lados (punto cian en la mano izquierda) y la distancia (`FOCAL_PX` = 554, sin medir) | open |
 | 2 | Lector de XEX: descifrar, descomprimir, imagen PE, imports | open |
 | 3 | Encontrar funciones: límites (`.pdata`), librerías NUI/ST del XDK | open |
 | 4 | Recompilador PowerPC a x86-64 | open |

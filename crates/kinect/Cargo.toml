@@ -6,5 +6,6 @@ description = "Webcam to Xbox 360 Kinect skeleton frames (NUI_SKELETON_FRAME) fo
 publish = false
 
 [dependencies]
+minifb = "0.29.0"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31", "directml"] }
