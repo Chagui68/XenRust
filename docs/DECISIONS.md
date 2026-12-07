@@ -54,3 +54,37 @@ Decision: El código vive en esa carpeta, con su repositorio privado `Chagui68/X
 `main`. No entran archivos de juegos (ISO, XEX, recursos) ni código recompilado a partir de un juego.
 Consequences: Para probar hace falta el volcado propio del usuario. El código generado se guarda
 fuera del repositorio (`/generated/` está ignorado).
+
+## ADR-006: Primer juego, Just Dance 2015
+Status: accepted (2026-12-07)
+Context: Just Dance 2015 es donde más se nota el problema de la cámara, y su ejecutable ya está
+analizado (`ARCHITECTURE_AND_PORT_ANALYSIS.md` en Native-port\Just Dance 2015).
+Decision: XenRust apunta primero a Just Dance 2015. Kinect Sports viene después.
+Consequences: Las partes 2 a 9 se prueban primero con el ejecutable de Just Dance 2015.
+
+## ADR-007: El Kinect se reemplaza en las funciones de esqueleto del juego
+Status: accepted (2026-12-07)
+Context: El juego trae dentro de sí las librerías de Kinect del XDK (NUI, ST). Su rastreador
+convierte una imagen de profundidad en esqueletos. Una webcam no da profundidad real, y fabricarla
+para que el rastreador la vuelva a convertir agrega retraso y pierde esqueletos.
+Decision: XenRust reemplaza las funciones del juego que entregan el esqueleto
+(`NUI_SKELETON_FRAME`) por las del Kinect nativo. Imagen de profundidad y rastreador quedan afuera.
+Consequences: Hay que ubicar esas funciones en el ejecutable (parte 3). Lo que el juego pida de
+la imagen de profundidad o de color se responde aparte.
+
+## ADR-008: El Kinect nativo es solo para XenRust
+Status: accepted (2026-12-07)
+Context: Se ofreció conectarlo primero al Xenia actual para arreglar la cámara antes. El usuario
+eligió no hacerlo.
+Decision: El Kinect nativo se escribe solo para XenRust. No se conecta a Xenia ni al puente actual.
+Consequences: Just Dance 2015 sigue con el Xenia parcheado y el puente hasta que XenRust lo corra.
+El Kinect nativo se prueba sin el juego: esqueletos dibujados sobre la imagen, cuadros por segundo
+y retraso medidos.
+
+## ADR-009: La webcam de la laptop primero
+Status: accepted (2026-12-07)
+Context: El usuario juega por ahora con la webcam integrada de su laptop.
+Decision: El Kinect nativo usa la webcam de la laptop (la primera cámara del sistema). Elegir
+cualquier otra cámara se agrega después.
+Consequences: La apertura de la cámara queda en un solo lugar, para que elegir otra sea un cambio
+chico.

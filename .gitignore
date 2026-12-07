@@ -6,3 +6,5 @@
 /game/
 # Code recompiled from a game's executable is derived from the game: kept local only.
 /generated/
+# MediaPipe pose models (Apache 2.0), copied from the Just Dance 2015 project: too large for git.
+/models/
