@@ -73,3 +73,56 @@ impl Kinect {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn median(mut v: Vec<f32>) -> f32 {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    }
+
+    /// Needs the webcam: where each frame's time goes (camera interval, waiting plus JPEG
+    /// decode in read(), pose) on each pose backend.
+    /// `cargo test --release -p xenrust-kinect -- --ignored pipeline_timing --nocapture`
+    #[test]
+    #[ignore]
+    fn pipeline_timing() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut cam = Webcam::open(0).unwrap();
+        let start = Instant::now();
+        let mut ts = 0;
+        for backend in [
+            Backend::Auto,
+            Backend::DirectMl(Some(0)),
+            Backend::DirectMl(Some(1)),
+        ] {
+            let mut pose = PoseEstimator::new_with_backend(&models, 1, backend).unwrap();
+            let (mut interval, mut read, mut process, mut latency) =
+                (vec![], vec![], vec![], vec![]);
+            let mut last = None;
+            for _ in 0..120 {
+                let t0 = Instant::now();
+                let f = cam.read().unwrap();
+                let t1 = Instant::now();
+                ts = (f.arrived.duration_since(start).as_millis() as i64).max(ts + 1);
+                pose.process(&f.rgb, ts).unwrap();
+                let t2 = Instant::now();
+                if let Some(l) = last.replace(f.arrived) {
+                    interval.push(f.arrived.duration_since(l).as_secs_f32() * 1000.0);
+                }
+                read.push((t1 - t0).as_secs_f32() * 1000.0);
+                process.push((t2 - t1).as_secs_f32() * 1000.0);
+                latency.push((t2 - f.arrived).as_secs_f32() * 1000.0);
+            }
+            println!(
+                "{backend:?}: camera every {:.1} ms, read {:.1} ms, pose {:.1} ms, latency {:.1} ms",
+                median(interval),
+                median(read),
+                median(process),
+                median(latency)
+            );
+        }
+    }
+}

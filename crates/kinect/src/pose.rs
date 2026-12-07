@@ -371,8 +371,10 @@ fn associate(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// Try DirectML on the low-power / integrated GPU first so Xenia keeps both the CPU cores
-    /// and the discrete GPU; fall back to CPU if DirectML is unavailable.
+    /// Try DirectML on the high-performance (discrete) GPU first; fall back to CPU if DirectML
+    /// is unavailable. On the user's laptop the GTX 1650 takes ~18 ms per frame against ~35 ms
+    /// on the Intel GPU, which caps tracking under 30 per second.
+    /// shortcut: the game will use the same GPU once XenRust renders (part 6); measure then.
     Auto,
     /// DirectML on a specific DXGI adapter index (or MinimumPower if None).
     DirectMl(Option<i32>),
@@ -401,11 +403,13 @@ impl PoseEstimator {
                 .commit_from_file(path)
                 .map_err(|e| format!("{}: {e}", path.display()).into())
         };
-        let open_dml = |path: &Path, device_id: Option<i32>| -> Res<Session> {
-            let dml = match device_id {
-                Some(id) => ep::DirectML::default().with_device_id(id).build(),
-                None => ep::DirectML::default()
-                    .with_performance_preference(ep::directml::PerformancePreference::MinimumPower)
+        let open_dml = |path: &Path,
+                        device: Result<i32, ep::directml::PerformancePreference>|
+         -> Res<Session> {
+            let dml = match device {
+                Ok(id) => ep::DirectML::default().with_device_id(id).build(),
+                Err(preference) => ep::DirectML::default()
+                    .with_performance_preference(preference)
                     .build(),
             };
             Session::builder(env)?
@@ -426,11 +430,17 @@ impl PoseEstimator {
                 }
                 Backend::DirectMl(id) => {
                     *active = "DirectML";
-                    open_dml(&path, id)
+                    open_dml(
+                        &path,
+                        id.ok_or(ep::directml::PerformancePreference::MinimumPower),
+                    )
                 }
-                Backend::Auto => match open_dml(&path, None) {
+                Backend::Auto => match open_dml(
+                    &path,
+                    Err(ep::directml::PerformancePreference::HighPerformance),
+                ) {
                     Ok(s) => {
-                        *active = "DirectML(iGPU)";
+                        *active = "DirectML(fast GPU)";
                         Ok(s)
                     }
                     Err(e) => {
