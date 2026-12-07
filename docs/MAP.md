@@ -9,7 +9,7 @@ Este archivo es el plan y lo que cada sesión tomó. Las decisiones están en
 
 | # | Parte | Estado |
 | ---: | --- | --- |
-| 1 | Kinect nativo: webcam a esqueleto Kinect (ADR-003). [Diseño](superpowers/specs/2026-12-07-kinect-nativo-design.md) | open |
+| 1 | Kinect nativo: webcam a esqueleto Kinect (ADR-003). [Diseño](superpowers/specs/2026-12-07-kinect-nativo-design.md), [plan](superpowers/plans/2026-12-07-kinect-nativo.md) | open |
 | 2 | Lector de XEX: descifrar, descomprimir, imagen PE, imports | open |
 | 3 | Encontrar funciones: límites (`.pdata`), librerías NUI/ST del XDK | open |
 | 4 | Recompilador PowerPC a x86-64 | open |
