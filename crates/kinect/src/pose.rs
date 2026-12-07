@@ -1,0 +1,810 @@
+//! BlazePose on ONNX Runtime: a port of MediaPipe v1.3.0's PoseLandmarker graph in VIDEO
+//! mode, so the Rust bridge gets the landmarks the Python bridge got from `mediapipe`.
+//! Each step names the MediaPipe calculator it reproduces; the models are the ones inside
+//! `pose_landmarker_full.task`, converted by `tools/convert_pose_models.py` in the Just Dance
+//! 2015 project (Native-port\Just Dance 2015\models), whose bridge this file is copied from.
+
+use std::path::Path;
+use std::sync::OnceLock;
+
+use ort::environment::Environment;
+use ort::ep;
+use ort::session::Session;
+use ort::value::TensorRef;
+
+pub const WIDTH: usize = 640;
+pub const HEIGHT: usize = 480;
+
+/// One image landmark: x, y normalized to the frame, z relative depth, visibility 0..1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Landmark {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub visibility: f32,
+}
+
+/// One detected person: 33 image landmarks and 33 world landmarks (metres, origin mid-hip, y down).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pose {
+    pub image: [Landmark; 33],
+    pub world: [[f32; 3]; 33],
+}
+
+const IMG_W: f32 = WIDTH as f32;
+const IMG_H: f32 = HEIGHT as f32;
+const DET: usize = 224; // detector input
+const LM: usize = 256; // landmark model input
+const HM: usize = 64; // landmark heatmap size
+const NUM_BOXES: usize = 2254;
+const NUM_LANDMARKS: usize = 39; // 33 pose + 2 auxiliary (next-frame ROI) + 4 unused
+// PoseLandmarkerOptions of the Python bridge, and the graph default for suppression
+const MIN_DETECTION: f32 = 0.4;
+const MIN_PRESENCE: f32 = 0.4;
+const MIN_TRACKING: f32 = 0.4;
+const MIN_SUPPRESSION: f32 = 0.5;
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// NormalizedRect: centre and size relative to the frame, rotation in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub xc: f32,
+    pub yc: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rot: f32,
+}
+
+impl Rect {
+    /// (xmin, ymin, w, h), rotation ignored (AssociationNormRectCalculator::GetRectangle).
+    fn bbox(&self) -> [f32; 4] {
+        let half = |c: f32, s: f32| (f64::from(c) - f64::from(s) / 2.0) as f32;
+        [half(self.xc, self.w), half(self.yc, self.h), self.w, self.h]
+    }
+}
+
+/// Rectangle_f intersection over union, as NMS and the ROI association compute it.
+fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let (ax1, ay1, bx1, by1) = (a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]);
+    let empty = |r: [f32; 4]| r[2] < 0.0 || r[3] < 0.0;
+    if empty(a) || empty(b) || bx1 < a[0] || ax1 < b[0] || by1 < a[1] || ay1 < b[1] {
+        return 0.0;
+    }
+    let inter = (ax1.min(bx1) - a[0].max(b[0])) * (ay1.min(by1) - a[1].max(b[1]));
+    let union = a[2] * a[3] + b[2] * b[3] - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+fn normalize_radians(a: f32) -> f32 {
+    use std::f64::consts::PI;
+    let a = f64::from(a);
+    (a - 2.0 * PI * ((a + PI) / (2.0 * PI)).floor()) as f32
+}
+
+/// AlignmentPointsRectsCalculator (centre kp0, scale kp1, target 90 degrees) followed by
+/// RectTransformationCalculator (square_long, scale 1.25).
+fn align_rect(kp0: [f32; 2], kp1: [f32; 2]) -> Rect {
+    let (x0, y0) = (kp0[0] * IMG_W, kp0[1] * IMG_H);
+    let (x1, y1) = (kp1[0] * IMG_W, kp1[1] * IMG_H);
+    let size = (f64::from(((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()) * 2.0) as f32;
+    let target = (std::f64::consts::PI * 90.0 / 180.0) as f32;
+    let rot = normalize_radians(target - (-(y1 - y0)).atan2(x1 - x0));
+    let long = (size / IMG_W * IMG_W).max(size / IMG_H * IMG_H);
+    Rect {
+        xc: x0 / IMG_W,
+        yc: y0 / IMG_H,
+        w: long / IMG_W * 1.25,
+        h: long / IMG_H * 1.25,
+        rot,
+    }
+}
+
+fn pixel(rgb: &[u8], x: i64, y: i64, ch: usize, replicate: bool) -> f64 {
+    let (w, h) = (WIDTH as i64, HEIGHT as i64);
+    let (x, y) = if replicate {
+        (x.clamp(0, w - 1), y.clamp(0, h - 1))
+    } else if x < 0 || y < 0 || x >= w || y >= h {
+        return 0.0;
+    } else {
+        (x, y)
+    };
+    f64::from(rgb[(y as usize * WIDTH + x as usize) * 3 + ch])
+}
+
+/// ImageToTensorOpenCvConverter: corners of the rotated ROI (pixels: cx, cy, w, h, rad) ->
+/// warpPerspective INTER_LINEAR to size x size RGB u8 -> convertTo(scale, offset), as NCHW.
+fn warp(
+    rgb: &[u8],
+    roi: [f32; 5],
+    size: usize,
+    replicate: bool,
+    scale: f32,
+    offset: f32,
+) -> Vec<f32> {
+    let [cx, cy, w, h, rot] = roi;
+    // cv::RotatedRect::points; destination corners are p1 (0,0), p2 (size,0), p0 (0,size)
+    let ang = f64::from(rot * 180.0 / std::f32::consts::PI).to_radians();
+    let (b, a) = (ang.cos() as f32 * 0.5, ang.sin() as f32 * 0.5);
+    let p0 = [cx - a * h - b * w, cy + b * h - a * w];
+    let p1 = [cx + a * h - b * w, cy - b * h - a * w];
+    let p2 = [2.0 * cx - p0[0], 2.0 * cy - p0[1]];
+    let s = size as f64;
+    let du = [f64::from(p2[0] - p1[0]) / s, f64::from(p2[1] - p1[1]) / s];
+    let dv = [f64::from(p0[0] - p1[0]) / s, f64::from(p0[1] - p1[1]) / s];
+    let mut out = vec![0f32; 3 * size * size];
+    for v in 0..size {
+        for u in 0..size {
+            let sx = f64::from(p1[0]) + u as f64 * du[0] + v as f64 * dv[0];
+            let sy = f64::from(p1[1]) + u as f64 * du[1] + v as f64 * dv[1];
+            // OpenCV fixed point: source position in 1/32 px, 15-bit bilinear weights
+            let (xq, yq) = (
+                (sx * 32.0).round_ties_even() as i64,
+                (sy * 32.0).round_ties_even() as i64,
+            );
+            let (x0, y0, ax, ay) = (xq >> 5, yq >> 5, xq & 31, yq & 31);
+            for ch in 0..3 {
+                let p = |x, y| pixel(rgb, x, y, ch, replicate) as i64;
+                let val = p(x0, y0) * (32 - ax) * (32 - ay)
+                    + p(x0 + 1, y0) * ax * (32 - ay)
+                    + p(x0, y0 + 1) * (32 - ax) * ay
+                    + p(x0 + 1, y0 + 1) * ax * ay;
+                let val = ((val * 32 + (1 << 14)) >> 15).clamp(0, 255);
+                out[ch * size * size + v * size + u] = val as f32 * scale + offset;
+            }
+        }
+    }
+    out
+}
+
+/// LowPassFilter (mediapipe/util/filtering), float state like the original.
+#[derive(Clone, Copy, Default)]
+struct LowPass {
+    raw: f32,
+    stored: f32,
+    init: bool,
+}
+
+impl LowPass {
+    fn apply(&mut self, value: f32, alpha: f32) -> f32 {
+        let r = if self.init {
+            (f64::from(alpha * value) + (1.0 - f64::from(alpha)) * f64::from(self.stored)) as f32
+        } else {
+            self.init = true;
+            value
+        };
+        self.raw = value;
+        self.stored = r;
+        r
+    }
+}
+
+/// OneEuroFilter (mediapipe/util/filtering), timestamps in nanoseconds.
+#[derive(Clone, Copy)]
+struct OneEuro {
+    freq: f64,
+    min_cutoff: f64,
+    beta: f64,
+    x: LowPass,
+    dx: LowPass,
+    last_ns: i64,
+}
+
+impl OneEuro {
+    fn new(min_cutoff: f64, beta: f64) -> Self {
+        // frequency: proto default, only used when the stream starts at timestamp 0
+        OneEuro {
+            freq: 30.0,
+            min_cutoff,
+            beta,
+            x: LowPass::default(),
+            dx: LowPass::default(),
+            last_ns: -1,
+        }
+    }
+
+    fn alpha(&self, cutoff: f64) -> f32 {
+        let te = 1.0 / self.freq;
+        let tau = 1.0 / (2.0 * std::f64::consts::PI * cutoff);
+        (1.0 / (1.0 + tau / te)) as f32
+    }
+
+    fn apply(&mut self, ns: i64, value: f64, value_scale: f64) -> f64 {
+        if self.last_ns >= ns {
+            return value;
+        }
+        if self.last_ns != 0 && ns != 0 {
+            self.freq = 1.0 / ((ns - self.last_ns) as f64 * 1e-9);
+        }
+        self.last_ns = ns;
+        let dvalue = if self.x.init {
+            (value - f64::from(self.x.raw)) * value_scale * self.freq
+        } else {
+            0.0
+        };
+        let edvalue = self.dx.apply(dvalue as f32, self.alpha(1.0)); // derivate_cutoff 1.0
+        let cutoff = self.min_cutoff + self.beta * f64::from(edvalue).abs();
+        f64::from(self.x.apply(value as f32, self.alpha(cutoff)))
+    }
+}
+
+/// Per-person smoothing of the landmarker graph: visibility low-pass (alpha 0.1), One-Euro
+/// on image landmarks in pixels scaled by the ROI size, One-Euro on world landmarks.
+#[derive(Default)]
+struct Smoother {
+    vis: Vec<LowPass>,
+    img: Vec<[OneEuro; 3]>,
+    world: Vec<[OneEuro; 3]>,
+}
+
+impl Smoother {
+    fn apply(&mut self, p: &mut Pose, roi: Rect, ts_ms: i64) {
+        let ns = ts_ms * 1_000_000;
+        if self.img.is_empty() {
+            self.vis = vec![LowPass::default(); 33];
+            self.img = vec![[OneEuro::new(0.05, 80.0); 3]; 33];
+            self.world = vec![[OneEuro::new(0.1, 40.0); 3]; 33];
+        }
+        for (l, f) in p.image.iter_mut().zip(&mut self.vis) {
+            l.visibility = f.apply(l.visibility, 0.1);
+        }
+        let object_scale = (roi.w * IMG_W + roi.h * IMG_H) / 2.0;
+        if object_scale >= 1e-6 {
+            let vs = f64::from(1.0 / object_scale);
+            for (l, f) in p.image.iter_mut().zip(&mut self.img) {
+                l.x = f[0].apply(ns, f64::from(l.x * IMG_W), vs) as f32 / IMG_W;
+                l.y = f[1].apply(ns, f64::from(l.y * IMG_H), vs) as f32 / IMG_H;
+                l.z = f[2].apply(ns, f64::from(l.z * IMG_W), vs) as f32 / IMG_W;
+            }
+        }
+        // No scale ROI for world landmarks: GetObjectScale(LandmarkList), the mean x/y extent
+        let extent = |a: usize| {
+            let (lo, hi) = p.world.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| {
+                (lo.min(w[a]), hi.max(w[a]))
+            });
+            hi - lo
+        };
+        let object_scale = (extent(0) + extent(1)) / 2.0;
+        if object_scale >= 1e-6 {
+            let vs = f64::from(1.0 / object_scale);
+            for (w, f) in p.world.iter_mut().zip(&mut self.world) {
+                for (v, f) in w.iter_mut().zip(f) {
+                    *v = f.apply(ns, f64::from(*v), vs) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// RefineLandmarksFromHeatmapCalculator, kernel 7, min confidence 0.5; heatmap is NCHW.
+fn refine(heat: &[f32], i: usize, x: f32, y: f32) -> (f32, f32) {
+    let n = HM as i32;
+    let (col, row) = ((x * HM as f32) as i32, (y * HM as f32) as i32);
+    if col < 0 || col >= n || row < 0 || row >= n {
+        return (x, y);
+    }
+    let (mut sum, mut wc, mut wr, mut max) = (0f32, 0f32, 0f32, 0f32);
+    for r in (row - 3).max(0)..(row + 4).min(n) {
+        for c in (col - 3).max(0)..(col + 4).min(n) {
+            let conf = sigmoid(heat[i * HM * HM + r as usize * HM + c as usize]);
+            sum += conf;
+            max = max.max(conf);
+            wc += c as f32 * conf;
+            wr += r as f32 * conf;
+        }
+    }
+    if max >= 0.5 && sum > 0.0 {
+        (wc / HM as f32 / sum, wr / HM as f32 / sum)
+    } else {
+        (x, y)
+    }
+}
+
+struct Detection {
+    score: f32,
+    bbox: [f32; 4],
+    kp: [[f32; 2]; 4],
+}
+
+pub struct PoseEstimator {
+    detector: Session,
+    landmarker: Session,
+    anchors: Vec<[f32; 2]>,
+    num_poses: usize,
+    /// Next frame's ROI of each tracked person, with that person's smoothing.
+    prev: Vec<(Rect, Smoother)>,
+    smooth: bool,
+    frame: u64,
+}
+
+/// While someone is tracked, look for people only every this many frames (~3 times a second):
+/// the detector takes ~20 ms on the iGPU, which every frame would cost a third of the FPS.
+const DETECT_EVERY: u64 = 10;
+
+/// How much a person stands in the play area: big in the camera (near it) and central.
+fn play_score(r: &Rect) -> f32 {
+    r.w * (1.0 - 2.0 * (r.xc - 0.5).abs()).max(0.05)
+}
+
+fn overlaps(rois: &[(Rect, Smoother)], r: &Rect) -> bool {
+    rois.iter()
+        .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING) // NaN keeps the ROI, as in C++
+}
+
+/// AssociationNormRectCalculator, except that a tracked person keeps their ROI (MediaPipe lets a
+/// detection replace the tracked ROI it overlaps: with a free slot, a jumpier detector ROI every
+/// frame). A person nobody tracks takes a free slot or, standing clearly more in the play area,
+/// the slot of whoever stands least in it: a new player who steps in is read afresh (own ROI and
+/// smoothing) instead of the camera staying on someone who stepped aside.
+fn associate(
+    tracked: Vec<(Rect, Smoother)>,
+    det: Vec<Rect>,
+    num_poses: usize,
+) -> Vec<(Rect, Smoother)> {
+    let mut rois: Vec<(Rect, Smoother)> = Vec::new();
+    for (r, sm) in tracked {
+        if !overlaps(&rois, &r) {
+            rois.push((r, sm));
+        }
+    }
+    rois.truncate(num_poses);
+    for r in det {
+        if overlaps(&rois, &r) {
+            continue;
+        }
+        if rois.len() < num_poses {
+            rois.push((r, Smoother::default()));
+        } else if let Some(weakest) = rois
+            .iter_mut()
+            .min_by(|a, b| play_score(&a.0).total_cmp(&play_score(&b.0)))
+            && play_score(&r) > 1.3 * play_score(&weakest.0)
+        {
+            *weakest = (r, Smoother::default());
+        }
+    }
+    rois
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Try DirectML on the low-power / integrated GPU first so Xenia keeps both the CPU cores
+    /// and the discrete GPU; fall back to CPU if DirectML is unavailable.
+    Auto,
+    /// DirectML on a specific DXGI adapter index (or MinimumPower if None).
+    DirectMl(Option<i32>),
+    /// CPU execution provider with the given intra-op thread count.
+    Cpu(usize),
+}
+
+impl PoseEstimator {
+    /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` from `models` on CPU (2 threads).
+    #[allow(dead_code)]
+    pub fn new(models: &Path, num_poses: usize) -> Res<Self> {
+        Self::new_with_backend(models, num_poses, Backend::Cpu(2))
+    }
+
+    /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` using the chosen backend.
+    pub fn new_with_backend(models: &Path, num_poses: usize, backend: Backend) -> Res<Self> {
+        // ONNX Runtime allows one environment per process
+        static ENV: OnceLock<Environment> = OnceLock::new();
+        if ENV.get().is_none() {
+            let _ = ENV.set(ort::init().with_name("webcam-kinect-bridge").build()?);
+        }
+        let env = ENV.get().expect("set above");
+        let open_cpu = |path: &Path, threads: usize| -> Res<Session> {
+            Session::builder(env)?
+                .with_intra_threads(threads)?
+                .commit_from_file(path)
+                .map_err(|e| format!("{}: {e}", path.display()).into())
+        };
+        let open_dml = |path: &Path, device_id: Option<i32>| -> Res<Session> {
+            let dml = match device_id {
+                Some(id) => ep::DirectML::default().with_device_id(id).build(),
+                None => ep::DirectML::default()
+                    .with_performance_preference(ep::directml::PerformancePreference::MinimumPower)
+                    .build(),
+            };
+            Session::builder(env)?
+                .with_memory_pattern(false)?
+                .with_parallel_execution(false)?
+                .with_intra_threads(1)?
+                .with_execution_providers([dml])?
+                .commit_from_file(path)
+                .map_err(|e| format!("{}: {e}", path.display()).into())
+        };
+        let mut active_backend = "CPU";
+        let open = |file: &str, active: &mut &str| -> Res<Session> {
+            let path = models.join(file);
+            match backend {
+                Backend::Cpu(threads) => {
+                    *active = "CPU";
+                    open_cpu(&path, threads)
+                }
+                Backend::DirectMl(id) => {
+                    *active = "DirectML";
+                    open_dml(&path, id)
+                }
+                Backend::Auto => match open_dml(&path, None) {
+                    Ok(s) => {
+                        *active = "DirectML(iGPU)";
+                        Ok(s)
+                    }
+                    Err(e) => {
+                        eprintln!("DirectML unavailable ({e}), falling back to CPU (1 thread)");
+                        *active = "CPU(fallback)";
+                        open_cpu(&path, 1)
+                    }
+                },
+            }
+        };
+        // SsdAnchorsCalculator: strides 8,16,32,32,32 at 224 px, 2 fixed-size anchors per layer
+        let mut anchors = Vec::with_capacity(NUM_BOXES);
+        for (stride, per_cell) in [(8, 2), (16, 2), (32, 6)] {
+            let n = DET.div_ceil(stride);
+            for y in 0..n {
+                for x in 0..n {
+                    for _ in 0..per_cell {
+                        anchors.push([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                    }
+                }
+            }
+        }
+        let detector = open("pose_detector.onnx", &mut active_backend)?;
+        let landmarker = open("pose_landmarks_detector.onnx", &mut active_backend)?;
+        println!("PoseEstimator backend: {active_backend}");
+        Ok(PoseEstimator {
+            detector,
+            landmarker,
+            anchors,
+            num_poses,
+            prev: Vec::new(),
+            // MediaPipe smooths only a single pose; each tracked person here keeps their own
+            // smoothing, or a second player's avatar shakes.
+            smooth: true,
+            frame: 0,
+        })
+    }
+
+    /// PoseDetectorGraph: whole frame -> expanded pose ROIs, best detection first.
+    fn detect(&mut self, rgb: &[u8]) -> Res<Vec<Rect>> {
+        // PadRoi keep_aspect_ratio: 640x480 letterboxed into a 640x640 square, BORDER_ZERO, range [-1, 1]
+        let pad = (1.0 - (IMG_H / IMG_W) / 1.0) / 2.0;
+        let tensor = warp(
+            rgb,
+            [IMG_W / 2.0, IMG_H / 2.0, IMG_W, IMG_W, 0.0],
+            DET,
+            false,
+            2.0 / 255.0,
+            -1.0,
+        );
+        let out = self.detector.run(ort::inputs![TensorRef::from_array_view((
+            [1usize, 3, DET, DET],
+            &*tensor
+        ))?])?;
+        let (_, boxes) = out["Identity"].try_extract_tensor::<f32>()?;
+        let (_, scores) = out["Identity_1"].try_extract_tensor::<f32>()?;
+
+        // TensorsToDetectionsCalculator: XYWH boxes and 4 keypoints scaled by 224, sigmoid score
+        let mut dets = Vec::new();
+        for (i, (r, &[ax, ay])) in boxes
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .zip(&self.anchors)
+            .enumerate()
+        {
+            let score = sigmoid(scores[i].clamp(-100.0, 100.0));
+            if score < MIN_DETECTION {
+                continue;
+            }
+            let (xc, yc, w, h) = (
+                r[0] / 224.0 + ax,
+                r[1] / 224.0 + ay,
+                r[2] / 224.0,
+                r[3] / 224.0,
+            );
+            let (xmin, ymin) = (xc - w / 2.0, yc - h / 2.0);
+            let (bw, bh) = (xc + w / 2.0 - xmin, yc + h / 2.0 - ymin);
+            if !(bw >= 0.0 && bh >= 0.0) {
+                continue;
+            }
+            let kp =
+                std::array::from_fn(|k| [r[4 + 2 * k] / 224.0 + ax, r[5 + 2 * k] / 224.0 + ay]);
+            dets.push(Detection {
+                score,
+                bbox: [xmin, ymin, bw, bh],
+                kp,
+            });
+        }
+
+        // NonMaxSuppressionCalculator: WEIGHTED, intersection over union
+        let mut order: Vec<usize> = (0..dets.len()).collect();
+        order.sort_by(|&a, &b| dets[b].score.total_cmp(&dets[a].score));
+        let mut rects = Vec::new();
+        while let Some(&top) = order.first() {
+            let (cand, rest): (Vec<usize>, Vec<usize>) = order
+                .iter()
+                .partition(|&&i| iou(dets[i].bbox, dets[top].bbox) > MIN_SUPPRESSION);
+            let mut kp = dets[top].kp;
+            if !cand.is_empty() {
+                let total: f32 = cand.iter().map(|&i| dets[i].score).sum();
+                for (k, p) in kp.iter_mut().enumerate() {
+                    for (a, v) in p.iter_mut().enumerate() {
+                        *v = cand
+                            .iter()
+                            .map(|&i| dets[i].kp[k][a] * dets[i].score)
+                            .sum::<f32>()
+                            / total;
+                    }
+                }
+            }
+            // DetectionLetterboxRemovalCalculator, then the ROI from keypoints 0 and 1
+            let unpad = |p: [f32; 2]| [p[0], (p[1] - pad) / (1.0 - 2.0 * pad)];
+            rects.push(align_rect(unpad(kp[0]), unpad(kp[1])));
+            if rest.len() == order.len() {
+                break;
+            }
+            order = rest;
+        }
+        Ok(rects)
+    }
+
+    /// PoseLandmarksDetectorGraph for one ROI: the pose and next frame's ROI, or None when
+    /// the presence score is not above the threshold.
+    #[expect(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "NaN must fail the checks, as with C++ `>`"
+    )]
+    fn landmarks(&mut self, rgb: &[u8], roi: Rect) -> Res<Option<(Pose, Rect)>> {
+        if !(roi.w > 0.0 && roi.h > 0.0) {
+            return Ok(None); // ValidateRoi would reject it
+        }
+        // ImageToTensor: rotated ROI, no letterbox, BORDER_REPLICATE, range [0, 1]
+        let px = [
+            roi.xc * IMG_W,
+            roi.yc * IMG_H,
+            roi.w * IMG_W,
+            roi.h * IMG_H,
+            roi.rot,
+        ];
+        let tensor = warp(rgb, px, LM, true, 1.0 / 255.0, 0.0);
+        let out = self
+            .landmarker
+            .run(ort::inputs![TensorRef::from_array_view((
+                [1usize, 3, LM, LM],
+                &*tensor
+            ))?])?;
+        let (_, presence) = out["Identity_1"].try_extract_tensor::<f32>()?;
+        if !(presence[0] > MIN_PRESENCE) {
+            return Ok(None);
+        }
+        let (_, raw) = out["Identity"].try_extract_tensor::<f32>()?;
+        let (_, heat) = out["Identity_3"].try_extract_tensor::<f32>()?;
+        let (_, world_raw) = out["Identity_4"].try_extract_tensor::<f32>()?;
+
+        // TensorsToLandmarks (sigmoid visibility) + heatmap refinement, ROI-relative
+        let lms: [[f32; 4]; NUM_LANDMARKS] = std::array::from_fn(|i| {
+            let r = &raw[i * 5..i * 5 + 5];
+            let (x, y) = refine(heat, i, r[0] / LM as f32, r[1] / LM as f32);
+            [x, y, r[2] / LM as f32, sigmoid(r[3])]
+        });
+        // LandmarkProjectionCalculator (NORM_RECT only) and WorldLandmarkProjectionCalculator
+        let (sin, cos) = roi.rot.sin_cos();
+        let project = |l: [f32; 4]| {
+            let (x, y) = (l[0] - 0.5, l[1] - 0.5);
+            Landmark {
+                x: (cos * x - sin * y) * roi.w + roi.xc,
+                y: (sin * x + cos * y) * roi.h + roi.yc,
+                z: l[2] * roi.w,
+                visibility: l[3],
+            }
+        };
+        let pose = Pose {
+            image: std::array::from_fn(|i| project(lms[i])),
+            world: std::array::from_fn(|i| {
+                let w = &world_raw[i * 3..i * 3 + 3];
+                [cos * w[0] - sin * w[1], sin * w[0] + cos * w[1], w[2]]
+            }),
+        };
+        // Auxiliary landmarks 33/34 -> LandmarksToDetection -> next frame's ROI
+        let (a0, a1) = (project(lms[33]), project(lms[34]));
+        Ok(Some((pose, align_rect([a0.x, a0.y], [a1.x, a1.y]))))
+    }
+
+    /// PoseLandmarkerGraph in stream mode for one 640x480 RGB frame at `ts_ms`
+    /// (strictly increasing, like `detect_for_video`).
+    pub fn process(&mut self, rgb: &[u8], ts_ms: i64) -> Res<Vec<Pose>> {
+        // The detector runs while nobody is tracked, and every DETECT_EVERY frames to find
+        // people who step in (even with every slot taken).
+        self.frame += 1;
+        let det = if self.prev.is_empty() || self.frame.is_multiple_of(DETECT_EVERY) {
+            self.detect(rgb)?
+        } else {
+            Vec::new()
+        };
+        let rois = associate(std::mem::take(&mut self.prev), det, self.num_poses);
+        let mut poses = Vec::new();
+        for (roi, mut sm) in rois {
+            // A person the landmarker loses drops their smoothing with their ROI.
+            if let Some((mut pose, n)) = self.landmarks(rgb, roi)? {
+                if self.smooth {
+                    sm.apply(&mut pose, n, ts_ms);
+                }
+                poses.push(pose);
+                self.prev.push((n, sm));
+            }
+        }
+        Ok(poses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Max |rust - mediapipe| over a recording: (poses, image xy, world xyz, visibility),
+    /// counting only landmarks MediaPipe sees (visibility > 0.5) for the coordinates.
+    fn compare(golden: &Path, file: &str, still: bool) -> Option<(usize, f32, f32, f32)> {
+        let text = std::fs::read_to_string(golden.join(file)).ok()?;
+        let frames = std::fs::read(golden.join("frames.rgb")).unwrap();
+        let mut lines = text.lines();
+        let players: usize = lines
+            .next()
+            .unwrap()
+            .strip_prefix("players ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut est = PoseEstimator::new(&models, players).unwrap();
+        if still {
+            est.smooth = false; // IMAGE mode: no smoothing, detector on every frame
+        }
+        let (mut n, mut d_xy, mut d_world, mut d_vis) = (0, 0f32, 0f32, 0f32);
+        for (line, rgb) in lines.zip(frames.as_chunks::<{ WIDTH * HEIGHT * 3 }>().0) {
+            let v: Vec<f64> = line.split(' ').map(|s| s.parse().unwrap()).collect();
+            if still {
+                est.prev.clear();
+            }
+            let poses = est.process(rgb, v[0] as i64).unwrap();
+            assert_eq!(
+                poses.len(),
+                v[1] as usize,
+                "{file}: pose count at ts {}",
+                v[0]
+            );
+            for (p, g) in poses.iter().zip(v[2..].as_chunks::<{ 33 * 7 }>().0) {
+                for i in 0..33 {
+                    let (l, gi, gw) = (
+                        p.image[i],
+                        &g[i * 4..i * 4 + 4],
+                        &g[132 + i * 3..135 + i * 3],
+                    );
+                    d_vis = d_vis.max((l.visibility - gi[3] as f32).abs());
+                    if gi[3] > 0.5 {
+                        d_xy = d_xy
+                            .max((l.x - gi[0] as f32).abs())
+                            .max((l.y - gi[1] as f32).abs());
+                        for a in 0..3 {
+                            d_world = d_world.max((p.world[i][a] - gw[a] as f32).abs());
+                        }
+                    }
+                }
+                n += 1;
+            }
+        }
+        eprintln!(
+            "{file}: {n} poses, max diff on visible landmarks: image xy {d_xy:.5}, world {d_world:.5}; visibility {d_vis:.5}"
+        );
+        Some((n, d_xy, d_world, d_vis))
+    }
+
+    #[test]
+    fn a_new_player_in_the_play_area_takes_over() {
+        let r = |xc: f32, w: f32| Rect {
+            xc,
+            yc: 0.5,
+            w,
+            h: w * IMG_W / IMG_H,
+            rot: 0.0,
+        };
+        // A smoother that has run: the person it belongs to was tracked before.
+        let old = |xc: f32, w: f32| {
+            (
+                r(xc, w),
+                Smoother {
+                    vis: vec![LowPass::default(); 33],
+                    ..Default::default()
+                },
+            )
+        };
+        let got = |out: Vec<(Rect, Smoother)>| -> Vec<(f32, bool)> {
+            out.iter().map(|(r, s)| (r.xc, !s.vis.is_empty())).collect()
+        };
+        // One slot. The old player stepped aside, a new one is in the middle: read the new one.
+        assert_eq!(
+            got(associate(vec![old(0.85, 0.5)], vec![r(0.5, 0.5)], 1)),
+            [(0.5, false)]
+        );
+        // The player stays in the middle; someone at the side does not take over.
+        assert_eq!(
+            got(associate(vec![old(0.5, 0.5)], vec![r(0.85, 0.5)], 1)),
+            [(0.5, true)]
+        );
+        // The detector sees the tracked player again: keep their ROI and smoothing.
+        assert_eq!(
+            got(associate(vec![old(0.5, 0.5)], vec![r(0.52, 0.5)], 1)),
+            [(0.5, true)]
+        );
+        // Two slots: the second person is added.
+        assert_eq!(
+            got(associate(vec![old(0.5, 0.4)], vec![r(0.85, 0.4)], 2)),
+            [(0.5, true), (0.85, false)]
+        );
+        // Two slots taken by the player and someone at the edge: a new player near the middle
+        // replaces the one at the edge.
+        assert_eq!(
+            got(associate(
+                vec![old(0.5, 0.4), old(0.1, 0.3)],
+                vec![r(0.8, 0.4)],
+                2
+            )),
+            [(0.5, true), (0.8, false)]
+        );
+    }
+
+    /// Cost per frame of tracking 2 people vs 1 on the recording, with the runtime backend:
+    /// `cargo test --release -- --ignored --nocapture time_players`.
+    #[test]
+    #[ignore]
+    fn time_players() {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pose_golden");
+        let Ok(frames) = std::fs::read(golden.join("frames.rgb")) else {
+            return;
+        };
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let frames = frames.as_chunks::<{ WIDTH * HEIGHT * 3 }>().0;
+        for players in [1, 2] {
+            let mut est = PoseEstimator::new_with_backend(&models, players, Backend::Auto).unwrap();
+            est.process(&frames[0], 0).unwrap(); // warm-up
+            let t = std::time::Instant::now();
+            for (i, rgb) in frames.iter().enumerate().skip(1) {
+                est.process(rgb, i as i64 * 33).unwrap();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / (frames.len() - 1) as f64;
+            eprintln!("{players} player(s): {ms:.1} ms/frame");
+        }
+    }
+
+    /// Against MediaPipe Python on frames recorded by `tools/record_pose_golden.py`. Webcam
+    /// recordings show the user, so they stay local (gitignored); without a recording the
+    /// test only checks that the models load.
+    #[test]
+    fn matches_mediapipe_on_recorded_frames() {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pose_golden");
+        let Some(video) = compare(&golden, "mediapipe.txt", false) else {
+            PoseEstimator::new(&golden.join("../../../../models"), 1).expect("models load");
+            eprintln!("no recording: run tools/record_pose_golden.py for the full check");
+            return;
+        };
+        let (n, d_xy, d_world, d_vis) =
+            compare(&golden, "mediapipe_image.txt", true).expect("IMAGE-mode recording");
+        assert!(n > 0, "the recording has no person in it");
+        assert!(
+            d_xy < 0.01 && d_world < 0.01 && d_vis < 0.05,
+            "IMAGE mode differs from MediaPipe"
+        );
+        // VIDEO mode crops each frame around the previous frame's landmarks, which amplifies
+        // ONNX-vs-TFLite rounding (a 0.1 px ROI shift moves landmarks up to 0.04 within two
+        // tracked frames), so only a gross divergence there is a bug.
+        let (_, d_xy, d_world, d_vis) = video;
+        assert!(
+            d_xy < 0.1 && d_world < 0.15 && d_vis < 0.2,
+            "VIDEO mode diverges from MediaPipe"
+        );
+    }
+}

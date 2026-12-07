@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/kinect"]
+resolver = "3"

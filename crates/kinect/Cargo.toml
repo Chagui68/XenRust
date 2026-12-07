@@ -1,0 +1,10 @@
+[package]
+name = "xenrust-kinect"
+version = "0.1.0"
+edition = "2024"
+description = "Webcam to Xbox 360 Kinect skeleton frames (NUI_SKELETON_FRAME) for XenRust"
+publish = false
+
+[dependencies]
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31", "directml"] }

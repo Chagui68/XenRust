@@ -8,3 +8,5 @@
 /generated/
 # MediaPipe pose models (Apache 2.0), copied from the Just Dance 2015 project: too large for git.
 /models/
+# Webcam recordings for the pose comparison test show the user: they stay local.
+/crates/kinect/tests/pose_golden/
