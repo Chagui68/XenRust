@@ -88,3 +88,34 @@ Decision: El Kinect nativo usa la webcam de la laptop (la primera cámara del si
 cualquier otra cámara se agrega después.
 Consequences: La apertura de la cámara queda en un solo lugar, para que elegir otra sea un cambio
 chico.
+
+## ADR-010: El recompilador genera código con Cranelift, a un archivo objeto
+Status: accepted (2026-12-07)
+Context: Q7. Just Dance 2015 tiene 12 MiB de código PowerPC. Generar código Rust para rustc tardaría
+horas en compilar. Generar C (como XenonRecomp) obliga a tener clang instalado. Cranelift es Rust
+puro, compila rápido y escribe archivos objeto (`cranelift-object`).
+Decision: Cada función PowerPC se traduce a IR de Cranelift y se compila antes de jugar a un archivo
+objeto en `/generated/` (fuera de git), que se enlaza con el runtime de XenRust. No hay JIT (ADR-001):
+una función que aparece en tiempo de juego sin traducir detiene el juego con su dirección, y se
+agrega a la lista de funciones del juego.
+Consequences: Sin toolchain de C. El código generado no se puede leer como texto; se prueba
+comparando cada instrucción traducida contra un intérprete de referencia en los tests.
+
+## ADR-011: Gráficos con wgpu
+Status: accepted (2026-12-07)
+Context: Q8. La GPU Xenos se reemplaza por la de la PC. wgpu es Rust puro, actual, y corre sobre
+D3D12 y Vulkan, lo que deja abierto Linux más adelante (ADR-004).
+Decision: La GPU nativa usa wgpu. Los shaders de Xenos se traducen a WGSL, que wgpu valida con naga.
+Consequences: Si a wgpu le falta algo que Xenos necesita (formatos, memexport), se resuelve en
+shaders de cómputo o se cambia esta decisión con un ADR nuevo.
+
+## ADR-012: Loop autónomo hasta terminar el port
+Status: accepted (2026-12-07)
+Context: El usuario pidió un loop que no pare hasta terminar el port completo y aceptó de antemano
+todo el plan ("te acepto el plan completo sin importar que").
+Decision: Cada iteración sigue `docs/LOOP.md`: toma el próximo paso abierto, lo diseña (ADR si hay
+una elección), lo implementa con tests primero, hace commit y push a `main`. Las decisiones se
+toman sin preguntar y quedan en este archivo. Lo que necesita al usuario (jugar, probar la cámara)
+va a la lista "Necesita al usuario" y el loop sigue con otro paso.
+Consequences: El usuario revisa las decisiones después, en este archivo. Un diseño de cada paso
+cabe en `LOOP.md` en lugar de un documento aparte.

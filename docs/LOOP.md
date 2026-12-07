@@ -1,0 +1,56 @@
+# Loop del port (ADR-012)
+
+Meta: Just Dance 2015 corriendo nativo en Windows con la webcam como Kinect.
+
+## Protocolo de cada iteración
+
+1. Leer este archivo y `MAP.md`. Tomar el primer paso `open` de la lista.
+2. Diseñarlo en pocas líneas bajo el paso. Si hay una elección real, un ADR en `DECISIONS.md`.
+3. Tests primero, después el código. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+   y `cargo test` limpios.
+4. Commit y push a `main`. Marcar el paso `done` con lo medido, o dejar anotado qué falta.
+5. Lo que necesita al usuario va a "Necesita al usuario" y se sigue con otro paso.
+
+Reglas fijas: nunca entran al repo archivos del juego ni código recompilado del juego (ADR-005).
+Los tests que leen el juego se saltean solos si no encuentran los archivos. Ruta del juego en esta
+PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_XEX` para otra).
+
+## Pasos
+
+| Paso | Qué | Estado |
+| --- | --- | --- |
+| 1 | Kinect nativo (`crates/kinect`) | done, salvo la prueba del usuario |
+| 2.1 | XEX: cabecera, cabeceras opcionales, info de seguridad | open |
+| 2.2 | XEX: descifrado AES y compresión básica a imagen PE, igual a `out/default_pe.bin` | open |
+| 2.3 | XEX: secciones PE e imports (bibliotecas, ordinales, direcciones de thunks) | open |
+| 8.1 | Disco: leer archivos del ISO (XDVDFS) | open |
+| 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | open |
+| 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | open |
+| 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | open |
+| 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | open |
+| 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | open |
+| 4.3 | Traducción: punto flotante y VMX128 | open |
+| 4.4 | Traducción: llamadas directas, indirectas, switch e imports | open |
+| 4.5 | Objeto del juego entero y enlace con el runtime | open |
+| 5.1 | Kernel: memoria, hilos, sincronización, TLS | open |
+| 5.2 | Kernel: archivos sobre el ISO | open |
+| 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | open |
+| 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | open |
+| 6.1 | GPU: ring buffer y paquetes PM4 | open |
+| 6.2 | GPU: shaders Xenos a WGSL | open |
+| 6.3 | GPU: texturas, EDRAM y resolves | open |
+| 6.4 | GPU: dibujo con wgpu, primera imagen del juego | open |
+| 7.1 | Audio: XMA y XAudio2 | open |
+| 7.2 | Video de las canciones | open |
+| 9.1 | Controles: XInput | open |
+| 10 | Just Dance 2015 jugable con el Kinect nativo | open |
+
+## Necesita al usuario
+
+- Paso 1: con buena luz y de pie a 2 m, correr `target\release\kinect-view.exe` desde la carpeta de
+  XenRust. Debe marcar unos 30 esqueletos/s, el punto cian debe seguir la mano izquierda y debe
+  decir "cadera a ~2.0 m".
+
+## Registro
+
+- 2026-12-07: loop iniciado. Decididos Q7 (ADR-010, Cranelift) y Q8 (ADR-011, wgpu).

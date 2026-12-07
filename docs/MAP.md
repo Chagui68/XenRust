@@ -21,10 +21,9 @@ Este archivo es el plan y lo que cada sesión tomó. Las decisiones están en
 
 ## Preguntas abiertas
 
-- Q7: cómo genera código el recompilador. Se decide al empezar la parte 4.
-- Q8: API gráfica. Se decide al empezar la parte 6.
+Ninguna. Cerradas: Q5 (ADR-006), Q6 (ADR-007), Q7 (ADR-010), Q8 (ADR-011), Q9 (ADR-008).
 
-Cerradas: Q5 (ADR-006), Q6 (ADR-007), Q9 (ADR-008).
+El trabajo avanza en loop (ADR-012): los pasos y su estado están en [LOOP.md](LOOP.md).
 
 ## Fuera de alcance por ahora
 
