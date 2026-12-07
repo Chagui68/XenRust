@@ -1,0 +1,90 @@
+//! Frame to frame: which tracking id the player has, and where the floor is.
+
+use crate::frame::{SkeletonFrame, joint};
+use crate::joints::skeleton_from_pose;
+use crate::pose::Pose;
+
+/// Gravity normal written in every frame. Not confirmed against the game yet (part 3).
+pub const GRAVITY: [f32; 4] = [0.0, -1.0, 0.0, 0.0];
+/// Time constant of the floor height smoothing, in seconds.
+pub const FLOOR_TAU_S: f32 = 1.0;
+
+#[derive(Default)]
+pub struct Tracker {
+    /// Id of the player in view; None once a frame has nobody.
+    tracking_id: Option<u32>,
+    last_id: u32,
+    /// Floor height below the camera (plane d), once someone was seen.
+    floor_d: Option<f32>,
+}
+
+impl Tracker {
+    /// The skeleton frame for these poses, `dt_s` seconds after the previous one.
+    pub fn frame(&mut self, poses: &[Pose], dt_s: f32) -> SkeletonFrame {
+        let mut f = SkeletonFrame {
+            gravity: GRAVITY,
+            ..Default::default()
+        };
+        // shortcut: only poses[0], in slot 0; with 2 players, one slot and id per person.
+        if let Some(p) = poses.first() {
+            let mut s = skeleton_from_pose(p);
+            s.tracking_id = *self.tracking_id.get_or_insert_with(|| {
+                self.last_id += 1;
+                self.last_id
+            });
+            let target = -s.joints[joint::FOOT_L][1].min(s.joints[joint::FOOT_R][1]);
+            let d = self.floor_d.get_or_insert(target);
+            *d += (target - *d) * (dt_s / FLOOR_TAU_S).min(1.0);
+            f.skeletons[0] = s;
+        } else {
+            self.tracking_id = None;
+        }
+        if let Some(d) = self.floor_d {
+            f.floor = [0.0, 1.0, 0.0, d];
+        }
+        f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joints::synthetic;
+
+    #[test]
+    fn nobody_gives_empty_slots_and_keeps_floor() {
+        let mut t = Tracker::default();
+        let f = t.frame(&[], 0.033);
+        assert!(f.skeletons.iter().all(|s| s.state == 0));
+        assert_eq!((f.floor, f.gravity), ([0.0; 4], GRAVITY));
+        let seen = t.frame(&[synthetic(2.5, 0.0)], 0.033).floor;
+        assert!((seen[3] - 0.85).abs() < 0.01);
+        assert_eq!(t.frame(&[], 0.033).floor, seen);
+    }
+
+    #[test]
+    fn id_holds_while_seen_and_changes_after_leaving() {
+        let mut t = Tracker::default();
+        let p = [synthetic(2.5, 0.0)];
+        let a = t.frame(&p, 0.033).skeletons[0].tracking_id;
+        assert_eq!(t.frame(&p, 0.033).skeletons[0].tracking_id, a);
+        t.frame(&[], 0.033);
+        let b = t.frame(&p, 0.033).skeletons[0].tracking_id;
+        assert!(a != 0 && b != 0 && b != a);
+    }
+
+    #[test]
+    fn floor_moves_smoothly() {
+        let mut t = Tracker::default();
+        t.frame(&[synthetic(2.5, 0.0)], 0.033);
+        let mut lower = synthetic(2.5, 0.0);
+        for w in &mut lower.world {
+            w[1] += 0.1;
+        }
+        let d = t.frame(&[lower], 0.1).floor[3];
+        assert!(
+            (d - (0.85 + 0.1 * 0.1)).abs() < 0.005,
+            "a tenth of the way in 0.1 s"
+        );
+    }
+}
