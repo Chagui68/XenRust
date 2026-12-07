@@ -8,12 +8,16 @@ use crate::pose::Pose;
 pub const GRAVITY: [f32; 4] = [0.0, -1.0, 0.0, 0.0];
 /// Time constant of the floor height smoothing, in seconds.
 pub const FLOOR_TAU_S: f32 = 1.0;
+/// How long nobody must be seen before the player's tracking id is released. Pose tracking
+/// drops a frame or two on fast moves; the game must not see a new player for that.
+pub const LOST_AFTER_S: f32 = 0.5;
 
 #[derive(Default)]
 pub struct Tracker {
-    /// Id of the player in view; None once a frame has nobody.
+    /// Id of the player in view; None once nobody was seen for LOST_AFTER_S.
     tracking_id: Option<u32>,
     last_id: u32,
+    missing_s: f32,
     /// Floor height below the camera (plane d), once someone was seen.
     floor_d: Option<f32>,
 }
@@ -27,6 +31,7 @@ impl Tracker {
         };
         // shortcut: only poses[0], in slot 0; with 2 players, one slot and id per person.
         if let Some(p) = poses.first() {
+            self.missing_s = 0.0;
             let mut s = skeleton_from_pose(p);
             s.tracking_id = *self.tracking_id.get_or_insert_with(|| {
                 self.last_id += 1;
@@ -37,7 +42,10 @@ impl Tracker {
             *d += (target - *d) * (dt_s / FLOOR_TAU_S).min(1.0);
             f.skeletons[0] = s;
         } else {
-            self.tracking_id = None;
+            self.missing_s += dt_s;
+            if self.missing_s > LOST_AFTER_S {
+                self.tracking_id = None;
+            }
         }
         if let Some(d) = self.floor_d {
             f.floor = [0.0, 1.0, 0.0, d];
@@ -68,9 +76,22 @@ mod tests {
         let p = [synthetic(2.5, 0.0)];
         let a = t.frame(&p, 0.033).skeletons[0].tracking_id;
         assert_eq!(t.frame(&p, 0.033).skeletons[0].tracking_id, a);
-        t.frame(&[], 0.033);
+        t.frame(&[], 0.3);
+        t.frame(&[], 0.3);
         let b = t.frame(&p, 0.033).skeletons[0].tracking_id;
         assert!(a != 0 && b != 0 && b != a);
+    }
+
+    #[test]
+    fn brief_loss_keeps_the_id() {
+        // MediaPipe drops a frame or two when the player moves fast; the game must not see
+        // a new player for that.
+        let mut t = Tracker::default();
+        let p = [synthetic(2.5, 0.0)];
+        let a = t.frame(&p, 0.033).skeletons[0].tracking_id;
+        assert_eq!(t.frame(&[], 0.033).skeletons[0].state, 0);
+        t.frame(&[], 0.033);
+        assert_eq!(t.frame(&p, 0.033).skeletons[0].tracking_id, a);
     }
 
     #[test]
