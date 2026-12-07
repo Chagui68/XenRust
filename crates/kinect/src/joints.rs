@@ -208,8 +208,8 @@ mod tests {
     #[test]
     fn hidden_legs_are_inferred_and_finite() {
         let mut p = synthetic(2.5, 0.0);
-        for i in 25..33 {
-            p.image[i].visibility = 0.1;
+        for l in &mut p.image[25..33] {
+            l.visibility = 0.1;
         }
         let s = skeleton_from_pose(&p);
         for k in [
