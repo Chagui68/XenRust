@@ -37,9 +37,16 @@ impl Tracker {
                 self.last_id += 1;
                 self.last_id
             });
-            let target = -s.joints[joint::FOOT_L][1].min(s.joints[joint::FOOT_R][1]);
-            let d = self.floor_d.get_or_insert(target);
-            *d += (target - *d) * (dt_s / FLOOR_TAU_S).min(1.0);
+            // Only feet the camera sees: with the legs out of frame MediaPipe guesses them.
+            let lowest = [joint::FOOT_L, joint::FOOT_R]
+                .into_iter()
+                .filter(|&j| s.joint_states[j] == 2)
+                .map(|j| s.joints[j][1])
+                .reduce(f32::min);
+            if let Some(y) = lowest {
+                let d = self.floor_d.get_or_insert(-y);
+                *d += (-y - *d) * (dt_s / FLOOR_TAU_S).min(1.0);
+            }
             f.skeletons[0] = s;
         } else {
             self.missing_s += dt_s;
@@ -92,6 +99,22 @@ mod tests {
         assert_eq!(t.frame(&[], 0.033).skeletons[0].state, 0);
         t.frame(&[], 0.033);
         assert_eq!(t.frame(&p, 0.033).skeletons[0].tracking_id, a);
+    }
+
+    #[test]
+    fn floor_ignores_guessed_feet() {
+        // Laptop on a desk: legs out of frame, MediaPipe guesses the feet.
+        let mut t = Tracker::default();
+        let mut guessed = synthetic(2.5, 0.0);
+        for l in &mut guessed.image[25..33] {
+            l.visibility = 0.1;
+        }
+        assert_eq!(t.frame(&[guessed.clone()], 0.033).floor, [0.0; 4]);
+        let seen = t.frame(&[synthetic(2.5, 0.0)], 0.033).floor;
+        for w in &mut guessed.world {
+            w[1] += 0.3;
+        }
+        assert_eq!(t.frame(&[guessed], 1.0).floor, seen);
     }
 
     #[test]

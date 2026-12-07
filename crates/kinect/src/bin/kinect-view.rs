@@ -72,19 +72,25 @@ fn line(buf: &mut [u32], (x0, y0): (f32, f32), (x1, y1): (f32, f32), c: u32) {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    const USAGE: &str = "usage: kinect-view [--camera N] [--models DIR]";
     let (mut camera, mut models) = (0u32, PathBuf::from("models"));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
-        let value = args.next().ok_or(format!("{flag}: missing value"))?;
+        if flag == "--help" || flag == "-h" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        let value = args
+            .next()
+            .ok_or(format!("{flag}: missing value; {USAGE}"))?;
         match flag.as_str() {
-            "--camera" => camera = value.parse()?,
-            "--models" => models = value.into(),
-            _ => {
-                return Err(format!(
-                    "unknown argument {flag}; usage: kinect-view [--camera N] [--models DIR]"
-                )
-                .into());
+            "--camera" => {
+                camera = value
+                    .parse()
+                    .map_err(|e| format!("--camera {value}: {e}"))?
             }
+            "--models" => models = value.into(),
+            _ => return Err(format!("unknown argument {flag}; {USAGE}").into()),
         }
     }
     let mut kinect = Kinect::open(camera, &models)?;

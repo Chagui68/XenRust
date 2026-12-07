@@ -13,6 +13,10 @@ pub const FOCAL_PX: f32 = 554.0;
 pub const SPINE_RATIO: f32 = 0.167;
 /// MediaPipe visibility from which a joint counts as tracked (2) instead of inferred (1).
 pub const VISIBLE: f32 = 0.5;
+/// Hip distance limits in metres: a degenerate pose (points collapsed in the image or in the
+/// world) must not put the player at the lens or hundreds of metres away.
+pub const MIN_Z: f32 = 0.4;
+pub const MAX_Z: f32 = 8.0;
 
 const CX: f32 = WIDTH as f32 / 2.0;
 const CY: f32 = HEIGHT as f32 / 2.0;
@@ -44,7 +48,7 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// One tracked person as a Kinect skeleton (tracking id 0: the tracker assigns it).
 pub fn skeleton_from_pose(p: &Pose) -> Skeleton {
-    let z = FOCAL_PX / px_per_m(p);
+    let z = (FOCAL_PX / px_per_m(p)).clamp(MIN_Z, MAX_Z);
     let u = (p.image[L_HIP].x + p.image[R_HIP].x) * 0.5 * WIDTH as f32;
     let v = (p.image[L_HIP].y + p.image[R_HIP].y) * 0.5 * HEIGHT as f32;
     let hip = [-(u - CX) * z / FOCAL_PX, -(v - CY) * z / FOCAL_PX, z];
@@ -224,6 +228,19 @@ mod tests {
         }
         assert_eq!(s.joint_states[joint::HIP_L], 2);
         assert!(s.joints.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn degenerate_pose_stays_in_play_space() {
+        let mut p = synthetic(2.5, 0.0);
+        p.world = [[0.0; 3]; 33];
+        let near_z = skeleton_from_pose(&p).joints[joint::HIP_CENTER][2];
+        let mut p = synthetic(2.5, 0.0);
+        for l in &mut p.image {
+            (l.x, l.y) = (0.5, 0.5);
+        }
+        let far_z = skeleton_from_pose(&p).joints[joint::HIP_CENTER][2];
+        assert_eq!((near_z, far_z), (MIN_Z, MAX_Z));
     }
 
     #[test]
