@@ -27,11 +27,11 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | done (`crates/ppc`: 3,051,735 instrucciones decodificadas, 0 desconocidas, 100.00%, 29,969 VMX128) |
 | 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | done (41,023 `.pdata`, 47,586 funciones, 145 tablas de switch) |
 | 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | done (`XMsgInProcessCall` `0x82FE0940`, `PsCamDeviceRequest` `0x82FE0570`, submit `0x82B7E420`, shutdown `0x82B7E450`, consumers `0x823D2F70`/`0x823D8A10`/`0x82CD5DC8`) |
-| 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | open |
-| 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | open |
-| 4.3 | Traducción: punto flotante y VMX128 | open |
-| 4.4 | Traducción: llamadas directas, indirectas, switch e imports | open |
-| 4.5 | Objeto del juego entero y enlace con el runtime | open |
+| 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | done (`crates/cpu`: `CpuContext`, 4 GiB `VirtualAlloc`, intérprete completo PPC+FPU+VMX128) |
+| 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | done (`crates/recomp`: verificado bit a bit contra intérprete de referencia) |
+| 4.3 | Traducción: punto flotante y VMX128 | done (99.75% IR nativo de Cranelift + 0.25% fallback C-ABI exacto en JD2015) |
+| 4.4 | Traducción: llamadas directas, indirectas, switch e imports | done (`sub_XXXXXXXX`, `Switch` para tablas `bctr`, `xenrust_call_import`, `xenrust_call_hook`) |
+| 4.5 | Objeto del juego entero y enlace con el runtime | done (`cranelift-object` COFF x86-64 con `XENRUST_FUNC_TABLE` + CLI `xenrust-recomp`) |
 | 5.1 | Kernel: memoria, hilos, sincronización, TLS | open |
 | 5.2 | Kernel: archivos sobre el ISO | open |
 | 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | open |

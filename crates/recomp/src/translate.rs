@@ -1,0 +1,2136 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, Value, types};
+use cranelift_frontend::{FunctionBuilder, Switch};
+use cranelift_module::{FuncId, Module};
+
+use xenrust_cpu::{XER_CA, ctx_offset, ppc_mask32, ppc_mask64};
+use xenrust_ppc::{FunctionInfo, Instruction, Opcode, decode};
+
+/// Runtime helper FuncIds declared in the Cranelift module.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeHelpers {
+    /// `extern "C" fn(ctx: *mut CpuContext, raw: u32, cia: u32)`
+    pub exec_fallback: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, target: u32)`
+    pub call_indirect: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, lib_id: u32, ordinal: u32)`
+    pub call_import: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, hook_id: u32)`
+    pub call_hook: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, addr: u32) -> u32`
+    pub mmio_read32: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, addr: u32, val: u32)`
+    pub mmio_write32: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext) -> u64`
+    pub timebase: FuncId,
+}
+
+/// Statistics collected while translating a function or binary.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TranslateStats {
+    pub total_insns: u64,
+    pub native_insns: u64,
+    pub fallback_insns: u64,
+}
+
+/// Translates a single Xbox 360 import thunk into a direct native call to `xenrust_call_import`.
+pub fn translate_import_thunk<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    helpers: RuntimeHelpers,
+    lib_id: u32,
+    ordinal: u16,
+) {
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+
+    let ctx = builder.block_params(entry)[0];
+    let fref = module.declare_func_in_func(helpers.call_import, builder.func);
+    let lib_v = builder.ins().iconst(types::I32, i64::from(lib_id));
+    let ord_v = builder.ins().iconst(types::I32, i64::from(ordinal));
+    builder.ins().call(fref, &[ctx, lib_v, ord_v]);
+    builder.ins().return_(&[]);
+}
+
+/// Translates a native hook replacement (e.g., XDK NUI skeleton replacement per ADR-007).
+pub fn translate_hook_stub<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    helpers: RuntimeHelpers,
+    hook_id: u32,
+) {
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+
+    let ctx = builder.block_params(entry)[0];
+    let fref = module.declare_func_in_func(helpers.call_hook, builder.func);
+    let hid = builder.ins().iconst(types::I32, i64::from(hook_id));
+    builder.ins().call(fref, &[ctx, hid]);
+    builder.ins().return_(&[]);
+}
+
+/// Translates one Xenon PowerPC function into Cranelift IR.
+///
+/// `code` holds the raw big-endian bytes covering `[func.start, func.end)`.
+pub fn translate_function<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    func: &FunctionInfo,
+    code: &[u8],
+    known_funcs: &BTreeMap<u32, FuncId>,
+    helpers: RuntimeHelpers,
+) -> TranslateStats {
+    let mut stats = TranslateStats::default();
+    let word_count = code.len() / 4;
+    if word_count == 0 {
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        builder.ins().return_(&[]);
+        return stats;
+    }
+
+    let mut insns: Vec<(u32, Instruction)> = Vec::with_capacity(word_count);
+    for (i, chunk) in code.as_chunks::<4>().0.iter().enumerate() {
+        let pc = func.start + (i as u32) * 4;
+        insns.push((pc, decode(u32::from_be_bytes(*chunk))));
+    }
+
+    // Collect switch tables indexed by `bctr` address.
+    let mut switch_by_pc: BTreeMap<u32, &[u32]> = BTreeMap::new();
+    for sw in &func.switch_tables {
+        switch_by_pc.insert(sw.bctr_addr, &sw.targets);
+    }
+
+    // 1. Identify all block-starting PCs inside [func.start, func.end).
+    let mut block_starts: BTreeSet<u32> = BTreeSet::new();
+    block_starts.insert(func.start);
+    for &(pc, insn) in &insns {
+        let next = pc + 4;
+        match insn.opcode {
+            Opcode::B | Opcode::Bc => {
+                if let Some(target) = insn.branch_target(pc)
+                    && !insn.lk()
+                    && target >= func.start
+                    && target < func.end
+                    && (target - func.start).is_multiple_of(4)
+                {
+                    block_starts.insert(target);
+                }
+                if next < func.end {
+                    block_starts.insert(next);
+                }
+            }
+            Opcode::Bclr | Opcode::Bcctr => {
+                if let Some(targets) = switch_by_pc.get(&pc) {
+                    for &t in *targets {
+                        if t >= func.start && t < func.end && (t - func.start).is_multiple_of(4) {
+                            block_starts.insert(t);
+                        }
+                    }
+                }
+                if next < func.end {
+                    block_starts.insert(next);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Create Cranelift blocks for each block start, plus a dedicated entry block.
+    let mf_trusted = MemFlagsData::trusted();
+    let mf_guest = MemFlagsData::new();
+
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+    builder.switch_to_block(entry_block);
+    let ctx = builder.block_params(entry_block)[0];
+    let mem_base = builder
+        .ins()
+        .load(types::I64, mf_trusted, ctx, ctx_offset::MEM_BASE);
+
+    let mut pc_to_block: BTreeMap<u32, Block> = BTreeMap::new();
+    for &bpc in &block_starts {
+        pc_to_block.insert(bpc, builder.create_block());
+    }
+    let first_block = pc_to_block[&func.start];
+    builder.ins().jump(first_block, &[]);
+
+    // 3. Emit each basic block.
+    let mut emitter = Emitter {
+        module,
+        builder,
+        ctx,
+        mem_base,
+        mf_trusted,
+        mf_guest,
+        func,
+        known_funcs,
+        helpers,
+        pc_to_block: &pc_to_block,
+        switch_by_pc: &switch_by_pc,
+        stats: &mut stats,
+    };
+
+    let mut terminated = true;
+    for &(pc, insn) in &insns {
+        if let Some(&blk) = emitter.pc_to_block.get(&pc) {
+            if !terminated {
+                emitter.builder.ins().jump(blk, &[]);
+            }
+            emitter.builder.switch_to_block(blk);
+            terminated = false;
+        }
+        if terminated {
+            // Unreachable padding or dead instructions between blocks.
+            continue;
+        }
+        terminated = emitter.emit_insn(pc, insn);
+    }
+
+    if !terminated {
+        emitter.builder.ins().return_(&[]);
+    }
+
+    builder.seal_all_blocks();
+    stats
+}
+
+struct Emitter<'a, 'b, M: Module> {
+    module: &'a mut M,
+    builder: &'a mut FunctionBuilder<'b>,
+    ctx: Value,
+    mem_base: Value,
+    mf_trusted: MemFlagsData,
+    mf_guest: MemFlagsData,
+    func: &'a FunctionInfo,
+    known_funcs: &'a BTreeMap<u32, FuncId>,
+    helpers: RuntimeHelpers,
+    pc_to_block: &'a BTreeMap<u32, Block>,
+    switch_by_pc: &'a BTreeMap<u32, &'a [u32]>,
+    stats: &'a mut TranslateStats,
+}
+
+impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
+    #[inline]
+    fn load_gpr(&mut self, reg: u8) -> Value {
+        self.builder
+            .ins()
+            .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::gpr(reg))
+    }
+
+    #[inline]
+    fn load_gpr_or_zero(&mut self, reg: u8) -> Value {
+        if reg == 0 {
+            self.builder.ins().iconst(types::I64, 0)
+        } else {
+            self.load_gpr(reg)
+        }
+    }
+
+    #[inline]
+    fn store_gpr(&mut self, reg: u8, val: Value) {
+        self.builder
+            .ins()
+            .store(self.mf_trusted, val, self.ctx, ctx_offset::gpr(reg));
+    }
+
+    #[inline]
+    fn load_fpr(&mut self, reg: u8) -> Value {
+        self.builder
+            .ins()
+            .load(types::F64, self.mf_trusted, self.ctx, ctx_offset::fpr(reg))
+    }
+
+    #[inline]
+    fn store_fpr(&mut self, reg: u8, val: Value) {
+        self.builder
+            .ins()
+            .store(self.mf_trusted, val, self.ctx, ctx_offset::fpr(reg));
+    }
+
+    #[inline]
+    fn load_vr_lane(&mut self, vr: u8, lane: i32) -> Value {
+        self.builder.ins().load(
+            types::I32,
+            self.mf_trusted,
+            self.ctx,
+            ctx_offset::vr(vr & 127) + lane * 4,
+        )
+    }
+
+    #[inline]
+    fn store_vr_lane(&mut self, vr: u8, lane: i32, val: Value) {
+        self.builder.ins().store(
+            self.mf_trusted,
+            val,
+            self.ctx,
+            ctx_offset::vr(vr & 127) + lane * 4,
+        );
+    }
+
+    #[inline]
+    fn load_vr_f32(&mut self, vr: u8) -> [Value; 4] {
+        [
+            self.builder.ins().load(
+                types::F32,
+                self.mf_trusted,
+                self.ctx,
+                ctx_offset::vr(vr & 127),
+            ),
+            self.builder.ins().load(
+                types::F32,
+                self.mf_trusted,
+                self.ctx,
+                ctx_offset::vr(vr & 127) + 4,
+            ),
+            self.builder.ins().load(
+                types::F32,
+                self.mf_trusted,
+                self.ctx,
+                ctx_offset::vr(vr & 127) + 8,
+            ),
+            self.builder.ins().load(
+                types::F32,
+                self.mf_trusted,
+                self.ctx,
+                ctx_offset::vr(vr & 127) + 12,
+            ),
+        ]
+    }
+
+    #[inline]
+    fn store_vr_f32(&mut self, vr: u8, lanes: [Value; 4]) {
+        for (i, &v) in lanes.iter().enumerate() {
+            self.builder.ins().store(
+                self.mf_trusted,
+                v,
+                self.ctx,
+                ctx_offset::vr(vr & 127) + (i as i32) * 4,
+            );
+        }
+    }
+
+    #[inline]
+    fn load_cr(&mut self) -> Value {
+        self.builder
+            .ins()
+            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::CR)
+    }
+
+    #[inline]
+    fn store_cr(&mut self, val: Value) {
+        self.builder
+            .ins()
+            .store(self.mf_trusted, val, self.ctx, ctx_offset::CR);
+    }
+
+    #[inline]
+    fn load_xer(&mut self) -> Value {
+        self.builder
+            .ins()
+            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::XER)
+    }
+
+    #[inline]
+    fn store_xer(&mut self, val: Value) {
+        self.builder
+            .ins()
+            .store(self.mf_trusted, val, self.ctx, ctx_offset::XER);
+    }
+
+    fn set_xer_ca(&mut self, carry_i8: Value) {
+        let xer = self.load_xer();
+        let cleared = self
+            .builder
+            .ins()
+            .band_imm_s(xer, i64::from(!XER_CA as i32));
+        let ext = self.builder.ins().uextend(types::I32, carry_i8);
+        let shifted = self.builder.ins().ishl_imm_s(ext, 29);
+        let updated = self.builder.ins().bor(cleared, shifted);
+        self.store_xer(updated);
+    }
+
+    fn xer_ca_u64(&mut self) -> Value {
+        let xer = self.load_xer();
+        let bit = self.builder.ins().ushr_imm_s(xer, 29);
+        let masked = self.builder.ins().band_imm_s(bit, 1);
+        self.builder.ins().uextend(types::I64, masked)
+    }
+
+    fn set_cr_field_bits(&mut self, field: u8, bits4: Value) {
+        let shift = i64::from((7 - (field & 7)) * 4);
+        let mask = !(0xFu32 << (shift as u32));
+        let cr = self.load_cr();
+        let cleared = self.builder.ins().band_imm_s(cr, i64::from(mask as i32));
+        let placed = self.builder.ins().ishl_imm_s(bits4, shift);
+        let updated = self.builder.ins().bor(cleared, placed);
+        self.store_cr(updated);
+    }
+
+    fn update_cr0(&mut self, res: Value) {
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        self.emit_cr_compare_signed(0, res, zero);
+    }
+
+    fn emit_cr_compare_signed(&mut self, crfd: u8, a: Value, b: Value) {
+        let lt = self.builder.ins().icmp(IntCC::SignedLessThan, a, b);
+        let gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, a, b);
+        let eq = self.builder.ins().icmp(IntCC::Equal, a, b);
+        self.pack_cr_field(crfd, lt, gt, eq);
+    }
+
+    fn emit_cr_compare_unsigned(&mut self, crfd: u8, a: Value, b: Value) {
+        let lt = self.builder.ins().icmp(IntCC::UnsignedLessThan, a, b);
+        let gt = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, a, b);
+        let eq = self.builder.ins().icmp(IntCC::Equal, a, b);
+        self.pack_cr_field(crfd, lt, gt, eq);
+    }
+
+    fn pack_cr_field(&mut self, crfd: u8, lt: Value, gt: Value, eq: Value) {
+        let lt32 = self.builder.ins().uextend(types::I32, lt);
+        let gt32 = self.builder.ins().uextend(types::I32, gt);
+        let eq32 = self.builder.ins().uextend(types::I32, eq);
+        let xer = self.load_xer();
+        let so32 = self.builder.ins().ushr_imm_s(xer, 31);
+        let b3 = self.builder.ins().ishl_imm_s(lt32, 3);
+        let b2 = self.builder.ins().ishl_imm_s(gt32, 2);
+        let b1 = self.builder.ins().ishl_imm_s(eq32, 1);
+        let t0 = self.builder.ins().bor(b3, b2);
+        let t1 = self.builder.ins().bor(b1, so32);
+        let bits = self.builder.ins().bor(t0, t1);
+        self.set_cr_field_bits(crfd, bits);
+    }
+
+    fn guest_ptr(&mut self, ea64: Value) -> Value {
+        let ea32 = self.builder.ins().ireduce(types::I32, ea64);
+        let off = self.builder.ins().uextend(types::I64, ea32);
+        self.builder.ins().iadd(self.mem_base, off)
+    }
+
+    fn ea_d(&mut self, insn: Instruction) -> Value {
+        let base = self.load_gpr_or_zero(insn.ra());
+        self.builder.ins().iadd_imm_s(base, i64::from(insn.simm()))
+    }
+
+    fn ea_ds(&mut self, insn: Instruction) -> Value {
+        let base = self.load_gpr_or_zero(insn.ra());
+        self.builder.ins().iadd_imm_s(base, i64::from(insn.ds()))
+    }
+
+    fn ea_x(&mut self, insn: Instruction) -> Value {
+        let base = self.load_gpr_or_zero(insn.ra());
+        let idx = self.load_gpr(insn.rb());
+        self.builder.ins().iadd(base, idx)
+    }
+
+    /// Reads a 32-bit big-endian guest word, routing `0x7FC8_0000..0x8000_0000` to MMIO.
+    fn load_guest_be32_mmio(&mut self, ea64: Value, swap_for_le: bool) -> Value {
+        let ea32 = self.builder.ins().ireduce(types::I32, ea64);
+        let rel = self.builder.ins().iadd_imm_s(ea32, -(0x7FC8_0000i64));
+        let is_mmio = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, rel, 0x0038_0000);
+
+        let mmio_blk = self.builder.create_block();
+        let ram_blk = self.builder.create_block();
+        let merge_blk = self.builder.create_block();
+        self.builder.append_block_param(merge_blk, types::I32);
+
+        self.builder
+            .ins()
+            .brif(is_mmio, mmio_blk, &[], ram_blk, &[]);
+
+        self.builder.switch_to_block(mmio_blk);
+        let fref = self
+            .module
+            .declare_func_in_func(self.helpers.mmio_read32, self.builder.func);
+        let call = self.builder.ins().call(fref, &[self.ctx, ea32]);
+        let mut mv = self.builder.inst_results(call)[0];
+        if swap_for_le {
+            mv = self.builder.ins().bswap(mv);
+        }
+        self.builder.ins().jump(merge_blk, &[BlockArg::Value(mv)]);
+
+        self.builder.switch_to_block(ram_blk);
+        let off = self.builder.ins().uextend(types::I64, ea32);
+        let ptr = self.builder.ins().iadd(self.mem_base, off);
+        let raw = self.builder.ins().load(types::I32, self.mf_guest, ptr, 0);
+        let rv = if swap_for_le {
+            raw
+        } else {
+            self.builder.ins().bswap(raw)
+        };
+        self.builder.ins().jump(merge_blk, &[BlockArg::Value(rv)]);
+
+        self.builder.switch_to_block(merge_blk);
+        self.builder.block_params(merge_blk)[0]
+    }
+
+    /// Writes a 32-bit big-endian guest word, routing `0x7FC8_0000..0x8000_0000` to MMIO.
+    fn store_guest_be32_mmio(&mut self, ea64: Value, val32: Value, swap_for_le: bool) {
+        let ea32 = self.builder.ins().ireduce(types::I32, ea64);
+        let rel = self.builder.ins().iadd_imm_s(ea32, -(0x7FC8_0000i64));
+        let is_mmio = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, rel, 0x0038_0000);
+
+        let mmio_blk = self.builder.create_block();
+        let ram_blk = self.builder.create_block();
+        let merge_blk = self.builder.create_block();
+
+        self.builder
+            .ins()
+            .brif(is_mmio, mmio_blk, &[], ram_blk, &[]);
+
+        self.builder.switch_to_block(mmio_blk);
+        let fref = self
+            .module
+            .declare_func_in_func(self.helpers.mmio_write32, self.builder.func);
+        let mv = if swap_for_le {
+            self.builder.ins().bswap(val32)
+        } else {
+            val32
+        };
+        self.builder.ins().call(fref, &[self.ctx, ea32, mv]);
+        self.builder.ins().jump(merge_blk, &[]);
+
+        self.builder.switch_to_block(ram_blk);
+        let off = self.builder.ins().uextend(types::I64, ea32);
+        let ptr = self.builder.ins().iadd(self.mem_base, off);
+        let sv = if swap_for_le {
+            val32
+        } else {
+            self.builder.ins().bswap(val32)
+        };
+        self.builder.ins().store(self.mf_guest, sv, ptr, 0);
+        self.builder.ins().jump(merge_blk, &[]);
+
+        self.builder.switch_to_block(merge_blk);
+    }
+
+    fn emit_fallback(&mut self, pc: u32, raw: u32) {
+        self.stats.fallback_insns += 1;
+        let fref = self
+            .module
+            .declare_func_in_func(self.helpers.exec_fallback, self.builder.func);
+        let raw_v = self.builder.ins().iconst(types::I32, i64::from(raw));
+        let cia_v = self.builder.ins().iconst(types::I32, i64::from(pc));
+        self.builder.ins().call(fref, &[self.ctx, raw_v, cia_v]);
+    }
+
+    fn emit_call_target(&mut self, target: u32) {
+        if let Some(&fid) = self.known_funcs.get(&target) {
+            let fref = self.module.declare_func_in_func(fid, self.builder.func);
+            self.builder.ins().call(fref, &[self.ctx]);
+        } else {
+            let fref = self
+                .module
+                .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+            let tv = self.builder.ins().iconst(types::I32, i64::from(target));
+            self.builder.ins().call(fref, &[self.ctx, tv]);
+        }
+    }
+
+    fn eval_bo_bi(&mut self, bo: u8, bi: u8) -> Value {
+        let ctr_ok = if (bo & 0x04) == 0 {
+            let ctr =
+                self.builder
+                    .ins()
+                    .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::CTR);
+            let dec = self.builder.ins().iadd_imm_s(ctr, -1);
+            self.builder
+                .ins()
+                .store(self.mf_trusted, dec, self.ctx, ctx_offset::CTR);
+            if (bo & 0x02) != 0 {
+                self.builder.ins().icmp_imm_s(IntCC::Equal, dec, 0)
+            } else {
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, dec, 0)
+            }
+        } else {
+            self.builder.ins().iconst(types::I8, 1)
+        };
+
+        let cond_ok = if (bo & 0x10) == 0 {
+            let cr = self.load_cr();
+            let bit = self.builder.ins().ushr_imm_s(cr, i64::from(31 - (bi & 31)));
+            let bit1 = self.builder.ins().band_imm_s(bit, 1);
+            let expect = i64::from((bo & 0x08) != 0);
+            self.builder.ins().icmp_imm_s(IntCC::Equal, bit1, expect)
+        } else {
+            self.builder.ins().iconst(types::I8, 1)
+        };
+
+        self.builder.ins().band(ctr_ok, cond_ok)
+    }
+
+    /// Emits IR for one instruction. Returns `true` if the current Cranelift block is terminated.
+    fn emit_insn(&mut self, pc: u32, insn: Instruction) -> bool {
+        self.stats.total_insns += 1;
+        let next_pc = pc.wrapping_add(4);
+
+        match insn.opcode {
+            // =========================================================================
+            // Branches & calls (Step 4.2 + 4.4)
+            // =========================================================================
+            Opcode::B => {
+                self.stats.native_insns += 1;
+                let target = insn.branch_target(pc).unwrap_or(next_pc);
+                if insn.lk() {
+                    let lr_v = self.builder.ins().iconst(types::I64, i64::from(next_pc));
+                    self.builder
+                        .ins()
+                        .store(self.mf_trusted, lr_v, self.ctx, ctx_offset::LR);
+                    self.emit_call_target(target);
+                    return false;
+                }
+                if let Some(&blk) = self.pc_to_block.get(&target) {
+                    self.builder.ins().jump(blk, &[]);
+                } else {
+                    // Tail call outside this function
+                    self.emit_call_target(target);
+                    self.builder.ins().return_(&[]);
+                }
+                true
+            }
+            Opcode::Bc => {
+                self.stats.native_insns += 1;
+                let target = insn.branch_target(pc).unwrap_or(next_pc);
+                let taken = self.eval_bo_bi(insn.rt(), insn.ra());
+                if insn.lk() {
+                    let lr_v = self.builder.ins().iconst(types::I64, i64::from(next_pc));
+                    self.builder
+                        .ins()
+                        .store(self.mf_trusted, lr_v, self.ctx, ctx_offset::LR);
+                    let call_blk = self.builder.create_block();
+                    let cont_blk = self.builder.create_block();
+                    self.builder.ins().brif(taken, call_blk, &[], cont_blk, &[]);
+                    self.builder.switch_to_block(call_blk);
+                    self.emit_call_target(target);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(cont_blk);
+                    return false;
+                }
+                let fall_blk = self.pc_to_block.get(&next_pc).copied();
+                if let Some(&tblk) = self.pc_to_block.get(&target) {
+                    if insn.is_unconditional_bo() {
+                        self.builder.ins().jump(tblk, &[]);
+                    } else if let Some(fblk) = fall_blk {
+                        self.builder.ins().brif(taken, tblk, &[], fblk, &[]);
+                    } else {
+                        let ret_blk = self.builder.create_block();
+                        self.builder.ins().brif(taken, tblk, &[], ret_blk, &[]);
+                        self.builder.switch_to_block(ret_blk);
+                        self.builder.ins().return_(&[]);
+                    }
+                    true
+                } else {
+                    // Conditional tail call
+                    let tail_blk = self.builder.create_block();
+                    let cont_blk = fall_blk.unwrap_or_else(|| self.builder.create_block());
+                    self.builder.ins().brif(taken, tail_blk, &[], cont_blk, &[]);
+                    self.builder.switch_to_block(tail_blk);
+                    self.emit_call_target(target);
+                    self.builder.ins().return_(&[]);
+                    if fall_blk.is_none() {
+                        self.builder.switch_to_block(cont_blk);
+                        self.builder.ins().return_(&[]);
+                    }
+                    true
+                }
+            }
+            Opcode::Bclr => {
+                self.stats.native_insns += 1;
+                let taken = self.eval_bo_bi(insn.rt(), insn.ra());
+                if insn.lk() {
+                    let lr_old = self.builder.ins().load(
+                        types::I64,
+                        self.mf_trusted,
+                        self.ctx,
+                        ctx_offset::LR,
+                    );
+                    let target32 = self.builder.ins().ireduce(types::I32, lr_old);
+                    let lr_new = self.builder.ins().iconst(types::I64, i64::from(next_pc));
+                    self.builder
+                        .ins()
+                        .store(self.mf_trusted, lr_new, self.ctx, ctx_offset::LR);
+                    let call_blk = self.builder.create_block();
+                    let cont_blk = self.builder.create_block();
+                    self.builder.ins().brif(taken, call_blk, &[], cont_blk, &[]);
+                    self.builder.switch_to_block(call_blk);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+                    self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(cont_blk);
+                    return false;
+                }
+                if insn.is_unconditional_bo() {
+                    self.builder.ins().return_(&[]);
+                    return true;
+                }
+                let ret_blk = self.builder.create_block();
+                let fall_blk = self
+                    .pc_to_block
+                    .get(&next_pc)
+                    .copied()
+                    .unwrap_or_else(|| self.builder.create_block());
+                self.builder.ins().brif(taken, ret_blk, &[], fall_blk, &[]);
+                self.builder.switch_to_block(ret_blk);
+                self.builder.ins().return_(&[]);
+                if !self.pc_to_block.contains_key(&next_pc) {
+                    self.builder.switch_to_block(fall_blk);
+                    self.builder.ins().return_(&[]);
+                }
+                true
+            }
+            Opcode::Bcctr => {
+                self.stats.native_insns += 1;
+                let ctr =
+                    self.builder
+                        .ins()
+                        .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::CTR);
+                let target32 = self.builder.ins().ireduce(types::I32, ctr);
+                let cond_ok = if (insn.rt() & 0x10) == 0 {
+                    let cr = self.load_cr();
+                    let bit = self
+                        .builder
+                        .ins()
+                        .ushr_imm_s(cr, i64::from(31 - (insn.ra() & 31)));
+                    let bit1 = self.builder.ins().band_imm_s(bit, 1);
+                    let expect = i64::from((insn.rt() & 0x08) != 0);
+                    self.builder.ins().icmp_imm_s(IntCC::Equal, bit1, expect)
+                } else {
+                    self.builder.ins().iconst(types::I8, 1)
+                };
+
+                if insn.lk() {
+                    let lr_new = self.builder.ins().iconst(types::I64, i64::from(next_pc));
+                    self.builder
+                        .ins()
+                        .store(self.mf_trusted, lr_new, self.ctx, ctx_offset::LR);
+                    let call_blk = self.builder.create_block();
+                    let cont_blk = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(cond_ok, call_blk, &[], cont_blk, &[]);
+                    self.builder.switch_to_block(call_blk);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+                    self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(cont_blk);
+                    return false;
+                }
+
+                // Switch table multi-way jump if detected for this `bctr`!
+                if let Some(&targets) = self.switch_by_pc.get(&pc) {
+                    let default_blk = self.builder.create_block();
+                    let mut sw = Switch::new();
+                    let mut seen = BTreeSet::new();
+                    for &t in targets {
+                        if seen.insert(t)
+                            && let Some(&tblk) = self.pc_to_block.get(&t)
+                        {
+                            sw.set_entry(u128::from(t), tblk);
+                        }
+                    }
+                    sw.emit(self.builder, target32, default_blk);
+                    self.builder.switch_to_block(default_blk);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+                    self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.builder.ins().return_(&[]);
+                    return true;
+                }
+
+                let call_blk = self.builder.create_block();
+                if insn.is_unconditional_bo() {
+                    self.builder.ins().jump(call_blk, &[]);
+                    self.builder.switch_to_block(call_blk);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+                    self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.builder.ins().return_(&[]);
+                    return true;
+                }
+                let fall_blk = self
+                    .pc_to_block
+                    .get(&next_pc)
+                    .copied()
+                    .unwrap_or_else(|| self.builder.create_block());
+                self.builder
+                    .ins()
+                    .brif(cond_ok, call_blk, &[], fall_blk, &[]);
+                self.builder.switch_to_block(call_blk);
+                let fref = self
+                    .module
+                    .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
+                self.builder.ins().call(fref, &[self.ctx, target32]);
+                self.builder.ins().return_(&[]);
+                if !self.pc_to_block.contains_key(&next_pc) {
+                    self.builder.switch_to_block(fall_blk);
+                    self.builder.ins().return_(&[]);
+                }
+                true
+            }
+
+            // =========================================================================
+            // Integer immediate, arithmetic, compare, logical, rotate/shift (Step 4.2)
+            // =========================================================================
+            Opcode::Addi => {
+                self.stats.native_insns += 1;
+                let base = self.load_gpr_or_zero(insn.ra());
+                let res = self.builder.ins().iadd_imm_s(base, i64::from(insn.simm()));
+                self.store_gpr(insn.rt(), res);
+                false
+            }
+            Opcode::Addis => {
+                self.stats.native_insns += 1;
+                let base = self.load_gpr_or_zero(insn.ra());
+                let res = self
+                    .builder
+                    .ins()
+                    .iadd_imm_s(base, i64::from(insn.simm()) << 16);
+                self.store_gpr(insn.rt(), res);
+                false
+            }
+            Opcode::Addic | Opcode::AddicDot => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(insn.simm()));
+                let (res, carry) = self.builder.ins().uadd_overflow(a, b);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                if insn.opcode == Opcode::AddicDot {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Subfic => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let na = self.builder.ins().bnot(a);
+                let b = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(insn.simm()));
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
+                let (res, c2) = self.builder.ins().uadd_overflow(s1, one);
+                let carry = self.builder.ins().bor(c1, c2);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                false
+            }
+            Opcode::Mulli => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let res = self.builder.ins().imul_imm_s(a, i64::from(insn.simm()));
+                self.store_gpr(insn.rt(), res);
+                false
+            }
+            Opcode::Cmpi => {
+                self.stats.native_insns += 1;
+                let raw_a = self.load_gpr(insn.ra());
+                let a = if insn.cmp_l() {
+                    raw_a
+                } else {
+                    let a32 = self.builder.ins().ireduce(types::I32, raw_a);
+                    self.builder.ins().sextend(types::I64, a32)
+                };
+                let b = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(insn.simm()));
+                self.emit_cr_compare_signed(insn.crfd(), a, b);
+                false
+            }
+            Opcode::Cmpli => {
+                self.stats.native_insns += 1;
+                let raw_a = self.load_gpr(insn.ra());
+                let a = if insn.cmp_l() {
+                    raw_a
+                } else {
+                    let a32 = self.builder.ins().ireduce(types::I32, raw_a);
+                    self.builder.ins().uextend(types::I64, a32)
+                };
+                let b = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(insn.uimm()));
+                self.emit_cr_compare_unsigned(insn.crfd(), a, b);
+                false
+            }
+            Opcode::Cmp => {
+                self.stats.native_insns += 1;
+                let ra = self.load_gpr(insn.ra());
+                let rb = self.load_gpr(insn.rb());
+                let (a, b) = if insn.cmp_l() {
+                    (ra, rb)
+                } else {
+                    let a32 = self.builder.ins().ireduce(types::I32, ra);
+                    let b32 = self.builder.ins().ireduce(types::I32, rb);
+                    (
+                        self.builder.ins().sextend(types::I64, a32),
+                        self.builder.ins().sextend(types::I64, b32),
+                    )
+                };
+                self.emit_cr_compare_signed(insn.crfd(), a, b);
+                false
+            }
+            Opcode::Cmpl => {
+                self.stats.native_insns += 1;
+                let ra = self.load_gpr(insn.ra());
+                let rb = self.load_gpr(insn.rb());
+                let (a, b) = if insn.cmp_l() {
+                    (ra, rb)
+                } else {
+                    let a32 = self.builder.ins().ireduce(types::I32, ra);
+                    let b32 = self.builder.ins().ireduce(types::I32, rb);
+                    (
+                        self.builder.ins().uextend(types::I64, a32),
+                        self.builder.ins().uextend(types::I64, b32),
+                    )
+                };
+                self.emit_cr_compare_unsigned(insn.crfd(), a, b);
+                false
+            }
+            Opcode::Ori => {
+                self.stats.native_insns += 1;
+                if insn.raw != 0x6000_0000 {
+                    let s = self.load_gpr(insn.rt());
+                    let res = self.builder.ins().bor_imm_s(s, i64::from(insn.uimm()));
+                    self.store_gpr(insn.ra(), res);
+                }
+                false
+            }
+            Opcode::Oris => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self
+                    .builder
+                    .ins()
+                    .bor_imm_s(s, i64::from(insn.uimm()) << 16);
+                self.store_gpr(insn.ra(), res);
+                false
+            }
+            Opcode::Xori => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self.builder.ins().bxor_imm_s(s, i64::from(insn.uimm()));
+                self.store_gpr(insn.ra(), res);
+                false
+            }
+            Opcode::Xoris => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self
+                    .builder
+                    .ins()
+                    .bxor_imm_s(s, i64::from(insn.uimm()) << 16);
+                self.store_gpr(insn.ra(), res);
+                false
+            }
+            Opcode::AndiDot => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self.builder.ins().band_imm_s(s, i64::from(insn.uimm()));
+                self.store_gpr(insn.ra(), res);
+                self.update_cr0(res);
+                false
+            }
+            Opcode::AndisDot => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self
+                    .builder
+                    .ins()
+                    .band_imm_s(s, i64::from(insn.uimm()) << 16);
+                self.store_gpr(insn.ra(), res);
+                self.update_cr0(res);
+                false
+            }
+            Opcode::Add if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let res = self.builder.ins().iadd(a, b);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Addc if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let (res, carry) = self.builder.ins().uadd_overflow(a, b);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Adde | Opcode::Addze | Opcode::Addme if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = match insn.opcode {
+                    Opcode::Adde => self.load_gpr(insn.rb()),
+                    Opcode::Addze => self.builder.ins().iconst(types::I64, 0),
+                    _ => self.builder.ins().iconst(types::I64, -1),
+                };
+                let c = self.xer_ca_u64();
+                let (s1, c1) = self.builder.ins().uadd_overflow(a, b);
+                let (res, c2) = self.builder.ins().uadd_overflow(s1, c);
+                let carry = self.builder.ins().bor(c1, c2);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Subf if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let res = self.builder.ins().isub(b, a);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Subfc if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let na = self.builder.ins().bnot(a);
+                let b = self.load_gpr(insn.rb());
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
+                let (res, c2) = self.builder.ins().uadd_overflow(s1, one);
+                let carry = self.builder.ins().bor(c1, c2);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Subfe | Opcode::Subfze | Opcode::Subfme if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let na = self.builder.ins().bnot(a);
+                let b = match insn.opcode {
+                    Opcode::Subfe => self.load_gpr(insn.rb()),
+                    Opcode::Subfze => self.builder.ins().iconst(types::I64, 0),
+                    _ => self.builder.ins().iconst(types::I64, -1),
+                };
+                let c = self.xer_ca_u64();
+                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
+                let (res, c2) = self.builder.ins().uadd_overflow(s1, c);
+                let carry = self.builder.ins().bor(c1, c2);
+                self.store_gpr(insn.rt(), res);
+                self.set_xer_ca(carry);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Neg if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let res = self.builder.ins().ineg(a);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Mullw if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let as64 = self.builder.ins().sextend(types::I64, a32);
+                let bs64 = self.builder.ins().sextend(types::I64, b32);
+                let res = self.builder.ins().imul(as64, bs64);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Mulhw => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let as64 = self.builder.ins().sextend(types::I64, a32);
+                let bs64 = self.builder.ins().sextend(types::I64, b32);
+                let prod = self.builder.ins().imul(as64, bs64);
+                let hi = self.builder.ins().ushr_imm_s(prod, 32);
+                self.store_gpr(insn.rt(), hi);
+                if insn.rc() {
+                    self.update_cr0(hi);
+                }
+                false
+            }
+            Opcode::Mulhwu => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let au64 = self.builder.ins().uextend(types::I64, a32);
+                let bu64 = self.builder.ins().uextend(types::I64, b32);
+                let prod = self.builder.ins().imul(au64, bu64);
+                let hi = self.builder.ins().ushr_imm_s(prod, 32);
+                self.store_gpr(insn.rt(), hi);
+                if insn.rc() {
+                    self.update_cr0(hi);
+                }
+                false
+            }
+            Opcode::Mulld if !insn.oe() => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let res = self.builder.ins().imul(a, b);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Mulhd => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let res = self.builder.ins().smulhi(a, b);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Mulhdu => {
+                self.stats.native_insns += 1;
+                let a = self.load_gpr(insn.ra());
+                let b = self.load_gpr(insn.rb());
+                let res = self.builder.ins().umulhi(a, b);
+                self.store_gpr(insn.rt(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::And
+            | Opcode::Andc
+            | Opcode::Or
+            | Opcode::Orc
+            | Opcode::Xor
+            | Opcode::Nand
+            | Opcode::Nor
+            | Opcode::Eqv => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let b = self.load_gpr(insn.rb());
+                let res = match insn.opcode {
+                    Opcode::And => self.builder.ins().band(s, b),
+                    Opcode::Andc => self.builder.ins().band_not(s, b),
+                    Opcode::Or => self.builder.ins().bor(s, b),
+                    Opcode::Orc => self.builder.ins().bor_not(s, b),
+                    Opcode::Xor => self.builder.ins().bxor(s, b),
+                    Opcode::Nand => {
+                        let t = self.builder.ins().band(s, b);
+                        self.builder.ins().bnot(t)
+                    }
+                    Opcode::Nor => {
+                        let t = self.builder.ins().bor(s, b);
+                        self.builder.ins().bnot(t)
+                    }
+                    Opcode::Eqv => {
+                        let t = self.builder.ins().bxor(s, b);
+                        self.builder.ins().bnot(t)
+                    }
+                    _ => s,
+                };
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Extsb | Opcode::Extsh | Opcode::Extsw => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = match insn.opcode {
+                    Opcode::Extsb => {
+                        let v8 = self.builder.ins().ireduce(types::I8, s);
+                        self.builder.ins().sextend(types::I64, v8)
+                    }
+                    Opcode::Extsh => {
+                        let v16 = self.builder.ins().ireduce(types::I16, s);
+                        self.builder.ins().sextend(types::I64, v16)
+                    }
+                    _ => {
+                        let v32 = self.builder.ins().ireduce(types::I32, s);
+                        self.builder.ins().sextend(types::I64, v32)
+                    }
+                };
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Cntlzw => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let s32 = self.builder.ins().ireduce(types::I32, s);
+                let clz = self.builder.ins().clz(s32);
+                let res = self.builder.ins().uextend(types::I64, clz);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Cntlzd => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let res = self.builder.ins().clz(s);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Slw | Opcode::Srw => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let s32 = self.builder.ins().ireduce(types::I32, s);
+                let b = self.load_gpr(insn.rb());
+                let sh = self.builder.ins().band_imm_s(b, 0x3F);
+                let sh32 = self.builder.ins().ireduce(types::I32, sh);
+                let in_range = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, sh32, 32);
+                let shifted = if insn.opcode == Opcode::Slw {
+                    self.builder.ins().ishl(s32, sh32)
+                } else {
+                    self.builder.ins().ushr(s32, sh32)
+                };
+                let zero = self.builder.ins().iconst(types::I32, 0);
+                let res32 = self.builder.ins().select(in_range, shifted, zero);
+                let res = self.builder.ins().uextend(types::I64, res32);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Sld | Opcode::Srd => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let b = self.load_gpr(insn.rb());
+                let sh = self.builder.ins().band_imm_s(b, 0x7F);
+                let in_range = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThan, sh, 64);
+                let shifted = if insn.opcode == Opcode::Sld {
+                    self.builder.ins().ishl(s, sh)
+                } else {
+                    self.builder.ins().ushr(s, sh)
+                };
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                let res = self.builder.ins().select(in_range, shifted, zero);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Rlwimi => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let s32 = self.builder.ins().ireduce(types::I32, s);
+                let rot32 = self.builder.ins().rotl_imm_s(s32, i64::from(insn.rb()));
+                let rot64 = self.builder.ins().uextend(types::I64, rot32);
+                let mask = ppc_mask32(insn.fc(), insn.me());
+                let mask_v = self.builder.ins().iconst(types::I64, mask as i64);
+                let nmask_v = self.builder.ins().iconst(types::I64, (!mask) as i64);
+                let old = self.load_gpr(insn.ra());
+                let p1 = self.builder.ins().band(rot64, mask_v);
+                let p2 = self.builder.ins().band(old, nmask_v);
+                let res = self.builder.ins().bor(p1, p2);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Rlwinm | Opcode::Rlwnm => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let s32 = self.builder.ins().ireduce(types::I32, s);
+                let rot32 = if insn.opcode == Opcode::Rlwinm {
+                    self.builder.ins().rotl_imm_s(s32, i64::from(insn.rb()))
+                } else {
+                    let b = self.load_gpr(insn.rb());
+                    let sh = self.builder.ins().ireduce(types::I32, b);
+                    self.builder.ins().rotl(s32, sh)
+                };
+                let rot64 = self.builder.ins().uextend(types::I64, rot32);
+                let mask = ppc_mask32(insn.fc(), insn.me());
+                let mask_v = self.builder.ins().iconst(types::I64, mask as i64);
+                let res = self.builder.ins().band(rot64, mask_v);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Rldicl | Opcode::Rldcl => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let rot = if insn.opcode == Opcode::Rldicl {
+                    self.builder.ins().rotl_imm_s(s, i64::from(insn.sh64()))
+                } else {
+                    let b = self.load_gpr(insn.rb());
+                    self.builder.ins().rotl(s, b)
+                };
+                let mask = ppc_mask64(insn.mb64(), 63);
+                let mask_v = self.builder.ins().iconst(types::I64, mask as i64);
+                let res = self.builder.ins().band(rot, mask_v);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Rldicr | Opcode::Rldcr => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let rot = if insn.opcode == Opcode::Rldicr {
+                    self.builder.ins().rotl_imm_s(s, i64::from(insn.sh64()))
+                } else {
+                    let b = self.load_gpr(insn.rb());
+                    self.builder.ins().rotl(s, b)
+                };
+                let mask = ppc_mask64(0, insn.mb64());
+                let mask_v = self.builder.ins().iconst(types::I64, mask as i64);
+                let res = self.builder.ins().band(rot, mask_v);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+            Opcode::Rldic | Opcode::Rldimi => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let sh = insn.sh64();
+                let rot = self.builder.ins().rotl_imm_s(s, i64::from(sh));
+                let mask = ppc_mask64(insn.mb64(), 63u8.saturating_sub(sh));
+                let mask_v = self.builder.ins().iconst(types::I64, mask as i64);
+                let masked = self.builder.ins().band(rot, mask_v);
+                let res = if insn.opcode == Opcode::Rldimi {
+                    let old = self.load_gpr(insn.ra());
+                    let nmask_v = self.builder.ins().iconst(types::I64, (!mask) as i64);
+                    let kept = self.builder.ins().band(old, nmask_v);
+                    self.builder.ins().bor(masked, kept)
+                } else {
+                    masked
+                };
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
+
+            // =========================================================================
+            // CR & SPR
+            // =========================================================================
+            Opcode::Mfcr => {
+                self.stats.native_insns += 1;
+                let cr = self.load_cr();
+                let cr64 = self.builder.ins().uextend(types::I64, cr);
+                self.store_gpr(insn.rt(), cr64);
+                false
+            }
+            Opcode::Mfspr => {
+                self.stats.native_insns += 1;
+                let val = match insn.spr() {
+                    1 => {
+                        let x = self.load_xer();
+                        self.builder.ins().uextend(types::I64, x)
+                    }
+                    8 => self.builder.ins().load(
+                        types::I64,
+                        self.mf_trusted,
+                        self.ctx,
+                        ctx_offset::LR,
+                    ),
+                    9 => self.builder.ins().load(
+                        types::I64,
+                        self.mf_trusted,
+                        self.ctx,
+                        ctx_offset::CTR,
+                    ),
+                    268 | 269 => {
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.helpers.timebase, self.builder.func);
+                        let call = self.builder.ins().call(fref, &[self.ctx]);
+                        let tb = self.builder.inst_results(call)[0];
+                        if insn.spr() == 269 {
+                            self.builder.ins().ushr_imm_s(tb, 32)
+                        } else {
+                            tb
+                        }
+                    }
+                    _ => self.builder.ins().iconst(types::I64, 0),
+                };
+                self.store_gpr(insn.rt(), val);
+                false
+            }
+            Opcode::Mtspr => {
+                self.stats.native_insns += 1;
+                let val = self.load_gpr(insn.rt());
+                match insn.spr() {
+                    1 => {
+                        let v32 = self.builder.ins().ireduce(types::I32, val);
+                        self.store_xer(v32);
+                    }
+                    8 => {
+                        self.builder
+                            .ins()
+                            .store(self.mf_trusted, val, self.ctx, ctx_offset::LR);
+                    }
+                    9 => {
+                        self.builder
+                            .ins()
+                            .store(self.mf_trusted, val, self.ctx, ctx_offset::CTR);
+                    }
+                    _ => {}
+                }
+                false
+            }
+            Opcode::Mftb => {
+                self.stats.native_insns += 1;
+                let fref = self
+                    .module
+                    .declare_func_in_func(self.helpers.timebase, self.builder.func);
+                let call = self.builder.ins().call(fref, &[self.ctx]);
+                let tb = self.builder.inst_results(call)[0];
+                let val = if insn.spr() == 269 {
+                    self.builder.ins().ushr_imm_s(tb, 32)
+                } else {
+                    tb
+                };
+                self.store_gpr(insn.rt(), val);
+                false
+            }
+            Opcode::Isync
+            | Opcode::Sync
+            | Opcode::Eieio
+            | Opcode::Dcbf
+            | Opcode::Dcbst
+            | Opcode::Dcbt
+            | Opcode::Dcbtst
+            | Opcode::Dcbi
+            | Opcode::Icbi => {
+                self.stats.native_insns += 1;
+                false
+            }
+
+            // =========================================================================
+            // Big-endian integer loads & stores (Step 4.2)
+            // =========================================================================
+            Opcode::Lbz | Opcode::Lbzu | Opcode::Lbzx | Opcode::Lbzux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lbz | Opcode::Lbzu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let v8 = self.builder.ins().load(types::I8, self.mf_guest, ptr, 0);
+                let v64 = self.builder.ins().uextend(types::I64, v8);
+                self.store_gpr(insn.rt(), v64);
+                if matches!(insn.opcode, Opcode::Lbzu | Opcode::Lbzux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lhz | Opcode::Lhzu | Opcode::Lhzx | Opcode::Lhzux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lhz | Opcode::Lhzu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I16, self.mf_guest, ptr, 0);
+                let v16 = self.builder.ins().bswap(raw);
+                let v64 = self.builder.ins().uextend(types::I64, v16);
+                self.store_gpr(insn.rt(), v64);
+                if matches!(insn.opcode, Opcode::Lhzu | Opcode::Lhzux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lha | Opcode::Lhau | Opcode::Lhax | Opcode::Lhaux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lha | Opcode::Lhau) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I16, self.mf_guest, ptr, 0);
+                let v16 = self.builder.ins().bswap(raw);
+                let v64 = self.builder.ins().sextend(types::I64, v16);
+                self.store_gpr(insn.rt(), v64);
+                if matches!(insn.opcode, Opcode::Lhau | Opcode::Lhaux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lwz | Opcode::Lwzu | Opcode::Lwzx | Opcode::Lwzux | Opcode::Lwbrx => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lwz | Opcode::Lwzu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let v32 = self.load_guest_be32_mmio(ea, insn.opcode == Opcode::Lwbrx);
+                let v64 = self.builder.ins().uextend(types::I64, v32);
+                self.store_gpr(insn.rt(), v64);
+                if matches!(insn.opcode, Opcode::Lwzu | Opcode::Lwzux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lwa | Opcode::Lwax | Opcode::Lwaux => {
+                self.stats.native_insns += 1;
+                let ea = if insn.opcode == Opcode::Lwa {
+                    self.ea_ds(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I32, self.mf_guest, ptr, 0);
+                let v32 = self.builder.ins().bswap(raw);
+                let v64 = self.builder.ins().sextend(types::I64, v32);
+                self.store_gpr(insn.rt(), v64);
+                if insn.opcode == Opcode::Lwaux {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Ld | Opcode::Ldu | Opcode::Ldx | Opcode::Ldux | Opcode::Ldbrx => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Ld | Opcode::Ldu) {
+                    self.ea_ds(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I64, self.mf_guest, ptr, 0);
+                let v64 = if insn.opcode == Opcode::Ldbrx {
+                    raw
+                } else {
+                    self.builder.ins().bswap(raw)
+                };
+                self.store_gpr(insn.rt(), v64);
+                if matches!(insn.opcode, Opcode::Ldu | Opcode::Ldux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lhbrx => {
+                self.stats.native_insns += 1;
+                let ea = self.ea_x(insn);
+                let ptr = self.guest_ptr(ea);
+                let v16 = self.builder.ins().load(types::I16, self.mf_guest, ptr, 0);
+                let v64 = self.builder.ins().uextend(types::I64, v16);
+                self.store_gpr(insn.rt(), v64);
+                false
+            }
+            Opcode::Stb | Opcode::Stbu | Opcode::Stbx | Opcode::Stbux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Stb | Opcode::Stbu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let v = self.load_gpr(insn.rt());
+                let v8 = self.builder.ins().ireduce(types::I8, v);
+                self.builder.ins().store(self.mf_guest, v8, ptr, 0);
+                if matches!(insn.opcode, Opcode::Stbu | Opcode::Stbux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Sth | Opcode::Sthu | Opcode::Sthx | Opcode::Sthux | Opcode::Sthbrx => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Sth | Opcode::Sthu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let v = self.load_gpr(insn.rt());
+                let v16 = self.builder.ins().ireduce(types::I16, v);
+                let sv = if insn.opcode == Opcode::Sthbrx {
+                    v16
+                } else {
+                    self.builder.ins().bswap(v16)
+                };
+                self.builder.ins().store(self.mf_guest, sv, ptr, 0);
+                if matches!(insn.opcode, Opcode::Sthu | Opcode::Sthux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Stw | Opcode::Stwu | Opcode::Stwx | Opcode::Stwux | Opcode::Stwbrx => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Stw | Opcode::Stwu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let v = self.load_gpr(insn.rt());
+                let v32 = self.builder.ins().ireduce(types::I32, v);
+                self.store_guest_be32_mmio(ea, v32, insn.opcode == Opcode::Stwbrx);
+                if matches!(insn.opcode, Opcode::Stwu | Opcode::Stwux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Std | Opcode::Stdu | Opcode::Stdx | Opcode::Stdux | Opcode::Stdbrx => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Std | Opcode::Stdu) {
+                    self.ea_ds(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let v = self.load_gpr(insn.rt());
+                let sv = if insn.opcode == Opcode::Stdbrx {
+                    v
+                } else {
+                    self.builder.ins().bswap(v)
+                };
+                self.builder.ins().store(self.mf_guest, sv, ptr, 0);
+                if matches!(insn.opcode, Opcode::Stdu | Opcode::Stdux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+
+            // =========================================================================
+            // Floating-point loads, stores & arithmetic (Step 4.3)
+            // =========================================================================
+            Opcode::Lfs | Opcode::Lfsu | Opcode::Lfsx | Opcode::Lfsux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lfs | Opcode::Lfsu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I32, self.mf_guest, ptr, 0);
+                let sw = self.builder.ins().bswap(raw);
+                let f32v = self.builder.ins().bitcast(types::F32, self.mf_guest, sw);
+                let f64v = self.builder.ins().fpromote(types::F64, f32v);
+                self.store_fpr(insn.rt(), f64v);
+                if matches!(insn.opcode, Opcode::Lfsu | Opcode::Lfsux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Lfd | Opcode::Lfdu | Opcode::Lfdx | Opcode::Lfdux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Lfd | Opcode::Lfdu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let raw = self.builder.ins().load(types::I64, self.mf_guest, ptr, 0);
+                let sw = self.builder.ins().bswap(raw);
+                let f64v = self.builder.ins().bitcast(types::F64, self.mf_guest, sw);
+                self.store_fpr(insn.rt(), f64v);
+                if matches!(insn.opcode, Opcode::Lfdu | Opcode::Lfdux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Stfs | Opcode::Stfsu | Opcode::Stfsx | Opcode::Stfsux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Stfs | Opcode::Stfsu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let f64v = self.load_fpr(insn.rt());
+                let f32v = self.builder.ins().fdemote(types::F32, f64v);
+                let i32v = self.builder.ins().bitcast(types::I32, self.mf_guest, f32v);
+                let sw = self.builder.ins().bswap(i32v);
+                self.builder.ins().store(self.mf_guest, sw, ptr, 0);
+                if matches!(insn.opcode, Opcode::Stfsu | Opcode::Stfsux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Stfd | Opcode::Stfdu | Opcode::Stfdx | Opcode::Stfdux => {
+                self.stats.native_insns += 1;
+                let ea = if matches!(insn.opcode, Opcode::Stfd | Opcode::Stfdu) {
+                    self.ea_d(insn)
+                } else {
+                    self.ea_x(insn)
+                };
+                let ptr = self.guest_ptr(ea);
+                let f64v = self.load_fpr(insn.rt());
+                let i64v = self.builder.ins().bitcast(types::I64, self.mf_guest, f64v);
+                let sw = self.builder.ins().bswap(i64v);
+                self.builder.ins().store(self.mf_guest, sw, ptr, 0);
+                if matches!(insn.opcode, Opcode::Stfdu | Opcode::Stfdux) {
+                    let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                    let ea_z = self.builder.ins().uextend(types::I64, ea32);
+                    self.store_gpr(insn.ra(), ea_z);
+                }
+                false
+            }
+            Opcode::Stfiwx => {
+                self.stats.native_insns += 1;
+                let ea = self.ea_x(insn);
+                let ptr = self.guest_ptr(ea);
+                let f64v = self.load_fpr(insn.rt());
+                let i64v = self.builder.ins().bitcast(types::I64, self.mf_guest, f64v);
+                let low32 = self.builder.ins().ireduce(types::I32, i64v);
+                let sw = self.builder.ins().bswap(low32);
+                self.builder.ins().store(self.mf_guest, sw, ptr, 0);
+                false
+            }
+            Opcode::Fadds
+            | Opcode::Fadd
+            | Opcode::Fsubs
+            | Opcode::Fsub
+            | Opcode::Fdivs
+            | Opcode::Fdiv => {
+                self.stats.native_insns += 1;
+                let a = self.load_fpr(insn.ra());
+                let b = self.load_fpr(insn.rb());
+                let r = match insn.opcode {
+                    Opcode::Fadds | Opcode::Fadd => self.builder.ins().fadd(a, b),
+                    Opcode::Fsubs | Opcode::Fsub => self.builder.ins().fsub(a, b),
+                    _ => self.builder.ins().fdiv(a, b),
+                };
+                let out = if matches!(insn.opcode, Opcode::Fadds | Opcode::Fsubs | Opcode::Fdivs) {
+                    let f32v = self.builder.ins().fdemote(types::F32, r);
+                    self.builder.ins().fpromote(types::F64, f32v)
+                } else {
+                    r
+                };
+                self.store_fpr(insn.rt(), out);
+                false
+            }
+            Opcode::Fmuls | Opcode::Fmul => {
+                self.stats.native_insns += 1;
+                let a = self.load_fpr(insn.ra());
+                let c = self.load_fpr(insn.fc());
+                let r = self.builder.ins().fmul(a, c);
+                let out = if insn.opcode == Opcode::Fmuls {
+                    let f32v = self.builder.ins().fdemote(types::F32, r);
+                    self.builder.ins().fpromote(types::F64, f32v)
+                } else {
+                    r
+                };
+                self.store_fpr(insn.rt(), out);
+                false
+            }
+            Opcode::Fsqrts | Opcode::Fsqrt => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let r = self.builder.ins().sqrt(b);
+                let out = if insn.opcode == Opcode::Fsqrts {
+                    let f32v = self.builder.ins().fdemote(types::F32, r);
+                    self.builder.ins().fpromote(types::F64, f32v)
+                } else {
+                    r
+                };
+                self.store_fpr(insn.rt(), out);
+                false
+            }
+            Opcode::Fmadds
+            | Opcode::Fmadd
+            | Opcode::Fmsubs
+            | Opcode::Fmsub
+            | Opcode::Fnmadds
+            | Opcode::Fnmadd
+            | Opcode::Fnmsubs
+            | Opcode::Fnmsub => {
+                self.stats.native_insns += 1;
+                let a = self.load_fpr(insn.ra());
+                let b = self.load_fpr(insn.rb());
+                let c = self.load_fpr(insn.fc());
+                let prod = self.builder.ins().fmul(a, c);
+                let acc = match insn.opcode {
+                    Opcode::Fmadds | Opcode::Fmadd | Opcode::Fnmadds | Opcode::Fnmadd => {
+                        self.builder.ins().fadd(prod, b)
+                    }
+                    _ => self.builder.ins().fsub(prod, b),
+                };
+                let signed = match insn.opcode {
+                    Opcode::Fnmadds | Opcode::Fnmadd | Opcode::Fnmsubs | Opcode::Fnmsub => {
+                        self.builder.ins().fneg(acc)
+                    }
+                    _ => acc,
+                };
+                let out = if matches!(
+                    insn.opcode,
+                    Opcode::Fmadds | Opcode::Fmsubs | Opcode::Fnmadds | Opcode::Fnmsubs
+                ) {
+                    let f32v = self.builder.ins().fdemote(types::F32, signed);
+                    self.builder.ins().fpromote(types::F64, f32v)
+                } else {
+                    signed
+                };
+                self.store_fpr(insn.rt(), out);
+                false
+            }
+            Opcode::Fsel => {
+                self.stats.native_insns += 1;
+                let a = self.load_fpr(insn.ra());
+                let b = self.load_fpr(insn.rb());
+                let c = self.load_fpr(insn.fc());
+                let zero = self.builder.ins().f64const(0.0);
+                let ge = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThanOrEqual, a, zero);
+                let out = self.builder.ins().select(ge, c, b);
+                self.store_fpr(insn.rt(), out);
+                false
+            }
+            Opcode::Frsp => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let f32v = self.builder.ins().fdemote(types::F32, b);
+                let f64v = self.builder.ins().fpromote(types::F64, f32v);
+                self.store_fpr(insn.rt(), f64v);
+                false
+            }
+            Opcode::Fneg => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let r = self.builder.ins().fneg(b);
+                self.store_fpr(insn.rt(), r);
+                false
+            }
+            Opcode::Fabs => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let r = self.builder.ins().fabs(b);
+                self.store_fpr(insn.rt(), r);
+                false
+            }
+            Opcode::Fnabs => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let a = self.builder.ins().fabs(b);
+                let r = self.builder.ins().fneg(a);
+                self.store_fpr(insn.rt(), r);
+                false
+            }
+            Opcode::Fmr => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                self.store_fpr(insn.rt(), b);
+                false
+            }
+            Opcode::Fcmpu | Opcode::Fcmpo => {
+                self.stats.native_insns += 1;
+                let a = self.load_fpr(insn.ra());
+                let b = self.load_fpr(insn.rb());
+                let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
+                let gt = self.builder.ins().fcmp(FloatCC::GreaterThan, a, b);
+                let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
+                let un = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
+                let lt32 = self.builder.ins().uextend(types::I32, lt);
+                let gt32 = self.builder.ins().uextend(types::I32, gt);
+                let eq32 = self.builder.ins().uextend(types::I32, eq);
+                let un32 = self.builder.ins().uextend(types::I32, un);
+                let b3 = self.builder.ins().ishl_imm_s(lt32, 3);
+                let b2 = self.builder.ins().ishl_imm_s(gt32, 2);
+                let b1 = self.builder.ins().ishl_imm_s(eq32, 1);
+                let t0 = self.builder.ins().bor(b3, b2);
+                let t1 = self.builder.ins().bor(b1, un32);
+                let bits = self.builder.ins().bor(t0, t1);
+                self.set_cr_field_bits(insn.crfd(), bits);
+                false
+            }
+            Opcode::Fcfid => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                let bi = self.builder.ins().bitcast(types::I64, self.mf_guest, b);
+                let f = self.builder.ins().fcvt_from_sint(types::F64, bi);
+                self.store_fpr(insn.rt(), f);
+                false
+            }
+
+            // =========================================================================
+            // Hot VMX128 native paths (Step 4.3)
+            // =========================================================================
+            Opcode::Lvx | Opcode::Lvxl | Opcode::Lvx128 | Opcode::Lvxl128 => {
+                self.stats.native_insns += 1;
+                let ea = self.ea_x(insn);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xFi64);
+                let ptr = self.guest_ptr(aligned);
+                let dst = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                for lane in 0..4i32 {
+                    let raw = self
+                        .builder
+                        .ins()
+                        .load(types::I32, self.mf_guest, ptr, lane * 4);
+                    let sw = self.builder.ins().bswap(raw);
+                    self.store_vr_lane(dst, lane, sw);
+                }
+                false
+            }
+            Opcode::Stvx | Opcode::Stvxl | Opcode::Stvx128 | Opcode::Stvxl128 => {
+                self.stats.native_insns += 1;
+                let ea = self.ea_x(insn);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xFi64);
+                let ptr = self.guest_ptr(aligned);
+                let src = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                for lane in 0..4i32 {
+                    let v = self.load_vr_lane(src, lane);
+                    let sw = self.builder.ins().bswap(v);
+                    self.builder.ins().store(self.mf_guest, sw, ptr, lane * 4);
+                }
+                false
+            }
+            Opcode::Vaddfp
+            | Opcode::Vaddfp128
+            | Opcode::Vsubfp
+            | Opcode::Vsubfp128
+            | Opcode::Vmulfp128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.va128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb())
+                };
+                let va = self.load_vr_f32(a);
+                let vb = self.load_vr_f32(b);
+                let mut out = [va[0]; 4];
+                for i in 0..4 {
+                    out[i] = match insn.opcode {
+                        Opcode::Vaddfp | Opcode::Vaddfp128 => self.builder.ins().fadd(va[i], vb[i]),
+                        Opcode::Vsubfp | Opcode::Vsubfp128 => self.builder.ins().fsub(va[i], vb[i]),
+                        _ => self.builder.ins().fmul(va[i], vb[i]),
+                    };
+                }
+                self.store_vr_f32(d, out);
+                false
+            }
+            Opcode::Vmaddfp128 | Opcode::Vmaddcfp128 | Opcode::Vnmsubfp128 => {
+                self.stats.native_insns += 1;
+                let d = insn.vd128();
+                let va = self.load_vr_f32(insn.va128());
+                let vb = self.load_vr_f32(insn.vb128());
+                let vd = self.load_vr_f32(d);
+                let mut out = [va[0]; 4];
+                for i in 0..4 {
+                    out[i] = match insn.opcode {
+                        Opcode::Vmaddfp128 => {
+                            let p = self.builder.ins().fmul(va[i], vb[i]);
+                            self.builder.ins().fadd(p, vd[i])
+                        }
+                        Opcode::Vmaddcfp128 => {
+                            let p = self.builder.ins().fmul(va[i], vd[i]);
+                            self.builder.ins().fadd(p, vb[i])
+                        }
+                        _ => {
+                            let p = self.builder.ins().fmul(va[i], vd[i]);
+                            let diff = self.builder.ins().fsub(p, vb[i]);
+                            self.builder.ins().fneg(diff)
+                        }
+                    };
+                }
+                self.store_vr_f32(d, out);
+                false
+            }
+            Opcode::Vmsum3fp128 | Opcode::Vmsum4fp128 => {
+                self.stats.native_insns += 1;
+                let va = self.load_vr_f32(insn.va128());
+                let vb = self.load_vr_f32(insn.vb128());
+                let p0 = self.builder.ins().fmul(va[0], vb[0]);
+                let p1 = self.builder.ins().fmul(va[1], vb[1]);
+                let p2 = self.builder.ins().fmul(va[2], vb[2]);
+                let s01 = self.builder.ins().fadd(p0, p1);
+                let mut sum = self.builder.ins().fadd(s01, p2);
+                if insn.opcode == Opcode::Vmsum4fp128 {
+                    let p3 = self.builder.ins().fmul(va[3], vb[3]);
+                    sum = self.builder.ins().fadd(sum, p3);
+                }
+                self.store_vr_f32(insn.vd128(), [sum, sum, sum, sum]);
+                false
+            }
+            Opcode::Vand
+            | Opcode::Vand128
+            | Opcode::Vandc
+            | Opcode::Vandc128
+            | Opcode::Vor
+            | Opcode::Vor128
+            | Opcode::Vxor
+            | Opcode::Vxor128
+            | Opcode::Vnor
+            | Opcode::Vnor128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.va128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb())
+                };
+                for lane in 0..4i32 {
+                    let va = self.load_vr_lane(a, lane);
+                    let vb = self.load_vr_lane(b, lane);
+                    let r = match insn.opcode {
+                        Opcode::Vand | Opcode::Vand128 => self.builder.ins().band(va, vb),
+                        Opcode::Vandc | Opcode::Vandc128 => self.builder.ins().band_not(va, vb),
+                        Opcode::Vor | Opcode::Vor128 => self.builder.ins().bor(va, vb),
+                        Opcode::Vxor | Opcode::Vxor128 => self.builder.ins().bxor(va, vb),
+                        _ => {
+                            let t = self.builder.ins().bor(va, vb);
+                            self.builder.ins().bnot(t)
+                        }
+                    };
+                    self.store_vr_lane(d, lane, r);
+                }
+                false
+            }
+            Opcode::Vspltw | Opcode::Vspltw128 => {
+                self.stats.native_insns += 1;
+                let (d, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.rb())
+                };
+                let lane = self.load_vr_lane(b, i32::from(insn.ra() & 3));
+                for out_lane in 0..4i32 {
+                    self.store_vr_lane(d, out_lane, lane);
+                }
+                false
+            }
+            Opcode::Vspltisw | Opcode::Vspltisw128 => {
+                self.stats.native_insns += 1;
+                let d = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                let v = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(insn.simm5()));
+                for out_lane in 0..4i32 {
+                    self.store_vr_lane(d, out_lane, v);
+                }
+                false
+            }
+            Opcode::Vpermwi128 => {
+                self.stats.native_insns += 1;
+                let perm = insn.vperm_imm();
+                let b = insn.vb128();
+                let lanes = [
+                    self.load_vr_lane(b, 0),
+                    self.load_vr_lane(b, 1),
+                    self.load_vr_lane(b, 2),
+                    self.load_vr_lane(b, 3),
+                ];
+                let d = insn.vd128();
+                self.store_vr_lane(d, 0, lanes[((perm >> 6) & 3) as usize]);
+                self.store_vr_lane(d, 1, lanes[((perm >> 4) & 3) as usize]);
+                self.store_vr_lane(d, 2, lanes[((perm >> 2) & 3) as usize]);
+                self.store_vr_lane(d, 3, lanes[(perm & 3) as usize]);
+                false
+            }
+
+            // =========================================================================
+            // All remaining rare/complex instructions: exact C-ABI fallback to xenrust-cpu
+            // =========================================================================
+            _ => {
+                let _ = self.func;
+                self.emit_fallback(pc, insn.raw);
+                false
+            }
+        }
+    }
+}

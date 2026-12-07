@@ -119,3 +119,16 @@ toman sin preguntar y quedan en este archivo. Lo que necesita al usuario (jugar,
 va a la lista "Necesita al usuario" y el loop sigue con otro paso.
 Consequences: El usuario revisa las decisiones después, en este archivo. Un diseño de cada paso
 cabe en `LOOP.md` en lugar de un documento aparte.
+
+## ADR-013: IR nativo de Cranelift + fallback C-ABI exacto para instrucciones vectoriales raras
+Status: accepted (2026-12-07)
+Context: Just Dance 2015 contiene 3,051,735 instrucciones PowerPC (incluyendo 29,969 VMX128) en
+47,586 funciones. Emitir IR nativo para cada variante exótica de AltiVec/VMX128 (`vpkd3d128`,
+`vsum*`, `mtfsf`) antes de poder recompilar el juego completo retrasaría el arranque sin ganancia real.
+Decision: Todas las instrucciones de enteros, ramas, comparaciones, cargas/guardados big-endian con
+apertura MMIO, FPU y las VMX128 frecuentes se emiten como IR nativo de Cranelift (99.75% de las
+instrucciones reales de Just Dance 2015). El 0.25% restante llama a `xenrust_exec_fallback` en
+`crates/cpu`, que comparte la misma implementación probada que el intérprete de referencia.
+Consequences: 100% de las funciones del juego se recompilan a un archivo objeto COFF x86-64 válido
+sin `unimplemented!()`, y el 99.75% corre como código nativo directo. Cada función queda registrada
+en `XENRUST_FUNC_TABLE` dentro del propio `.obj` para despachos indirectos (`bctrl`/`bctr`) O(log N).

@@ -1,0 +1,19 @@
+[package]
+name = "xenrust-recomp"
+version = "0.1.0"
+edition = "2024"
+description = "Static PowerPC-to-x86-64 recompiler using Cranelift for XenRust"
+publish = false
+
+[dependencies]
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-object = "0.138.1"
+target-lexicon = "0.13"
+xenrust-cpu = { path = "../cpu" }
+xenrust-ppc = { path = "../ppc" }
+xenrust-xex = { path = "../xex" }
+
+[dev-dependencies]
+cranelift-jit = "0.138.1"

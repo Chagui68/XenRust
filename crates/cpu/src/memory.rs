@@ -1,0 +1,492 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Mutex;
+
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
+
+/// Total guest 32-bit virtual address space size (4 GiB).
+pub const GUEST_SPACE_SIZE: usize = 0x1_0000_0000;
+/// Granularity at which guest pages are committed in Windows virtual memory (64 KiB).
+pub const COMMIT_GRANULE: u32 = 0x1_0000;
+/// GPU MMIO register aperture start (`0x7FC8_0000..=0x7FFF_FFFF`).
+pub const MMIO_START: u32 = 0x7FC8_0000;
+pub const MMIO_END: u32 = 0x8000_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryError {
+    ReserveFailed,
+    CommitFailed { addr: u32, size: u32 },
+    OutOfMemory,
+}
+
+impl fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReserveFailed => write!(f, "failed to reserve 4 GiB guest address space"),
+            Self::CommitFailed { addr, size } => {
+                write!(
+                    f,
+                    "failed to commit guest memory at 0x{addr:08X} (size 0x{size:X})"
+                )
+            }
+            Self::OutOfMemory => write!(f, "guest memory allocator exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryError {}
+
+/// Tracks virtual/physical heap bump allocations and committed 64 KiB granules inside
+/// the reserved 4 GiB Xbox 360 address space.
+struct MemoryBookkeeping {
+    committed_granules: Vec<bool>,
+    /// Maps 4 KiB physical page index (`pa >> 12`, `0..0x20000`) -> virtual base address
+    /// where that physical page is mapped (`0xA000_0000`, `0xC000_0000`, or `0xE000_0000`).
+    phys_to_va: Vec<u32>,
+    /// Next free address for system/user 4 KiB heap (`0x0001_0000..0x3FFF_FFFF`).
+    next_virt_4k: u32,
+    /// Next free address for user 64 KiB heap (`0x4000_0000..0x6FFF_FFFF`).
+    next_virt_64k: u32,
+    /// Next stack top (`0x7EFF_0000` downward to `0x7000_0000`).
+    next_stack_top: u32,
+    /// Next physical allocation offset (`0x0100_0000..0x1FE0_0000`, leaving low 16 MiB for GPU writeback).
+    next_phys: u32,
+    /// Allocation sizes by guest virtual base address (for `MmQueryAllocationSize` / `NtFreeVirtualMemory`).
+    allocations: BTreeMap<u32, u32>,
+}
+
+/// Reserved contiguous 4 GiB guest virtual address space for Xbox 360 execution.
+///
+/// Big-endian loads/stores from recompiled code access `base.add(guest_addr as usize)` directly.
+pub struct GuestMemory {
+    base: *mut u8,
+    book: Mutex<MemoryBookkeeping>,
+}
+
+// SAFETY: GuestMemory owns a process-wide VirtualAlloc reservation and guards metadata with Mutex.
+// Guest threads share memory coherently just like Xbox 360 hardware threads.
+unsafe impl Send for GuestMemory {}
+unsafe impl Sync for GuestMemory {}
+
+impl GuestMemory {
+    /// Reserves a contiguous 4 GiB guest virtual address space (`PAGE_NOACCESS`, 0 physical RAM until committed).
+    pub fn new() -> Result<Self, MemoryError> {
+        let base = reserve_4gib()?;
+        let granules = GUEST_SPACE_SIZE / (COMMIT_GRANULE as usize);
+        Ok(Self {
+            base,
+            book: Mutex::new(MemoryBookkeeping {
+                committed_granules: vec![false; granules],
+                phys_to_va: vec![0; 0x2_0000],
+                next_virt_4k: 0x0002_0000,
+                next_virt_64k: 0x4000_0000,
+                next_stack_top: 0x7EF0_0000,
+                next_phys: 0x0100_0000,
+                allocations: BTreeMap::new(),
+            }),
+        })
+    }
+
+    /// Creates a non-owning `GuestMemory` view over an existing 4 GiB `base` pointer.
+    /// MUST be wrapped in `ManuallyDrop` so `Drop` does not free the borrowed reservation.
+    pub(crate) fn from_borrowed_base(base: *mut u8) -> Self {
+        Self {
+            base,
+            book: Mutex::new(MemoryBookkeeping {
+                committed_granules: Vec::new(),
+                phys_to_va: Vec::new(),
+                next_virt_4k: 0,
+                next_virt_64k: 0,
+                next_stack_top: 0,
+                next_phys: 0,
+                allocations: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Raw base pointer of the 4 GiB guest virtual address space.
+    #[inline]
+    pub const fn base_ptr(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// Commits `[guest_addr, guest_addr + size)` as readable and writable guest memory.
+    pub fn commit(&self, guest_addr: u32, size: u32) -> Result<(), MemoryError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let start_g = (guest_addr / COMMIT_GRANULE) as usize;
+        let end_addr = u64::from(guest_addr) + u64::from(size);
+        let end_g = end_addr.div_ceil(u64::from(COMMIT_GRANULE)).min(0x1_0000) as usize;
+
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = start_g;
+        while g < end_g {
+            if !book.committed_granules[g] {
+                let run_start = g;
+                while g < end_g && !book.committed_granules[g] {
+                    g += 1;
+                }
+                let run_off = run_start * (COMMIT_GRANULE as usize);
+                let run_len = (g - run_start) * (COMMIT_GRANULE as usize);
+                commit_range(self.base, run_off, run_len)?;
+                for slot in &mut book.committed_granules[run_start..g] {
+                    *slot = true;
+                }
+            } else {
+                g += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates zeroed memory from the system/4 KiB virtual heap (`0x0002_0000..0x3FFF_FFFF`).
+    pub fn alloc_system(&self, size: u32, align: u32) -> Result<u32, MemoryError> {
+        let align = align.max(0x10).next_power_of_two();
+        let size = size.max(1);
+        let addr = {
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            let aligned = align_up(book.next_virt_4k, align);
+            let next = aligned
+                .checked_add(align_up(size, 0x1000))
+                .ok_or(MemoryError::OutOfMemory)?;
+            if next >= 0x3FFF_0000 {
+                return Err(MemoryError::OutOfMemory);
+            }
+            book.next_virt_4k = next;
+            book.allocations.insert(aligned, size);
+            aligned
+        };
+        self.commit(addr, size)?;
+        Ok(addr)
+    }
+
+    /// Allocates zeroed memory from the user virtual heap (`0x4000_0000..0x6FFF_FFFF` for 64 KiB,
+    /// or `0x0002_0000..0x3FFF_FFFF` for 4 KiB).
+    pub fn alloc_virtual(
+        &self,
+        requested: u32,
+        size: u32,
+        large_pages: bool,
+    ) -> Result<u32, MemoryError> {
+        let size = align_up(
+            size.max(0x1000),
+            if large_pages { 0x1_0000 } else { 0x1000 },
+        );
+        if requested != 0 {
+            self.commit(requested, size)?;
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            book.allocations.insert(requested, size);
+            return Ok(requested);
+        }
+        if !large_pages {
+            return self.alloc_system(size, 0x1000);
+        }
+        let addr = {
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            let aligned = align_up(book.next_virt_64k, 0x1_0000);
+            let next = aligned.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
+            if next >= 0x6FFF_0000 {
+                return Err(MemoryError::OutOfMemory);
+            }
+            book.next_virt_64k = next;
+            book.allocations.insert(aligned, size);
+            aligned
+        };
+        self.commit(addr, size)?;
+        Ok(addr)
+    }
+
+    /// Allocates a thread stack in `0x7000_0000..0x7EF0_0000`, returning `(stack_limit, stack_base)`.
+    pub fn alloc_stack(&self, stack_size: u32) -> Result<(u32, u32), MemoryError> {
+        let size = align_up(stack_size.max(0x1_0000), 0x1_0000);
+        let (limit, base) = {
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            // Leave a 64 KiB guard gap above and below.
+            let base = book.next_stack_top;
+            let limit = base.checked_sub(size).ok_or(MemoryError::OutOfMemory)?;
+            if limit < 0x7001_0000 {
+                return Err(MemoryError::OutOfMemory);
+            }
+            book.next_stack_top = limit - 0x1_0000;
+            book.allocations.insert(limit, size);
+            (limit, base)
+        };
+        self.commit(limit, size)?;
+        Ok((limit, base))
+    }
+
+    /// Allocates physical memory mapped into `0xA000_0000..0xBFFF_FFFF` (or `0xE000_0000` for 4 KiB),
+    /// returning the guest virtual address.
+    pub fn alloc_physical(&self, size: u32, align: u32) -> Result<u32, MemoryError> {
+        let align = align.max(0x1000).next_power_of_two();
+        let size = align_up(size.max(0x1000), 0x1000);
+        let (va, phys) = {
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+            let phys = align_up(book.next_phys, align);
+            let next = phys.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
+            if next >= 0x1FE0_0000 {
+                return Err(MemoryError::OutOfMemory);
+            }
+            book.next_phys = next;
+            let va = 0xA000_0000u32 + phys;
+            let first_page = (phys >> 12) as usize;
+            let page_count = (size >> 12) as usize;
+            for p in first_page..(first_page + page_count).min(book.phys_to_va.len()) {
+                book.phys_to_va[p] = 0xA000_0000 + ((p as u32) << 12);
+            }
+            book.allocations.insert(va, size);
+            (va, phys)
+        };
+        self.commit(va, size)?;
+        // Also commit low 0xC000_0000 mirror if needed later; GPU reads resolve through `phys_to_va`.
+        let _ = phys;
+        Ok(va)
+    }
+
+    /// Queries the size of a prior allocation (`MmQueryAllocationSize`).
+    pub fn query_allocation_size(&self, guest_addr: u32) -> Option<u32> {
+        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        book.allocations.get(&guest_addr).copied()
+    }
+
+    /// Converts a guest virtual address to a 29-bit Xbox 360 physical address (`MmGetPhysicalAddress`).
+    #[inline]
+    pub const fn virtual_to_physical(guest_addr: u32) -> u32 {
+        guest_addr & 0x1FFF_FFFF
+    }
+
+    /// Resolves a 29-bit physical address back to the mapped guest virtual address.
+    pub fn physical_to_virtual(&self, phys_addr: u32) -> u32 {
+        let pa = phys_addr & 0x1FFF_FFFF;
+        let page = (pa >> 12) as usize;
+        let off = pa & 0xFFF;
+        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&va_page) = book.phys_to_va.get(page)
+            && va_page != 0
+        {
+            return va_page + off;
+        }
+        0xA000_0000 + pa
+    }
+
+    /// Copies a byte slice into guest virtual memory, committing pages as needed.
+    pub fn write_bytes(&self, guest_addr: u32, data: &[u8]) -> Result<(), MemoryError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let len = u32::try_from(data.len()).map_err(|_| MemoryError::OutOfMemory)?;
+        self.commit(guest_addr, len)?;
+        // SAFETY: `[guest_addr, guest_addr + data.len())` was just committed inside our 4 GiB reservation.
+        unsafe {
+            let dst = self.base.add(guest_addr as usize);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        }
+        Ok(())
+    }
+
+    /// Reads `len` bytes out of guest virtual memory into a `Vec<u8>`.
+    pub fn read_bytes(&self, guest_addr: u32, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let _ = self.commit(guest_addr, len as u32);
+        let mut out = vec![0u8; len];
+        // SAFETY: `commit` ensures the pages inside our 4 GiB reservation are readable.
+        unsafe {
+            let src = self.base.add(guest_addr as usize);
+            std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
+        }
+        out
+    }
+
+    /// Reads a null-terminated ASCII/UTF-8 C string from guest memory (capped at `max_len`).
+    pub fn read_c_string(&self, guest_addr: u32, max_len: usize) -> String {
+        if guest_addr == 0 || max_len == 0 {
+            return String::new();
+        }
+        let mut bytes = Vec::new();
+        for i in 0..max_len {
+            let b = self.read_u8(guest_addr.wrapping_add(i as u32));
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[inline]
+    pub fn read_u8(&self, addr: u32) -> u8 {
+        // SAFETY: caller accesses committed guest memory within the 4 GiB reservation.
+        unsafe { *self.base.add(addr as usize) }
+    }
+
+    #[inline]
+    pub fn write_u8(&self, addr: u32, val: u8) {
+        // SAFETY: caller accesses committed guest memory within the 4 GiB reservation.
+        unsafe {
+            *self.base.add(addr as usize) = val;
+        }
+    }
+
+    #[inline]
+    pub fn read_be_u16(&self, addr: u32) -> u16 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u16>()).to_be() }
+    }
+
+    #[inline]
+    pub fn write_be_u16(&self, addr: u32, val: u16) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u16>(), val.to_be());
+        }
+    }
+
+    #[inline]
+    pub fn read_be_u32(&self, addr: u32) -> u32 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u32>()).to_be() }
+    }
+
+    #[inline]
+    pub fn write_be_u32(&self, addr: u32, val: u32) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u32>(), val.to_be());
+        }
+    }
+
+    #[inline]
+    pub fn read_be_u64(&self, addr: u32) -> u64 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u64>()).to_be() }
+    }
+
+    #[inline]
+    pub fn write_be_u64(&self, addr: u32, val: u64) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u64>(), val.to_be());
+        }
+    }
+
+    #[inline]
+    pub fn read_le_u16(&self, addr: u32) -> u16 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u16>()).to_le() }
+    }
+
+    #[inline]
+    pub fn write_le_u16(&self, addr: u32, val: u16) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u16>(), val.to_le());
+        }
+    }
+
+    #[inline]
+    pub fn read_le_u32(&self, addr: u32) -> u32 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u32>()).to_le() }
+    }
+
+    #[inline]
+    pub fn write_le_u32(&self, addr: u32, val: u32) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u32>(), val.to_le());
+        }
+    }
+
+    #[inline]
+    pub fn read_le_u64(&self, addr: u32) -> u64 {
+        // SAFETY: unaligned read inside the 4 GiB guest reservation.
+        unsafe { std::ptr::read_unaligned(self.base.add(addr as usize).cast::<u64>()).to_le() }
+    }
+
+    #[inline]
+    pub fn write_le_u64(&self, addr: u32, val: u64) {
+        // SAFETY: unaligned write inside the 4 GiB guest reservation.
+        unsafe {
+            std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u64>(), val.to_le());
+        }
+    }
+
+    /// Reads 16 big-endian bytes into 4 host-endian `u32` lanes.
+    #[inline]
+    pub fn read_be_u128_lanes(&self, addr: u32) -> [u32; 4] {
+        [
+            self.read_be_u32(addr),
+            self.read_be_u32(addr.wrapping_add(4)),
+            self.read_be_u32(addr.wrapping_add(8)),
+            self.read_be_u32(addr.wrapping_add(12)),
+        ]
+    }
+
+    /// Writes 4 host-endian `u32` lanes as 16 big-endian bytes.
+    #[inline]
+    pub fn write_be_u128_lanes(&self, addr: u32, lanes: [u32; 4]) {
+        self.write_be_u32(addr, lanes[0]);
+        self.write_be_u32(addr.wrapping_add(4), lanes[1]);
+        self.write_be_u32(addr.wrapping_add(8), lanes[2]);
+        self.write_be_u32(addr.wrapping_add(12), lanes[3]);
+    }
+}
+
+impl Drop for GuestMemory {
+    fn drop(&mut self) {
+        release_4gib(self.base);
+    }
+}
+
+#[inline]
+const fn align_up(val: u32, align: u32) -> u32 {
+    (val + align - 1) & !(align - 1)
+}
+
+#[cfg(windows)]
+fn reserve_4gib() -> Result<*mut u8, MemoryError> {
+    // SAFETY: Reserving 4 GiB of virtual address space with PAGE_NOACCESS commits zero RAM.
+    let ptr = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            GUEST_SPACE_SIZE,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+        )
+    };
+    if ptr.is_null() {
+        Err(MemoryError::ReserveFailed)
+    } else {
+        Ok(ptr.cast::<u8>())
+    }
+}
+
+#[cfg(windows)]
+fn commit_range(base: *mut u8, offset: usize, len: usize) -> Result<(), MemoryError> {
+    // SAFETY: `[offset, offset + len)` lies inside the 4 GiB VirtualAlloc reservation owned by GuestMemory.
+    let ptr = unsafe { VirtualAlloc(base.add(offset).cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+    if ptr.is_null() {
+        Err(MemoryError::CommitFailed {
+            addr: offset as u32,
+            size: len as u32,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn release_4gib(base: *mut u8) {
+    if !base.is_null() {
+        // SAFETY: `base` was returned by `VirtualAlloc(MEM_RESERVE)`.
+        unsafe {
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
