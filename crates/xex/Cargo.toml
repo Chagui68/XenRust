@@ -1,0 +1,9 @@
+[package]
+name = "xenrust-xex"
+version = "0.1.0"
+edition = "2024"
+description = "Reads Xbox 360 XEX2 executables into a PE image for XenRust"
+publish = false
+
+[dependencies]
+aes = "0.8.4"

@@ -1,0 +1,8 @@
+[package]
+name = "xenrust-iso"
+version = "0.1.0"
+edition = "2024"
+description = "Reads Xbox 360 XDVDFS disc images (XGD1/XGD2/XGD3/XISO) for XenRust"
+publish = false
+
+[dependencies]

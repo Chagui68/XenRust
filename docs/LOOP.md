@@ -20,10 +20,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | Paso | Qué | Estado |
 | --- | --- | --- |
 | 1 | Kinect nativo (`crates/kinect`) | done, salvo la prueba del usuario |
-| 2.1 | XEX: cabecera, cabeceras opcionales, info de seguridad | open |
-| 2.2 | XEX: descifrado AES y compresión básica a imagen PE, igual a `out/default_pe.bin` | open |
-| 2.3 | XEX: secciones PE e imports (bibliotecas, ordinales, direcciones de thunks) | open |
-| 8.1 | Disco: leer archivos del ISO (XDVDFS) | open |
+| 2.1 | XEX: cabecera, cabeceras opcionales, info de seguridad | done (`crates/xex`) |
+| 2.2 | XEX: descifrado AES y compresión básica a imagen PE, igual a `out/default_pe.bin` | done (18,153,472 B idéntico byte a byte a `default_pe.bin`) |
+| 2.3 | XEX: secciones PE e imports (bibliotecas, ordinales, direcciones de thunks) | done (207 `xboxkrnl.exe` + 181 `xam.xex` = 388 imports) |
+| 8.1 | Disco: leer archivos del ISO (XDVDFS) | done (`crates/iso`, 227 entradas y `default.xex` idéntico al disco XGD3) |
 | 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | open |
 | 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | open |
 | 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | open |
