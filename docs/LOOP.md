@@ -24,9 +24,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 2.2 | XEX: descifrado AES y compresión básica a imagen PE, igual a `out/default_pe.bin` | done (18,153,472 B idéntico byte a byte a `default_pe.bin`) |
 | 2.3 | XEX: secciones PE e imports (bibliotecas, ordinales, direcciones de thunks) | done (207 `xboxkrnl.exe` + 181 `xam.xex` = 388 imports) |
 | 8.1 | Disco: leer archivos del ISO (XDVDFS) | done (`crates/iso`, 227 entradas y `default.xex` idéntico al disco XGD3) |
-| 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | open |
-| 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | open |
-| 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | open |
+| 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | done (`crates/ppc`: 3,051,735 instrucciones decodificadas, 0 desconocidas, 100.00%, 29,969 VMX128) |
+| 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | done (41,023 `.pdata`, 47,586 funciones, 145 tablas de switch) |
+| 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | done (`XMsgInProcessCall` `0x82FE0940`, `PsCamDeviceRequest` `0x82FE0570`, submit `0x82B7E420`, shutdown `0x82B7E450`, consumers `0x823D2F70`/`0x823D8A10`/`0x82CD5DC8`) |
 | 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | open |
 | 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | open |
 | 4.3 | Traducción: punto flotante y VMX128 | open |

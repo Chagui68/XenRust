@@ -1983,6 +1983,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenrust-ppc"
+version = "0.1.0"
+dependencies = [
+ "xenrust-xex",
+]
+
+[[package]]
 name = "xenrust-xex"
 version = "0.1.0"
 dependencies = [

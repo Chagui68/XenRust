@@ -1,0 +1,9 @@
+[package]
+name = "xenrust-ppc"
+version = "0.1.0"
+edition = "2024"
+description = "Xbox 360 Xenon PowerPC decoder, function/switch analyzer, and XDK NUI locator for XenRust"
+publish = false
+
+[dependencies]
+xenrust-xex = { path = "../xex" }
