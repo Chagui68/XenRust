@@ -1,0 +1,8 @@
+/target/
+# Game files never enter the repository: each user dumps their own copy.
+*.iso
+*.xex
+*.ipk
+/game/
+# Code recompiled from a game's executable is derived from the game: kept local only.
+/generated/
