@@ -1,0 +1,279 @@
+//! One dispatcher for every waitable kernel object, as in the NT kernel the Xbox 360 runs: each
+//! object is a guest `DISPATCHER_HEADER` (type byte at +0, signal state at +4), handles point at
+//! those headers, and every signal and wait happens under one lock. `Ke*` calls on pointers and
+//! `Nt*` calls on handles therefore see the same objects.
+
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use xenrust_cpu::GuestMemory;
+
+use crate::objects::status;
+
+/// `DISPATCHER_HEADER.type` values.
+pub mod kind {
+    pub const NOTIFICATION_EVENT: u8 = 0;
+    pub const SYNCHRONIZATION_EVENT: u8 = 1;
+    pub const MUTANT: u8 = 2;
+    pub const SEMAPHORE: u8 = 5;
+    pub const THREAD: u8 = 6;
+    pub const SYNCHRONIZATION_TIMER: u8 = 9;
+}
+
+#[derive(Default)]
+pub struct Dispatcher {
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Dispatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Writes a fresh header: type, signal state, and an empty wait list pointing at itself.
+    pub fn init(&self, mem: &GuestMemory, obj: u32, kind: u8, signal: i32) {
+        let _g = self.lock.lock().unwrap();
+        write_header(mem, obj, kind, signal);
+        self.cv.notify_all();
+    }
+
+    pub fn init_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32, limit: i32) {
+        let _g = self.lock.lock().unwrap();
+        write_header(mem, obj, kind::SEMAPHORE, count);
+        mem.write_be_u32(obj + SEMAPHORE_LIMIT, limit as u32);
+        self.cv.notify_all();
+    }
+
+    /// `owner` 0 leaves the mutant free (signal 1); otherwise that thread holds it once.
+    pub fn init_mutant(&self, mem: &GuestMemory, obj: u32, owner: u32) {
+        let _g = self.lock.lock().unwrap();
+        write_header(mem, obj, kind::MUTANT, if owner == 0 { 1 } else { 0 });
+        mem.write_be_u32(obj + MUTANT_OWNER, owner);
+        self.cv.notify_all();
+    }
+
+    /// Signals the object and returns its previous signal state.
+    pub fn set(&self, mem: &GuestMemory, obj: u32) -> i32 {
+        let _g = self.lock.lock().unwrap();
+        let prev = signal(mem, obj);
+        set_signal(mem, obj, 1);
+        self.cv.notify_all();
+        prev
+    }
+
+    pub fn reset(&self, mem: &GuestMemory, obj: u32) -> i32 {
+        let _g = self.lock.lock().unwrap();
+        let prev = signal(mem, obj);
+        set_signal(mem, obj, 0);
+        prev
+    }
+
+    /// Adds `count`, capped at the semaphore's limit; returns the previous count.
+    pub fn release_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32) -> i32 {
+        let _g = self.lock.lock().unwrap();
+        let prev = signal(mem, obj);
+        let limit = mem.read_be_u32(obj + SEMAPHORE_LIMIT) as i32;
+        let next = prev.saturating_add(count);
+        set_signal(mem, obj, if limit > 0 { next.min(limit) } else { next });
+        self.cv.notify_all();
+        prev
+    }
+
+    /// Drops one hold if `thread` owns the mutant; returns the previous signal state.
+    pub fn release_mutant(&self, mem: &GuestMemory, obj: u32, thread: u32) -> i32 {
+        let _g = self.lock.lock().unwrap();
+        let prev = signal(mem, obj);
+        if mem.read_be_u32(obj + MUTANT_OWNER) == thread && prev < 1 {
+            set_signal(mem, obj, prev + 1);
+            if prev + 1 == 1 {
+                mem.write_be_u32(obj + MUTANT_OWNER, 0);
+            }
+            self.cv.notify_all();
+        }
+        prev
+    }
+
+    /// Waits until one object (`wait_all` false) or every object is signaled, consuming what
+    /// it takes. Returns the index of the object taken, `SUCCESS` for wait-all, or `TIMEOUT`.
+    pub fn wait(
+        &self,
+        mem: &GuestMemory,
+        objs: &[u32],
+        wait_all: bool,
+        thread: u32,
+        timeout: Option<Duration>,
+    ) -> u32 {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut g = self.lock.lock().unwrap();
+        loop {
+            if wait_all {
+                if objs.iter().all(|&o| is_signaled(mem, o, thread)) {
+                    objs.iter().for_each(|&o| consume(mem, o, thread));
+                    return status::SUCCESS;
+                }
+            } else if let Some(i) = objs.iter().position(|&o| is_signaled(mem, o, thread)) {
+                consume(mem, objs[i], thread);
+                return i as u32;
+            }
+            // Guest code may also flip a header in memory without calling us, so never sleep long.
+            let slice = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return status::TIMEOUT;
+                    }
+                    (d - now).min(POLL)
+                }
+                None => POLL,
+            };
+            g = self.cv.wait_timeout(g, slice).unwrap().0;
+        }
+    }
+}
+
+const SIGNAL_STATE: u32 = 4;
+const WAIT_LIST: u32 = 8;
+const SEMAPHORE_LIMIT: u32 = 0x10;
+const MUTANT_OWNER: u32 = 0x18;
+const POLL: Duration = Duration::from_millis(10);
+
+pub(crate) fn write_header(mem: &GuestMemory, obj: u32, kind: u8, signal: i32) {
+    mem.write_u8(obj, kind);
+    set_signal(mem, obj, signal);
+    mem.write_be_u32(obj + WAIT_LIST, obj + WAIT_LIST);
+    mem.write_be_u32(obj + WAIT_LIST + 4, obj + WAIT_LIST);
+}
+
+fn signal(mem: &GuestMemory, obj: u32) -> i32 {
+    mem.read_be_u32(obj + SIGNAL_STATE) as i32
+}
+
+fn set_signal(mem: &GuestMemory, obj: u32, v: i32) {
+    mem.write_be_u32(obj + SIGNAL_STATE, v as u32);
+}
+
+/// Null or unmapped objects count as signaled so a bad pointer cannot hang a thread forever.
+fn is_signaled(mem: &GuestMemory, obj: u32, thread: u32) -> bool {
+    if obj == 0 || !mem.is_committed(obj) {
+        return true;
+    }
+    let s = signal(mem, obj);
+    match mem.read_u8(obj) {
+        kind::MUTANT => s > 0 || mem.read_be_u32(obj + MUTANT_OWNER) == thread,
+        _ => s > 0,
+    }
+}
+
+fn consume(mem: &GuestMemory, obj: u32, thread: u32) {
+    if obj == 0 || !mem.is_committed(obj) {
+        return;
+    }
+    match mem.read_u8(obj) {
+        kind::SYNCHRONIZATION_EVENT | kind::SYNCHRONIZATION_TIMER => set_signal(mem, obj, 0),
+        kind::SEMAPHORE => set_signal(mem, obj, signal(mem, obj) - 1),
+        kind::MUTANT => {
+            set_signal(mem, obj, signal(mem, obj) - 1);
+            mem.write_be_u32(obj + MUTANT_OWNER, thread);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const NOW: Option<Duration> = Some(Duration::ZERO);
+
+    fn objects(n: usize) -> (Arc<GuestMemory>, Vec<u32>) {
+        let mem = GuestMemory::new().expect("guest memory");
+        let objs = (0..n)
+            .map(|_| mem.alloc_system(0x20, 16).expect("object"))
+            .collect();
+        (Arc::new(mem), objs)
+    }
+
+    #[test]
+    fn wait_any_returns_the_index_of_the_signaled_object() {
+        let (mem, o) = objects(2);
+        let d = Dispatcher::new();
+        d.init(&mem, o[0], kind::NOTIFICATION_EVENT, 0);
+        d.init(&mem, o[1], kind::NOTIFICATION_EVENT, 0);
+        assert_eq!(d.wait(&mem, &o, false, 1, NOW), status::TIMEOUT);
+        d.set(&mem, o[1]);
+        assert_eq!(d.wait(&mem, &o, false, 1, NOW), 1);
+    }
+
+    #[test]
+    fn wait_all_needs_every_object() {
+        let (mem, o) = objects(2);
+        let d = Dispatcher::new();
+        d.init(&mem, o[0], kind::SYNCHRONIZATION_EVENT, 1);
+        d.init(&mem, o[1], kind::SYNCHRONIZATION_EVENT, 0);
+        assert_eq!(d.wait(&mem, &o, true, 1, NOW), status::TIMEOUT);
+        assert_eq!(
+            d.wait(&mem, &o[..1], false, 1, NOW),
+            0,
+            "a failed wait-all consumed o[0]"
+        );
+        d.set(&mem, o[0]);
+        d.set(&mem, o[1]);
+        assert_eq!(d.wait(&mem, &o, true, 1, NOW), status::SUCCESS);
+        assert_eq!(d.wait(&mem, &o[..1], false, 1, NOW), status::TIMEOUT);
+    }
+
+    #[test]
+    fn a_synchronization_event_releases_one_wait_and_a_notification_event_all() {
+        let (mem, o) = objects(2);
+        let d = Dispatcher::new();
+        d.init(&mem, o[0], kind::SYNCHRONIZATION_EVENT, 1);
+        d.init(&mem, o[1], kind::NOTIFICATION_EVENT, 1);
+        assert_eq!(d.wait(&mem, &o[..1], false, 1, NOW), 0);
+        assert_eq!(d.wait(&mem, &o[..1], false, 1, NOW), status::TIMEOUT);
+        assert_eq!(d.wait(&mem, &o[1..], false, 1, NOW), 0);
+        assert_eq!(d.wait(&mem, &o[1..], false, 1, NOW), 0);
+        assert_eq!(d.reset(&mem, o[1]), 1);
+        assert_eq!(d.wait(&mem, &o[1..], false, 1, NOW), status::TIMEOUT);
+    }
+
+    #[test]
+    fn a_mutant_is_recursive_for_its_owner_and_blocks_others() {
+        let (mem, o) = objects(1);
+        let d = Dispatcher::new();
+        d.init_mutant(&mem, o[0], 0);
+        assert_eq!(d.wait(&mem, &o, false, 7, NOW), 0);
+        assert_eq!(d.wait(&mem, &o, false, 7, NOW), 0);
+        assert_eq!(d.wait(&mem, &o, false, 8, NOW), status::TIMEOUT);
+        d.release_mutant(&mem, o[0], 7);
+        assert_eq!(d.wait(&mem, &o, false, 8, NOW), status::TIMEOUT);
+        d.release_mutant(&mem, o[0], 7);
+        assert_eq!(d.wait(&mem, &o, false, 8, NOW), 0);
+    }
+
+    #[test]
+    fn a_semaphore_counts_down_and_stops_at_its_limit() {
+        let (mem, o) = objects(1);
+        let d = Dispatcher::new();
+        d.init_semaphore(&mem, o[0], 1, 2);
+        assert_eq!(d.release_semaphore(&mem, o[0], 5), 1);
+        assert_eq!(d.wait(&mem, &o, false, 1, NOW), 0);
+        assert_eq!(d.wait(&mem, &o, false, 1, NOW), 0);
+        assert_eq!(d.wait(&mem, &o, false, 1, NOW), status::TIMEOUT);
+    }
+
+    #[test]
+    fn an_infinite_wait_wakes_when_another_thread_signals() {
+        let (mem, o) = objects(1);
+        let d = Arc::new(Dispatcher::new());
+        d.init(&mem, o[0], kind::SYNCHRONIZATION_EVENT, 0);
+        let (d2, mem2, obj) = (Arc::clone(&d), Arc::clone(&mem), o[0]);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            d2.set(&mem2, obj);
+        });
+        assert_eq!(d.wait(&mem, &o, false, 1, None), 0);
+        setter.join().unwrap();
+    }
+}

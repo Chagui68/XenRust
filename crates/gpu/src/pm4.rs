@@ -107,8 +107,12 @@ pub struct CommandProcessor {
     pub bin_mask: u64,
     pub bin_select: u64,
     pub frame_counter: u64,
+    /// Xenia's `counter_`: counts vblanks and swaps; `EVENT_WRITE_SHD` fences can write it.
+    pub vblank_counter: u32,
     pub packets_processed: u64,
     pub pending_commands: Vec<GpuCommand>,
+    /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
+    pending_interrupts: Vec<u32>,
 }
 
 impl Default for CommandProcessor {
@@ -134,9 +138,21 @@ impl CommandProcessor {
             bin_mask: u64::MAX,
             bin_select: u64::MAX,
             frame_counter: 0,
+            vblank_counter: 0,
             packets_processed: 0,
             pending_commands: Vec::new(),
+            pending_interrupts: Vec::new(),
         }
+    }
+
+    /// One display vblank (60 Hz): advances the counter fences read.
+    pub fn vblank(&mut self) {
+        self.vblank_counter = self.vblank_counter.wrapping_add(1);
+    }
+
+    /// Takes the CPU indexes of `PM4_INTERRUPT` packets executed since the last call.
+    pub fn take_interrupts(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_interrupts)
     }
 
     /// Configures the primary PM4 ring buffer (`VdInitializeRingBuffer(ptr, size_log2)`).
@@ -180,7 +196,8 @@ impl CommandProcessor {
         }
     }
 
-    /// Drains all PM4 packets from `read_ptr` up to `write_ptr` and writes back `read_ptr`.
+    /// Drains PM4 packets from `read_ptr` up to `write_ptr` and writes back `read_ptr`. Stops at
+    /// an unmet `WAIT_REG_MEM`, leaving `read_ptr` on it; call again to retry it.
     pub fn drain_ring_buffer(&mut self, mem: &GuestMemory) {
         if self.ring_size_dwords == 0 {
             return;
@@ -196,7 +213,9 @@ impl CommandProcessor {
                 end: self.write_ptr,
                 mem,
             };
-            self.execute_one_packet(&mut stream, mem, 0);
+            if !self.execute_one_packet(&mut stream, mem, 0) {
+                break;
+            }
             self.read_ptr = stream.pos;
         }
         self.regs[reg::CP_RB_RPTR] = self.read_ptr;
@@ -225,12 +244,18 @@ impl CommandProcessor {
         }
     }
 
-    fn execute_one_packet(&mut self, stream: &mut dyn DwordStream, mem: &GuestMemory, depth: u32) {
+    /// Executes one packet; `false` means it is a wait that is not met yet and must be retried.
+    fn execute_one_packet(
+        &mut self,
+        stream: &mut dyn DwordStream,
+        mem: &GuestMemory,
+        depth: u32,
+    ) -> bool {
         let Some(pkt) = stream.next_u32() else {
-            return;
+            return true;
         };
         if pkt == 0 || pkt == 0x0BAD_F00D {
-            return;
+            return true;
         }
         self.packets_processed += 1;
         let pkt_type = pkt >> 30;
@@ -276,15 +301,31 @@ impl CommandProcessor {
                 }
                 if predicate && (self.bin_select & self.bin_mask) == 0 && opcode != pm4_op::XE_SWAP
                 {
-                    return;
+                    return true;
                 }
-                self.execute_type3(opcode, &payload, mem, depth);
+                return self.execute_type3(opcode, &payload, mem, depth);
             }
             _ => {}
         }
+        true
     }
 
-    fn execute_type3(&mut self, opcode: u8, payload: &[u32], mem: &GuestMemory, depth: u32) {
+    /// Reads a register, or with `wait_info & 0x10` guest memory at `addr` (endian in bits 0-1).
+    fn poll_value(&self, wait_info: u32, addr: u32, mem: &GuestMemory) -> u32 {
+        if wait_info & 0x10 != 0 {
+            read_gpu_mem(mem, addr)
+        } else {
+            self.regs.get(addr as usize).copied().unwrap_or(0)
+        }
+    }
+
+    fn execute_type3(
+        &mut self,
+        opcode: u8,
+        payload: &[u32],
+        mem: &GuestMemory,
+        depth: u32,
+    ) -> bool {
         match opcode {
             pm4_op::NOP
             | pm4_op::ME_INIT
@@ -293,11 +334,35 @@ impl CommandProcessor {
             | pm4_op::WAIT_FOR_IDLE
             | pm4_op::WAIT_IB_PFD_COMPLETE
             | pm4_op::CONTEXT_UPDATE
-            | pm4_op::INTERRUPT
             | pm4_op::EVENT_WRITE
-            | pm4_op::EVENT_WRITE_ZPD
-            | pm4_op::WAIT_REG_MEM
-            | pm4_op::COND_WRITE => {}
+            | pm4_op::EVENT_WRITE_ZPD => {}
+            pm4_op::INTERRUPT if !payload.is_empty() => {
+                let mask = payload[0];
+                self.pending_interrupts
+                    .extend((0..6).filter(|cpu| mask & (1 << cpu) != 0));
+            }
+            pm4_op::WAIT_REG_MEM if payload.len() >= 5 => {
+                let (info, addr, reference, mask) =
+                    (payload[0], payload[1], payload[2], payload[3]);
+                let value = self.poll_value(info, addr, mem);
+                if !compare(value & mask, reference, info) {
+                    // shortcut: a wait inside an indirect buffer is not resumable here, so it
+                    // runs past; resume IBs mid-way if a game turns out to wait inside one.
+                    return depth > 0;
+                }
+            }
+            pm4_op::COND_WRITE if payload.len() >= 6 => {
+                let (info, addr, reference, mask) =
+                    (payload[0], payload[1], payload[2], payload[3]);
+                let (dest, data) = (payload[4], payload[5]);
+                if compare(self.poll_value(info, addr, mem) & mask, reference, info) {
+                    if info & 0x100 != 0 {
+                        write_gpu_mem(mem, dest, data);
+                    } else {
+                        self.write_reg(dest as usize, data);
+                    }
+                }
+            }
             pm4_op::REG_RMW if payload.len() >= 3 => {
                 let info = payload[0];
                 let dest = (info & 0x1FFF) as usize;
@@ -427,44 +492,38 @@ impl CommandProcessor {
                 self.bin_select = (u64::from(payload[0]) << 32) | u64::from(payload[1]);
             }
             pm4_op::MEM_WRITE if payload.len() >= 2 => {
-                let phys = payload[0] & 0x1FFF_FFFC;
-                let va = mem.physical_to_virtual(phys);
+                let addr = payload[0];
                 for (i, &w) in payload[1..].iter().enumerate() {
-                    mem.write_be_u32(va.wrapping_add((i as u32) * 4), w);
+                    write_gpu_mem(mem, addr.wrapping_add((i as u32) * 4), w);
                 }
             }
             pm4_op::REG_TO_MEM if payload.len() >= 2 => {
-                let reg_idx = (payload[0] & 0xFFFF) as usize;
-                let phys = payload[1] & 0x1FFF_FFFC;
-                let va = mem.physical_to_virtual(phys);
-                let val = self.regs.get(reg_idx).copied().unwrap_or(0);
-                mem.write_be_u32(va, val);
+                let val = self.regs.get(payload[0] as usize).copied().unwrap_or(0);
+                write_gpu_mem(mem, payload[1], val);
             }
             pm4_op::EVENT_WRITE_SHD if payload.len() >= 3 => {
-                let use_counter = (payload[0] & 0x8000_0000) != 0;
-                let phys = payload[1] & 0x1FFF_FFFC;
-                let val = if use_counter {
-                    self.frame_counter as u32
+                let val = if payload[0] & 0x8000_0000 != 0 {
+                    self.vblank_counter
                 } else {
                     payload[2]
                 };
-                if phys != 0 {
-                    let va = mem.physical_to_virtual(phys);
-                    mem.write_be_u32(va, val);
+                if payload[1] & !3 != 0 {
+                    write_gpu_mem(mem, payload[1], val);
                 }
             }
             pm4_op::EVENT_WRITE_EXT if payload.len() >= 2 => {
+                // Screen extents Xenia reports: x 0..1024, y 0..1024, z 0..1 (8192 >> 3), as BE u16.
                 let phys = payload[1] & 0x1FFF_FFFC;
                 if phys != 0 {
                     let va = mem.physical_to_virtual(phys);
-                    // Write default 1280x720 extents (6 BE u16 words)
-                    for i in 0..3u32 {
-                        mem.write_be_u32(va + i * 4, 0);
+                    for (i, v) in [0u16, 1024, 0, 1024, 0, 1].into_iter().enumerate() {
+                        mem.write_be_u16(va + (i as u32) * 2, v);
                     }
                 }
             }
             pm4_op::XE_SWAP if payload.len() >= 4 && payload[0] == SWAP_SIGNATURE => {
                 self.frame_counter += 1;
+                self.vblank_counter = self.vblank_counter.wrapping_add(1);
                 self.pending_commands.push(GpuCommand::Swap {
                     frontbuffer_phys: payload[1] & 0x1FFF_FFFF,
                     width: payload[2],
@@ -474,6 +533,42 @@ impl CommandProcessor {
             }
             _ => {}
         }
+        true
+    }
+}
+
+/// Xenos `GpuSwap`: byte order selected by the low 2 bits of a GPU address.
+fn gpu_swap(v: u32, endian: u32) -> u32 {
+    match endian & 3 {
+        1 => ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF),
+        2 => v.swap_bytes(),
+        3 => v.rotate_left(16),
+        _ => v,
+    }
+}
+
+/// Stores like Xenia's `xe::store(TranslatePhysical(addr & ~3), GpuSwap(v, addr & 3))`.
+fn write_gpu_mem(mem: &GuestMemory, addr: u32, v: u32) {
+    let va = mem.physical_to_virtual(addr & 0x1FFF_FFFC);
+    mem.write_be_u32(va, gpu_swap(v, addr).swap_bytes());
+}
+
+fn read_gpu_mem(mem: &GuestMemory, addr: u32) -> u32 {
+    let va = mem.physical_to_virtual(addr & 0x1FFF_FFFC);
+    gpu_swap(mem.read_be_u32(va).swap_bytes(), addr)
+}
+
+/// Xenia's `MatchValueAndRef`: function in `wait_info & 7` (never, <, <=, ==, !=, >=, >, always).
+fn compare(value: u32, reference: u32, wait_info: u32) -> bool {
+    match wait_info & 7 {
+        0 => false,
+        1 => value < reference,
+        2 => value <= reference,
+        3 => value == reference,
+        4 => value != reference,
+        5 => value >= reference,
+        6 => value > reference,
+        _ => true,
     }
 }
 
@@ -535,5 +630,123 @@ impl DwordStream for SliceStream<'_> {
         let v = self.words.get(self.pos).copied()?;
         self.pos += 1;
         Some(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K8IN32: u32 = 2;
+
+    struct Rig {
+        mem: GuestMemory,
+        cp: CommandProcessor,
+        ring_va: u32,
+        wptr: u32,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mem = GuestMemory::new().expect("reserve guest memory");
+            let ring_va = mem.alloc_physical(0x1_0000, 0x1000).expect("ring");
+            let mut cp = CommandProcessor::new();
+            cp.initialize_ring_buffer(GuestMemory::virtual_to_physical(ring_va), 10);
+            Self {
+                mem,
+                cp,
+                ring_va,
+                wptr: 0,
+            }
+        }
+
+        /// A fresh zeroed dword: (virtual, physical).
+        fn dword(&self) -> (u32, u32) {
+            let va = self.mem.alloc_physical(0x1000, 0x1000).expect("dword");
+            (va, GuestMemory::virtual_to_physical(va))
+        }
+
+        fn submit(&mut self, words: &[u32]) {
+            for &w in words {
+                self.mem.write_be_u32(self.ring_va + self.wptr * 4, w);
+                self.wptr += 1;
+            }
+            let wptr_reg = 0x7FC8_0000 + (reg::CP_RB_WPTR as u32) * 4;
+            self.cp.mmio_write32(wptr_reg, self.wptr, &self.mem);
+        }
+    }
+
+    #[test]
+    fn interrupt_queues_each_cpu_in_the_mask() {
+        let mut r = Rig::new();
+        r.submit(&[make_packet_type3(pm4_op::INTERRUPT, 1), 0b10_0100]);
+        assert_eq!(r.cp.take_interrupts(), vec![2, 5]);
+        assert!(r.cp.take_interrupts().is_empty());
+    }
+
+    #[test]
+    fn mem_write_honours_the_endian_mode() {
+        let mut r = Rig::new();
+        let (be_va, be_phys) = r.dword();
+        let (le_va, le_phys) = r.dword();
+        let op = make_packet_type3(pm4_op::MEM_WRITE, 2);
+        r.submit(&[op, be_phys | K8IN32, 0x1122_3344, op, le_phys, 0x1122_3344]);
+        assert_eq!(r.mem.read_be_u32(be_va), 0x1122_3344);
+        assert_eq!(r.mem.read_be_u32(le_va), 0x4433_2211);
+    }
+
+    #[test]
+    fn cond_write_writes_only_when_the_compare_matches() {
+        let mut r = Rig::new();
+        let (poll_va, poll) = r.dword();
+        let (hit_va, hit) = r.dword();
+        let (miss_va, miss) = r.dword();
+        r.mem.write_be_u32(poll_va, 7);
+        let op = make_packet_type3(pm4_op::COND_WRITE, 6);
+        // wait_info: memory poll (0x10), memory write (0x100), function 3 = equal.
+        let info = 0x110 | 3;
+        r.submit(&[op, info, poll | K8IN32, 7, !0, hit | K8IN32, 0xABCD]);
+        r.submit(&[op, info, poll | K8IN32, 8, !0, miss | K8IN32, 0xABCD]);
+        assert_eq!(r.mem.read_be_u32(hit_va), 0xABCD);
+        assert_eq!(r.mem.read_be_u32(miss_va), 0);
+    }
+
+    #[test]
+    fn event_write_shd_writes_the_vblank_counter() {
+        let mut r = Rig::new();
+        let (va, phys) = r.dword();
+        r.cp.vblank();
+        r.cp.vblank();
+        let op = make_packet_type3(pm4_op::EVENT_WRITE_SHD, 3);
+        r.submit(&[op, 0x8000_0000, phys | K8IN32, 99]);
+        assert_eq!(r.mem.read_be_u32(va), 2);
+    }
+
+    #[test]
+    fn wait_reg_mem_stalls_the_ring_until_memory_matches() {
+        let mut r = Rig::new();
+        let (poll_va, poll) = r.dword();
+        let (mark_va, mark) = r.dword();
+        let wait = make_packet_type3(pm4_op::WAIT_REG_MEM, 5);
+        let write = make_packet_type3(pm4_op::MEM_WRITE, 2);
+        // wait_info: memory poll (0x10), function 3 = equal; wait 0x100 = sleep between polls.
+        r.submit(&[
+            wait,
+            0x13,
+            poll | K8IN32,
+            1,
+            !0,
+            0x100,
+            write,
+            mark | K8IN32,
+            5,
+        ]);
+        assert_eq!(r.mem.read_be_u32(mark_va), 0, "ran past an unmet wait");
+        assert_eq!(r.cp.read_ptr, 0);
+
+        r.mem.write_be_u32(poll_va, 1);
+        r.cp.drain_ring_buffer(&r.mem);
+        assert_eq!(r.mem.read_be_u32(mark_va), 5);
+        assert_eq!(r.cp.read_ptr, r.wptr);
     }
 }

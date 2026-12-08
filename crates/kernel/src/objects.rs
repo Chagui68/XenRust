@@ -24,139 +24,6 @@ pub mod status {
     pub const CANCELLED: u32 = 0xC000_0120;
 }
 
-/// Synchronization event kernel object (manual-reset or auto-reset).
-pub struct KernelEvent {
-    pub manual_reset: bool,
-    state: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl KernelEvent {
-    pub fn new(manual_reset: bool, initial_state: bool) -> Self {
-        Self {
-            manual_reset,
-            state: Mutex::new(initial_state),
-            cv: Condvar::new(),
-        }
-    }
-
-    pub fn set(&self) -> i32 {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = i32::from(*s);
-        *s = true;
-        if self.manual_reset {
-            self.cv.notify_all();
-        } else {
-            self.cv.notify_one();
-        }
-        prev
-    }
-
-    pub fn reset(&self) -> i32 {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = i32::from(*s);
-        *s = false;
-        prev
-    }
-
-    pub fn wait(&self, timeout: Option<Duration>) -> u32 {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if *s {
-            if !self.manual_reset {
-                *s = false;
-            }
-            return status::SUCCESS;
-        }
-        if timeout == Some(Duration::ZERO) {
-            return status::TIMEOUT;
-        }
-        match timeout {
-            Some(dur) => {
-                let (mut guard, _) = self
-                    .cv
-                    .wait_timeout_while(s, dur, |signaled| !*signaled)
-                    .unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    if !self.manual_reset {
-                        *guard = false;
-                    }
-                    status::SUCCESS
-                } else {
-                    status::TIMEOUT
-                }
-            }
-            None => {
-                let mut guard = self
-                    .cv
-                    .wait_while(s, |signaled| !*signaled)
-                    .unwrap_or_else(|e| e.into_inner());
-                if !self.manual_reset {
-                    *guard = false;
-                }
-                status::SUCCESS
-            }
-        }
-    }
-}
-
-/// Counting semaphore kernel object.
-pub struct KernelSemaphore {
-    max_count: i32,
-    count: Mutex<i32>,
-    cv: Condvar,
-}
-
-impl KernelSemaphore {
-    pub fn new(initial: i32, max_count: i32) -> Self {
-        Self {
-            max_count: max_count.max(1),
-            count: Mutex::new(initial),
-            cv: Condvar::new(),
-        }
-    }
-
-    pub fn release(&self, adjustment: i32) -> i32 {
-        let mut c = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = *c;
-        *c = (*c + adjustment).min(self.max_count);
-        self.cv.notify_all();
-        prev
-    }
-
-    pub fn wait(&self, timeout: Option<Duration>) -> u32 {
-        let mut c = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        if *c > 0 {
-            *c -= 1;
-            return status::SUCCESS;
-        }
-        if timeout == Some(Duration::ZERO) {
-            return status::TIMEOUT;
-        }
-        match timeout {
-            Some(dur) => {
-                let (mut guard, _) = self
-                    .cv
-                    .wait_timeout_while(c, dur, |v| *v <= 0)
-                    .unwrap_or_else(|e| e.into_inner());
-                if *guard > 0 {
-                    *guard -= 1;
-                    status::SUCCESS
-                } else {
-                    status::TIMEOUT
-                }
-            }
-            None => {
-                let mut guard = self
-                    .cv
-                    .wait_while(c, |v| *v <= 0)
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard -= 1;
-                status::SUCCESS
-            }
-        }
-    }
-}
-
 /// Recursive mutant (mutex) kernel object.
 pub struct KernelMutant {
     state: Mutex<(u32, i32)>, // (owner_tid, recursion_count)
@@ -243,7 +110,6 @@ pub struct KernelThread {
     pub terminated: bool,
     pub priority: i32,
     pub affinity: u32,
-    pub exit_event: Arc<KernelEvent>,
 }
 
 impl std::fmt::Debug for KernelThread {
@@ -279,10 +145,10 @@ pub struct NotifyListener {
 }
 
 /// Any kernel object stored in the global handle table.
+#[derive(Clone)]
 pub enum KernelObject {
-    Event(Arc<KernelEvent>),
-    Semaphore(Arc<KernelSemaphore>),
-    Mutant(Arc<KernelMutant>),
+    /// Event, semaphore or mutant: the guest `DISPATCHER_HEADER` the dispatcher signals.
+    Dispatcher(u32),
     Thread(Arc<Mutex<KernelThread>>),
     File(Arc<Mutex<KernelFile>>),
     NotifyListener(Arc<Mutex<NotifyListener>>),
@@ -380,6 +246,8 @@ pub fn setup_guest_thread(
     mem.write_be_u32(kthread_addr + 0x0D0, stack_limit);
     mem.write_be_u32(kthread_addr + 0x14C, thread_id);
     mem.write_be_u32(kthread_addr + 0x150, start_addr);
+    // Waiting on a thread waits on its KTHREAD header, signaled when the thread exits.
+    crate::dispatcher::write_header(mem, kthread_addr, crate::dispatcher::kind::THREAD, 0);
 
     Ok(KernelThread {
         thread_id,
@@ -397,7 +265,6 @@ pub fn setup_guest_thread(
         terminated: false,
         priority: 0,
         affinity: 0x3F,
-        exit_event: Arc::new(KernelEvent::new(true, false)),
     })
 }
 

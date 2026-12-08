@@ -13,9 +13,10 @@ use xenrust_kinect::frame::SkeletonFrame;
 use xenrust_ppc::{Opcode, decode};
 use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
+use crate::dispatcher::Dispatcher;
 use crate::objects::{
-    HandleTable, KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore,
-    KernelThread, init_thread_context, setup_guest_thread, status,
+    HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, init_thread_context,
+    setup_guest_thread,
 };
 use crate::vfs::VirtualFs;
 use crate::xam::{dispatch_nui_hook, dispatch_xam};
@@ -53,8 +54,8 @@ pub struct XenRuntime {
     handles: Mutex<HandleTable>,
     threads_by_tid: Mutex<BTreeMap<u32, Arc<Mutex<KernelThread>>>>,
     critical_sections: Mutex<BTreeMap<u32, Arc<KernelMutant>>>,
-    dispatcher_lock: Mutex<()>,
-    dispatcher_cv: Condvar,
+    /// Signals and waits for every guest `DISPATCHER_HEADER` (events, semaphores, mutants, threads).
+    pub dispatcher: Dispatcher,
     tls_bitmap: Mutex<Vec<bool>>,
     next_tid: AtomicU32,
     start_time: Instant,
@@ -73,6 +74,10 @@ pub struct XenRuntime {
     native_threads_enabled: AtomicBool,
     trace_imports: AtomicBool,
     gfx_interrupt_cb: Mutex<(u32, u32)>,
+    /// CPU indexes of `PM4_INTERRUPT` packets waiting for the interrupt thread.
+    interrupt_queue: Mutex<Vec<u32>>,
+    interrupt_cv: Condvar,
+    interrupt_thread_started: AtomicBool,
     latest_frame: Mutex<Option<PresentedFrame>>,
     swap_count: AtomicU64,
     debug_log: Mutex<Vec<String>>,
@@ -97,8 +102,7 @@ impl XenRuntime {
             handles: Mutex::new(HandleTable::new()),
             threads_by_tid: Mutex::new(BTreeMap::new()),
             critical_sections: Mutex::new(BTreeMap::new()),
-            dispatcher_lock: Mutex::new(()),
-            dispatcher_cv: Condvar::new(),
+            dispatcher: Dispatcher::new(),
             tls_bitmap: Mutex::new(vec![false; 256]),
             next_tid: AtomicU32::new(1),
             start_time: Instant::now(),
@@ -117,6 +121,9 @@ impl XenRuntime {
             native_threads_enabled: AtomicBool::new(false),
             trace_imports: AtomicBool::new(false),
             gfx_interrupt_cb: Mutex::new((0, 0)),
+            interrupt_queue: Mutex::new(Vec::new()),
+            interrupt_cv: Condvar::new(),
+            interrupt_thread_started: AtomicBool::new(false),
             latest_frame: Mutex::new(None),
             swap_count: AtomicU64::new(0),
             debug_log: Mutex::new(Vec::new()),
@@ -332,28 +339,23 @@ impl XenRuntime {
         h.remove(handle)
     }
 
-    pub fn get_event(&self, handle: u32) -> Option<Arc<KernelEvent>> {
+    /// The guest object a handle names: a dispatcher header, or a thread's KTHREAD.
+    pub fn object_ptr(&self, handle: u32) -> Option<u32> {
         let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
-            KernelObject::Event(e) => Some(Arc::clone(e)),
+            KernelObject::Dispatcher(p) => Some(*p),
+            KernelObject::Thread(t) => {
+                Some(t.lock().unwrap_or_else(|e| e.into_inner()).kthread_addr)
+            }
             _ => None,
         }
     }
 
-    pub fn get_semaphore(&self, handle: u32) -> Option<Arc<KernelSemaphore>> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        match h.get(handle)? {
-            KernelObject::Semaphore(s) => Some(Arc::clone(s)),
-            _ => None,
-        }
-    }
-
-    pub fn get_mutant(&self, handle: u32) -> Option<Arc<KernelMutant>> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        match h.get(handle)? {
-            KernelObject::Mutant(m) => Some(Arc::clone(m)),
-            _ => None,
-        }
+    /// A second handle to the object `handle` names.
+    pub fn duplicate_handle(&self, handle: u32) -> Option<u32> {
+        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let obj = h.get(handle)?.clone();
+        Some(h.insert(obj))
     }
 
     pub fn get_thread(&self, handle: u32) -> Option<Arc<Mutex<KernelThread>>> {
@@ -384,90 +386,6 @@ impl XenRuntime {
         )
     }
 
-    /// Signals any threads waiting in `KeWaitForSingleObject` / `KeWaitForMultipleObjects`
-    /// after updating an in-memory guest `DISPATCHER_HEADER` (`KEVENT`, `KSEMAPHORE`, `KMUTANT`).
-    pub fn notify_dispatcher(&self) {
-        let _g = self
-            .dispatcher_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.dispatcher_cv.notify_all();
-    }
-
-    /// Blocks on an in-memory guest `DISPATCHER_HEADER` (`KEVENT` / `KSEMAPHORE` / `KMUTANT`)
-    /// until `signal_state > 0` or `timeout` elapses.
-    pub fn wait_guest_dispatcher(&self, obj_ptr: u32, timeout: Option<Duration>) -> u32 {
-        if obj_ptr == 0 || !self.memory.is_committed(obj_ptr) {
-            return status::SUCCESS;
-        }
-        let consume_if_signaled = || -> bool {
-            let obj_type = self.memory.read_u8(obj_ptr);
-            let sig = self.memory.read_be_u32(obj_ptr + 4) as i32;
-            if sig > 0 {
-                match obj_type {
-                    1 => self.memory.write_be_u32(obj_ptr + 4, 0), // SynchronizationEvent (auto-reset)
-                    5 => self.memory.write_be_u32(obj_ptr + 4, (sig - 1) as u32), // Semaphore
-                    _ => {} // NotificationEvent (manual-reset) or Mutant
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        let mut guard = self
-            .dispatcher_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if consume_if_signaled() {
-            return status::SUCCESS;
-        }
-        if timeout == Some(Duration::ZERO) {
-            return status::TIMEOUT;
-        }
-        let deadline = timeout.map(|d| Instant::now() + d);
-        loop {
-            let wait_dur = match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return status::TIMEOUT;
-                    }
-                    (dl - now).min(Duration::from_millis(5))
-                }
-                None => Duration::from_millis(5),
-            };
-            let (g, _) = self
-                .dispatcher_cv
-                .wait_timeout(guard, wait_dur)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = g;
-            if consume_if_signaled() {
-                return status::SUCCESS;
-            }
-        }
-    }
-
-    pub fn wait_handle(&self, handle: u32, tid: u32, timeout: Option<Duration>) -> u32 {
-        if let Some(ev) = self.get_event(handle) {
-            return ev.wait(timeout);
-        }
-        if let Some(s) = self.get_semaphore(handle) {
-            return s.wait(timeout);
-        }
-        if let Some(m) = self.get_mutant(handle) {
-            return m.acquire(tid, timeout);
-        }
-        if let Some(t) = self.get_thread(handle) {
-            let exit_ev = {
-                let guard = t.lock().unwrap_or_else(|e| e.into_inner());
-                Arc::clone(&guard.exit_event)
-            };
-            return exit_ev.wait(timeout);
-        }
-        status::SUCCESS
-    }
-
     pub fn register_thread_by_tid(&self, tid: u32, thread: Arc<Mutex<KernelThread>>) {
         self.threads_by_tid
             .lock()
@@ -485,7 +403,7 @@ impl XenRuntime {
         if let Some(t) = maybe_t {
             let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
             g.terminated = true;
-            g.exit_event.set();
+            self.dispatcher.set(&self.memory, g.kthread_addr);
         }
     }
 
@@ -525,7 +443,7 @@ impl XenRuntime {
                 rt_arc.execute_guest_entry(&mut ctx, entry);
                 let mut g = thread_arc.lock().unwrap_or_else(|e| e.into_inner());
                 g.terminated = true;
-                g.exit_event.set();
+                rt_arc.dispatcher.set(&rt_arc.memory, g.kthread_addr);
             });
     }
 
@@ -659,11 +577,119 @@ impl XenRuntime {
             .clone()
     }
 
+    /// `VdSetGraphicsInterruptCallback`: from now on the game's callback runs at every vblank
+    /// (source 0) and for every `PM4_INTERRUPT` (source 1), like Xenia's `MarkVblank`.
     pub fn set_gfx_interrupt_callback(&self, cb: u32, user_data: u32) {
         *self
             .gfx_interrupt_cb
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (cb, user_data);
+        self.start_interrupt_thread();
+    }
+
+    /// A guest store to a GPU register: may run ring packets, present a frame, raise interrupts.
+    pub fn gpu_mmio_write32(&self, addr: u32, val: u32) {
+        let irqs = {
+            let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            gpu.mmio_write32(addr, val, &self.memory);
+            gpu.take_interrupts()
+        };
+        self.process_gpu_commands();
+        self.queue_gfx_interrupts(irqs);
+    }
+
+    /// Hands `PM4_INTERRUPT` CPU indexes to the interrupt thread.
+    pub fn queue_gfx_interrupts(&self, cpus: Vec<u32>) {
+        if cpus.is_empty() {
+            return;
+        }
+        self.interrupt_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(cpus);
+        self.interrupt_cv.notify_one();
+    }
+
+    /// One host thread with its own guest stack and PCR plays the GPU interrupt DPC: 60 Hz
+    /// vblanks (also retrying a ring stalled on `WAIT_REG_MEM`) and queued `PM4_INTERRUPT`s.
+    fn start_interrupt_thread(&self) {
+        if !self.native_threads_enabled.load(Ordering::Acquire)
+            || self.interrupt_thread_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let tid = self.alloc_thread_id();
+        let tls = *self.tls_info.lock().unwrap_or_else(|e| e.into_inner());
+        let thread = match setup_guest_thread(&self.memory, tid, 0x4_0000, tls, 0, 0, 0, false) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[gpu] no guest stack for the interrupt thread: {e:?}");
+                return;
+            }
+        };
+        let (pcr, stack_top) = (thread.pcr_addr, thread.stack_base - 0x100);
+        self.register_thread_by_tid(tid, Arc::new(Mutex::new(thread)));
+        let _ = std::thread::Builder::new()
+            .name("xenrust-gpu-interrupts".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let frame = Duration::from_nanos(16_666_667);
+                let mut ctx =
+                    CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+                let mut next_vblank = Instant::now() + frame;
+                loop {
+                    let queued = {
+                        let q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let wait = next_vblank.saturating_duration_since(Instant::now());
+                        let (mut q, _) = rt
+                            .interrupt_cv
+                            .wait_timeout_while(q, wait, |q| q.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *q)
+                    };
+                    for cpu in queued {
+                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 1, cpu);
+                    }
+                    if Instant::now() >= next_vblank {
+                        next_vblank += frame;
+                        let irqs = {
+                            let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                            gpu.vblank();
+                            gpu.drain_ring_buffer(&rt.memory);
+                            gpu.take_interrupts()
+                        };
+                        rt.process_gpu_commands();
+                        rt.queue_gfx_interrupts(irqs);
+                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 0, 2);
+                    }
+                }
+            });
+    }
+
+    /// Calls the guest interrupt callback `cb(source, user_data)` as if on CPU `cpu`.
+    fn run_gfx_interrupt(
+        &self,
+        ctx: &mut CpuContext,
+        pcr: u32,
+        stack_top: u32,
+        source: u32,
+        cpu: u32,
+    ) {
+        let (cb, user_data) = self.gfx_interrupt_callback();
+        if cb == 0 {
+            return;
+        }
+        self.memory.write_u8(pcr + 0x10C, cpu as u8); // prcb.current_cpu
+        ctx.r[1] = u64::from(stack_top);
+        ctx.r[13] = u64::from(pcr);
+        ctx.r[3] = u64::from(source);
+        ctx.r[4] = u64::from(user_data);
+        ctx.lr = 0xFFFF_FFF0;
+        ctx.halted = 0;
+        self.execute_guest_entry(ctx, cb);
     }
 
     pub fn gfx_interrupt_callback(&self) -> (u32, u32) {
@@ -788,8 +814,8 @@ impl XenRuntime {
         if should_log {
             let lib = if lib_id == 0 { "xboxkrnl" } else { "xam" };
             eprintln!(
-                "[import #{n}] {lib}!0x{ordinal:04X} (r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X}) LR=0x{:08X}",
-                ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.lr
+                "[import #{n}] {lib}!0x{ordinal:04X} (r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X}) LR=0x{:08X} PCR=0x{:X}",
+                ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.lr, ctx.r[13]
             );
         }
         match lib_id {
@@ -944,11 +970,7 @@ impl InterpreterHooks for RuntimeInterpreterHooks<'_> {
     }
 
     fn mmio_write32(&mut self, addr: u32, val: u32) {
-        {
-            let mut gpu = self.runtime.gpu.lock().unwrap_or_else(|e| e.into_inner());
-            gpu.mmio_write32(addr, val, &self.runtime.memory);
-        }
-        self.runtime.process_gpu_commands();
+        self.runtime.gpu_mmio_write32(addr, val);
     }
 
     fn timebase(&self) -> u64 {
@@ -1024,11 +1046,7 @@ pub unsafe extern "C" fn xenrust_mmio_write32(ctx: *mut CpuContext, addr: u32, v
         return;
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
-    {
-        let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        gpu.mmio_write32(addr, val, &rt.memory);
-    }
-    rt.process_gpu_commands();
+    rt.gpu_mmio_write32(addr, val);
 }
 
 /// # Safety

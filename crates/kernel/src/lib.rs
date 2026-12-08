@@ -1,5 +1,6 @@
 //! Native Xbox 360 Kernel, XAM, ISO-backed VFS, and Kinect bridge for XenRust (Steps 5.1–5.4).
 
+pub mod dispatcher;
 pub mod objects;
 pub mod runtime;
 pub mod vfs;
@@ -7,8 +8,8 @@ pub mod xam;
 pub mod xboxkrnl;
 
 pub use objects::{
-    HandleTable, KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore,
-    KernelThread, NotifyListener, init_thread_context, setup_guest_thread, status,
+    HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
+    init_thread_context, setup_guest_thread, status,
 };
 pub use runtime::{
     FuncTableEntry, PresentedFrame, RecompiledFn, RuntimeInterpreterHooks, XenRuntime,
@@ -97,6 +98,57 @@ mod tests {
         assert_eq!(ctx.r[3], 0);
         // Tracking ID lives at 0x30 (header) + 0x04 inside slot 0
         assert_eq!(rt.memory.read_be_u32(skel_buf + 0x34), 777);
+    }
+
+    #[test]
+    fn nt_handles_and_ke_pointers_share_one_dispatcher() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        init_thread_context(&mut ctx, &thread);
+        let buf = rt.memory.alloc_system(0x40, 16).unwrap();
+        let zero_timeout = buf + 0x30; // i64 0: poll
+        let mut call = |ord: u16, args: &[u32]| {
+            for (i, &a) in args.iter().enumerate() {
+                ctx.r[3 + i] = u64::from(a);
+            }
+            rt.handle_import(&mut ctx, 0, ord);
+            ctx.r[3] as u32
+        };
+
+        // Two auto-reset events; WaitAny on both returns the index of the one that was set.
+        assert_eq!(call(0x00D1, &[buf, 0, 1, 0]), 0);
+        assert_eq!(call(0x00D1, &[buf + 4, 0, 1, 0]), 0);
+        let (h0, h1) = (rt.memory.read_be_u32(buf), rt.memory.read_be_u32(buf + 4));
+        call(0x00F6, &[h1, 0]); // NtSetEvent
+        assert_eq!(call(0x00FE, &[2, buf, 1, 0, 0, zero_timeout]), 1);
+        assert_eq!(
+            call(0x00FE, &[2, buf, 1, 0, 0, zero_timeout]),
+            status::TIMEOUT
+        );
+
+        // A handle's object is the guest header Ke* calls see.
+        assert_eq!(call(0x0110, &[h0, 0, buf + 8]), 0); // ObReferenceObjectByHandle
+        let ev0 = rt.memory.read_be_u32(buf + 8);
+        assert_ne!(ev0, 0);
+        call(0x009D, &[ev0, 0, 0]); // KeSetEvent
+        assert_eq!(call(0x00FD, &[h0, 0, 0, zero_timeout]), 0);
+        assert_eq!(call(0x00FD, &[h0, 0, 0, zero_timeout]), status::TIMEOUT);
+
+        // NtDuplicateObject gives a second handle to the same object.
+        assert_eq!(call(0x00DA, &[h0, buf + 12, 0]), 0);
+        let dup = rt.memory.read_be_u32(buf + 12);
+        assert_ne!(dup, h0);
+        call(0x0110, &[dup, 0, buf + 16]);
+        assert_eq!(rt.memory.read_be_u32(buf + 16), ev0);
+
+        // The current-thread pseudo handle refers to this thread's KTHREAD.
+        call(0x0110, &[0xFFFF_FFFE, 0, buf + 20]);
+        assert_eq!(rt.memory.read_be_u32(buf + 20), thread.kthread_addr);
     }
 
     fn jd2015_xex_path() -> Option<PathBuf> {

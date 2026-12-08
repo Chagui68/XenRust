@@ -6,10 +6,8 @@ use xenrust_gpu::{
     SWAP_SIGNATURE, make_packet_type0, make_packet_type2, make_packet_type3, pm4_op, reg,
 };
 
-use crate::objects::{
-    KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore, setup_guest_thread,
-    status,
-};
+use crate::dispatcher::kind;
+use crate::objects::{KernelFile, KernelObject, setup_guest_thread, status};
 use crate::runtime::XenRuntime;
 
 /// Complete list of all 207 `xboxkrnl.exe` ordinals imported by Just Dance 2015,
@@ -220,157 +218,134 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x00D1 => {
-            // NtCreateEvent(handle_ptr, attr_ptr, event_type, initial_state)
-            let manual = a2 == 0;
-            let ev = Arc::new(KernelEvent::new(manual, a3 != 0));
-            let h = rt.insert_object(KernelObject::Event(ev));
-            if a0 != 0 {
-                mem.write_be_u32(a0, h);
-            }
-            u64::from(status::SUCCESS)
+            // NtCreateEvent(handle_ptr, attr_ptr, event_type, initial_state); type 0 notification, 1 sync
+            let kind = if a2 == 0 {
+                kind::NOTIFICATION_EVENT
+            } else {
+                kind::SYNCHRONIZATION_EVENT
+            };
+            new_handle(rt, a0, |obj| {
+                rt.dispatcher.init(mem, obj, kind, i32::from(a3 != 0))
+            })
         }
         0x00F6 => {
             // NtSetEvent(handle, prev_ptr)
-            if let Some(ev) = rt.get_event(a0) {
-                let prev = ev.set();
-                if a1 != 0 {
-                    mem.write_be_u32(a1, prev as u32);
-                }
-                u64::from(status::SUCCESS)
-            } else {
-                u64::from(status::INVALID_HANDLE)
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let prev = rt.dispatcher.set(mem, obj);
+            if a1 != 0 {
+                mem.write_be_u32(a1, prev as u32);
             }
+            u64::from(status::SUCCESS)
         }
         0x00CE => {
             // NtClearEvent(handle)
-            if let Some(ev) = rt.get_event(a0) {
-                ev.reset();
-                u64::from(status::SUCCESS)
-            } else {
-                u64::from(status::INVALID_HANDLE)
-            }
-        }
-        0x009D => {
-            // KeSetEvent(event_ptr, inc, wait) -> guest KEVENT dispatch header signal_state at +4
-            let prev = if a0 != 0 {
-                let p = mem.read_be_u32(a0 + 4);
-                mem.write_be_u32(a0 + 4, 1);
-                rt.notify_dispatcher();
-                p
-            } else {
-                0
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
             };
-            u64::from(prev)
+            rt.dispatcher.reset(mem, obj);
+            u64::from(status::SUCCESS)
         }
-        0x008F => {
-            // KeResetEvent(event_ptr)
-            let prev = if a0 != 0 {
-                let p = mem.read_be_u32(a0 + 4);
-                mem.write_be_u32(a0 + 4, 0);
-                p
-            } else {
-                0
-            };
-            u64::from(prev)
-        }
+        0x009D => u64::from(rt.dispatcher.set(mem, a0) as u32), // KeSetEvent(event, inc, wait)
+        0x008F => u64::from(rt.dispatcher.reset(mem, a0) as u32), // KeResetEvent(event)
         0x0074 => {
-            // KeInitializeSemaphore(sem_ptr, count, limit)
-            if a0 != 0 {
-                mem.write_u8(a0, 5); // SemaphoreObject
-                mem.write_be_u32(a0 + 4, a1);
-                mem.write_be_u32(a0 + 16, a2);
-            }
+            // KeInitializeSemaphore(sem, count, limit)
+            rt.dispatcher.init_semaphore(mem, a0, a1 as i32, a2 as i32);
             0
         }
         0x0088 => {
-            // KeReleaseSemaphore(sem_ptr, inc, adjustment, wait)
-            let prev = if a0 != 0 {
-                let p = mem.read_be_u32(a0 + 4) as i32;
-                let next = p.saturating_add(a2 as i32);
-                mem.write_be_u32(a0 + 4, next as u32);
-                rt.notify_dispatcher();
-                p as u32
+            // KeReleaseSemaphore(sem, increment, adjustment, wait)
+            u64::from(rt.dispatcher.release_semaphore(mem, a0, a2 as i32) as u32)
+        }
+        0x0072 => {
+            // KeInitializeMutant(mutant, initial_owner)
+            let owner = if a1 != 0 {
+                current_kthread(mem, ctx)
             } else {
                 0
             };
-            u64::from(prev)
+            rt.dispatcher.init_mutant(mem, a0, owner);
+            0
+        }
+        0x0087 => {
+            // KeReleaseMutant(mutant, increment, abandoned, wait)
+            let me = current_kthread(mem, ctx);
+            u64::from(rt.dispatcher.release_mutant(mem, a0, me) as u32)
         }
         0x00D4 => {
             // NtCreateMutant(handle_ptr, attr_ptr, initial_owner)
             let owner = if a2 != 0 {
-                Some(current_tid(mem, ctx))
+                current_kthread(mem, ctx)
             } else {
-                None
+                0
             };
-            let h = rt.insert_object(KernelObject::Mutant(Arc::new(KernelMutant::new(owner))));
-            if a0 != 0 {
-                mem.write_be_u32(a0, h);
-            }
-            u64::from(status::SUCCESS)
+            new_handle(rt, a0, |obj| rt.dispatcher.init_mutant(mem, obj, owner))
         }
         0x00F2 => {
             // NtReleaseMutant(handle, prev_ptr)
-            if let Some(m) = rt.get_mutant(a0) {
-                let prev = m.release();
-                if a1 != 0 {
-                    mem.write_be_u32(a1, prev as u32);
-                }
-                u64::from(status::SUCCESS)
-            } else {
-                u64::from(status::INVALID_HANDLE)
-            }
-        }
-        0x00D5 => {
-            // NtCreateSemaphore(handle_ptr, attr_ptr, count, max_count)
-            let h = rt.insert_object(KernelObject::Semaphore(Arc::new(KernelSemaphore::new(
-                a2 as i32, a3 as i32,
-            ))));
-            if a0 != 0 {
-                mem.write_be_u32(a0, h);
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let prev = rt
+                .dispatcher
+                .release_mutant(mem, obj, current_kthread(mem, ctx));
+            if a1 != 0 {
+                mem.write_be_u32(a1, prev as u32);
             }
             u64::from(status::SUCCESS)
         }
+        0x00D5 => {
+            // NtCreateSemaphore(handle_ptr, attr_ptr, count, max_count)
+            new_handle(rt, a0, |obj| {
+                rt.dispatcher.init_semaphore(mem, obj, a2 as i32, a3 as i32)
+            })
+        }
         0x00F3 => {
             // NtReleaseSemaphore(handle, release_count, prev_ptr)
-            if let Some(s) = rt.get_semaphore(a0) {
-                let prev = s.release(a1 as i32);
-                if a2 != 0 {
-                    mem.write_be_u32(a2, prev as u32);
-                }
-                u64::from(status::SUCCESS)
-            } else {
-                u64::from(status::INVALID_HANDLE)
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let prev = rt.dispatcher.release_semaphore(mem, obj, a1 as i32);
+            if a2 != 0 {
+                mem.write_be_u32(a2, prev as u32);
             }
+            u64::from(status::SUCCESS)
         }
         0x00FD => {
             // NtWaitForSingleObjectEx(handle, mode, alertable, timeout_ptr)
             let timeout = parse_nt_timeout(mem, a3);
-            u64::from(rt.wait_handle(a0, current_tid(mem, ctx), timeout))
+            let obj = handle_object(rt, mem, ctx, a0).unwrap_or(0);
+            u64::from(
+                rt.dispatcher
+                    .wait(mem, &[obj], false, current_kthread(mem, ctx), timeout),
+            )
         }
         0x00FE => {
             // NtWaitForMultipleObjectsEx(count, handles_ptr, wait_type, mode, alertable, timeout_ptr)
             let timeout = parse_nt_timeout(mem, a5);
-            if a0 > 0 && a1 != 0 {
-                let first_h = mem.read_be_u32(a1);
-                u64::from(rt.wait_handle(first_h, current_tid(mem, ctx), timeout))
-            } else {
-                u64::from(status::SUCCESS)
-            }
+            let objs: Vec<u32> = (0..a0.min(64))
+                .map(|i| handle_object(rt, mem, ctx, mem.read_be_u32(a1 + i * 4)).unwrap_or(0))
+                .collect();
+            let me = current_kthread(mem, ctx);
+            u64::from(rt.dispatcher.wait(mem, &objs, a2 == 0, me, timeout))
         }
         0x00B0 => {
-            // KeWaitForSingleObject(obj_ptr, reason, mode, alertable, timeout_ptr)
+            // KeWaitForSingleObject(obj, reason, mode, alertable, timeout_ptr)
             let timeout = parse_nt_timeout(mem, a4);
-            u64::from(rt.wait_guest_dispatcher(a0, timeout))
+            u64::from(
+                rt.dispatcher
+                    .wait(mem, &[a0], false, current_kthread(mem, ctx), timeout),
+            )
         }
         0x00AF => {
             // KeWaitForMultipleObjects(count, objs_ptr, wait_type, reason, mode, alertable, timeout_ptr, wait_blocks)
             let timeout = parse_nt_timeout(mem, ctx.r[9] as u32);
-            if a0 > 0 && a1 != 0 {
-                let first_obj = mem.read_be_u32(a1);
-                u64::from(rt.wait_guest_dispatcher(first_obj, timeout))
-            } else {
-                u64::from(status::SUCCESS)
-            }
+            let objs: Vec<u32> = (0..a0.min(64))
+                .map(|i| mem.read_be_u32(a1 + i * 4))
+                .collect();
+            let me = current_kthread(mem, ctx);
+            u64::from(rt.dispatcher.wait(mem, &objs, a2 == 0, me, timeout))
         }
         0x00F5 | 0x0092 => {
             // NtResumeThread / KeResumeThread
@@ -471,9 +446,9 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         // Remaining sync/DPC/APC/spinlock/priority stubs that cleanly succeed
-        0x004D | 0x0054 | 0x005D | 0x005F | 0x006B | 0x006C | 0x006D | 0x006F | 0x0072 | 0x0075
-        | 0x007A | 0x007B | 0x007D | 0x0087 | 0x0089 | 0x0090 | 0x0095 | 0x0097 | 0x0099
-        | 0x009A | 0x00A6 | 0x00B1 | 0x00B4 | 0x01DF => 0,
+        0x004D | 0x0054 | 0x005D | 0x005F | 0x006B | 0x006C | 0x006D | 0x006F | 0x0075 | 0x007A
+        | 0x007B | 0x007D | 0x0089 | 0x0090 | 0x0095 | 0x0097 | 0x0099 | 0x009A | 0x00A6
+        | 0x00B1 | 0x00B4 | 0x01DF => 0,
 
         // =========================================================================
         // File I/O & Object Manager (37)
@@ -560,9 +535,9 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                         mem.write_be_u32(io_status + 4, read_n as u32);
                     }
                     if a1 != 0
-                        && let Some(ev) = rt.get_event(a1)
+                        && let Some(ev) = handle_object(rt, mem, ctx, a1)
                     {
-                        ev.set();
+                        rt.dispatcher.set(mem, ev);
                     }
                     u64::from(status::SUCCESS)
                 }
@@ -671,9 +646,46 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(status::SUCCESS)
         }
         0x0021 | 0x0034 | 0x0035 | 0x0037 | 0x0039 | 0x003B | 0x003C | 0x0041 | 0x0045 | 0x0047
-        | 0x00D9 | 0x00DA | 0x00DB | 0x00E0 | 0x00EC | 0x00EF | 0x00F1 | 0x00FF | 0x0100
-        | 0x0102 | 0x0105 | 0x0109 | 0x010E | 0x010F | 0x0110 | 0x0259 | 0x025A => {
+        | 0x00D9 | 0x00DB | 0x00E0 | 0x00EC | 0x00EF | 0x00F1 | 0x00FF | 0x0100 | 0x0102
+        | 0x0105 | 0x0109 | 0x010F | 0x0259 | 0x025A => u64::from(status::SUCCESS),
+        0x0110 => {
+            // ObReferenceObjectByHandle(handle, object_type_ptr, out_object_ptr)
+            let obj = handle_object(rt, mem, ctx, a0);
+            if a2 != 0 {
+                mem.write_be_u32(a2, obj.unwrap_or(0));
+            }
+            u64::from(if obj.is_some() {
+                status::SUCCESS
+            } else {
+                status::INVALID_HANDLE
+            })
+        }
+        0x010E => {
+            // ObOpenObjectByPointer(object_ptr, out_handle_ptr)
+            let h = rt.insert_object(KernelObject::Dispatcher(a0));
+            if a1 != 0 {
+                mem.write_be_u32(a1, h);
+            }
             u64::from(status::SUCCESS)
+        }
+        0x00DA => {
+            // NtDuplicateObject(handle, new_handle_ptr, options); options bit 0 closes the source
+            let dup = if a0 == CURRENT_THREAD {
+                Some(rt.insert_object(KernelObject::Dispatcher(current_kthread(mem, ctx))))
+            } else {
+                rt.duplicate_handle(a0)
+            };
+            if a1 != 0 {
+                mem.write_be_u32(a1, dup.unwrap_or(0));
+            }
+            if a2 & 1 != 0 {
+                rt.close_handle(a0);
+            }
+            u64::from(if dup.is_some() {
+                status::SUCCESS
+            } else {
+                status::INVALID_HANDLE
+            })
         }
 
         // =========================================================================
@@ -812,49 +824,44 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x01C9 => 0x07, // VdQueryVideoFlags (widescreen | HD)
         0x01C6 => 1,    // VdIsHSIOTrainingSucceeded
         0x025B => {
-            // VdSwap(buffer_ptr, fetch_ptr, ..., frontbuffer_ptr, ..., width_ptr, height_ptr)
-            // Emits the exact Xenia PM4 Type-0 fetch + PM4_XE_SWAP packet into the ring buffer!
-            let frontbuffer_phys = if ctx.r[7] != 0 {
-                GuestMemory::virtual_to_physical(mem.read_be_u32(ctx.r[7] as u32))
-            } else {
-                0
-            };
-            let width = if ctx.r[10] != 0 {
-                mem.read_be_u32(ctx.r[10] as u32)
-            } else {
-                1280
-            };
-            let height = 720u32;
-            if a0 != 0 {
-                let pkts: [u32; 12] = [
-                    make_packet_type0(reg::SHADER_CONSTANT_FETCH_BASE as u16, 6, false),
-                    0,
-                    frontbuffer_phys >> 12,
-                    0,
-                    0,
-                    0,
-                    0,
-                    make_packet_type3(pm4_op::XE_SWAP, 4),
-                    SWAP_SIGNATURE,
-                    frontbuffer_phys,
-                    width,
-                    height,
-                ];
-                for (i, &w) in pkts.iter().enumerate() {
-                    mem.write_be_u32(a0 + (i as u32) * 4, w);
-                }
-                for i in 12..64u32 {
-                    mem.write_be_u32(a0 + i * 4, make_packet_type2());
-                }
+            // VdSwap(buffer, fetch, unk2, unk3, unk4, frontbuffer_ptr, format_ptr, color_space_ptr,
+            //        width_ptr, height_ptr): the last two are stack args at r1+0x54 and r1+0x5C.
+            // Writes the same 64 dwords as Xenia: the frontbuffer fetch constant, then XE_SWAP.
+            let sp = ctx.r[1] as u32;
+            let width = mem.read_be_u32(mem.read_be_u32(sp + 0x54));
+            let height = mem.read_be_u32(mem.read_be_u32(sp + 0x5C));
+            let mut fetch = [0u32; 6];
+            for (i, f) in fetch.iter_mut().enumerate() {
+                *f = mem.read_be_u32(a1 + (i as u32) * 4);
+            }
+            // The D3D texture header holds a virtual address; the GPU works on physical ones.
+            let frontbuffer_phys = GuestMemory::virtual_to_physical(fetch[1] & 0xFFFF_F000);
+            fetch[1] = (fetch[1] & 0xFFF) | frontbuffer_phys;
+            let mut pkts = vec![make_packet_type0(
+                reg::SHADER_CONSTANT_FETCH_BASE as u16,
+                6,
+                false,
+            )];
+            pkts.extend(fetch);
+            pkts.extend([
+                make_packet_type3(pm4_op::XE_SWAP, 4),
+                SWAP_SIGNATURE,
+                frontbuffer_phys,
+                width,
+                height,
+            ]);
+            pkts.resize(64, make_packet_type2());
+            for (i, &w) in pkts.iter().enumerate() {
+                mem.write_be_u32(a0 + (i as u32) * 4, w);
             }
             0
         }
-        0x01D3 => {
-            // VdSetGraphicsInterruptCallback(callback_addr, user_data)
+        0x01D5 => {
+            // VdSetGraphicsInterruptCallback(callback, user_data)
             rt.set_gfx_interrupt_callback(a0, a1);
             0
         }
-        0x01B1 | 0x01B4 | 0x01B9 | 0x01BA | 0x01C2 | 0x01C5 | 0x01C7 | 0x01D4 | 0x01D5 | 0x01D9
+        0x01B1 | 0x01B4 | 0x01B9 | 0x01BA | 0x01C2 | 0x01C5 | 0x01C7 | 0x01D3 | 0x01D4 | 0x01D9
         | 0x01DC | 0x0269 | 0x026A => 0,
 
         // =========================================================================
@@ -1043,6 +1050,46 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
     };
 
     ctx.r[3] = ret;
+}
+
+/// Ends an import early with `ret` in r3.
+fn finish(ctx: &mut CpuContext, ret: u64) {
+    ctx.r[3] = ret;
+}
+
+/// `NtCurrentThread()` pseudo handle.
+const CURRENT_THREAD: u32 = 0xFFFF_FFFE;
+
+/// The running thread's KTHREAD (PCR+0x100); the dispatcher's notion of "who owns a mutant".
+fn current_kthread(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
+    let pcr = ctx.r[13] as u32;
+    if pcr == 0 {
+        0
+    } else {
+        mem.read_be_u32(pcr + 0x100)
+    }
+}
+
+/// The guest object behind a handle, including the current-thread pseudo handle.
+fn handle_object(rt: &XenRuntime, mem: &GuestMemory, ctx: &CpuContext, handle: u32) -> Option<u32> {
+    if handle == CURRENT_THREAD {
+        return Some(current_kthread(mem, ctx));
+    }
+    rt.object_ptr(handle)
+}
+
+/// Allocates a dispatcher header, lets `init` fill it, and writes its new handle to `handle_ptr`.
+// shortcut: headers are never freed on NtClose (32 bytes each), add a free list if titles churn them.
+fn new_handle(rt: &XenRuntime, handle_ptr: u32, init: impl FnOnce(u32)) -> u64 {
+    let Ok(obj) = rt.memory.alloc_system(0x20, 16) else {
+        return u64::from(status::NO_MEMORY);
+    };
+    init(obj);
+    let h = rt.insert_object(KernelObject::Dispatcher(obj));
+    if handle_ptr != 0 {
+        rt.memory.write_be_u32(handle_ptr, h);
+    }
+    u64::from(status::SUCCESS)
 }
 
 fn current_tid(mem: &GuestMemory, ctx: &CpuContext) -> u32 {

@@ -10,3 +10,5 @@
 /models/
 # Webcam recordings for the pose comparison test show the user: they stay local.
 /crates/kinect/tests/pose_golden/
+# IDE settings stay local.
+/.idea/
