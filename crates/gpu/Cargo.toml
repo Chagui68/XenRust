@@ -1,0 +1,11 @@
+[package]
+name = "xenrust-gpu"
+version = "0.1.0"
+edition = "2024"
+description = "Native Xbox 360 Xenos GPU (PM4 ring buffer, Xenos-to-WGSL shaders, EDRAM, wgpu) for XenRust"
+publish = false
+
+[dependencies]
+pollster = "0.4"
+wgpu = "31.0.1"
+xenrust-cpu = { path = "../cpu" }

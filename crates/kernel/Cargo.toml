@@ -1,0 +1,15 @@
+[package]
+name = "xenrust-kernel"
+version = "0.1.0"
+edition = "2024"
+description = "Native Xbox 360 kernel, XAM, VFS over ISO, and Kinect bridge for XenRust"
+publish = false
+
+[dependencies]
+xenrust-audio = { path = "../audio" }
+xenrust-cpu = { path = "../cpu" }
+xenrust-gpu = { path = "../gpu" }
+xenrust-input = { path = "../input" }
+xenrust-iso = { path = "../iso" }
+xenrust-kinect = { path = "../kinect" }
+xenrust-xex = { path = "../xex" }

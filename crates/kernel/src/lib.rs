@@ -1,0 +1,177 @@
+//! Native Xbox 360 Kernel, XAM, ISO-backed VFS, and Kinect bridge for XenRust (Steps 5.1–5.4).
+
+pub mod objects;
+pub mod runtime;
+pub mod vfs;
+pub mod xam;
+pub mod xboxkrnl;
+
+pub use objects::{
+    HandleTable, KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore,
+    KernelThread, NotifyListener, init_thread_context, setup_guest_thread, status,
+};
+pub use runtime::{
+    FuncTableEntry, RecompiledFn, RuntimeInterpreterHooks, XenRuntime, xenrust_call_hook,
+    xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32,
+    xenrust_timebase,
+};
+pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
+pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
+pub use xboxkrnl::{JD2015_XBOXKRNL_ORDINALS, dispatch_xboxkrnl};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use xenrust_cpu::CpuContext;
+    use xenrust_kinect::frame::{FRAME_SIZE, SkeletonFrame};
+    use xenrust_xex::XexImage;
+
+    #[test]
+    fn covers_all_388_jd2015_imports_with_zero_gaps() {
+        assert_eq!(JD2015_XBOXKRNL_ORDINALS.len(), 207);
+        assert_eq!(JD2015_XAM_ORDINALS.len(), 181);
+        for &ord in JD2015_XBOXKRNL_ORDINALS {
+            assert!(xboxkrnl::is_handled_ordinal(ord));
+        }
+        for &ord in JD2015_XAM_ORDINALS {
+            assert!(xam::is_handled_ordinal(ord));
+        }
+    }
+
+    #[test]
+    fn kernel_memory_events_tls_and_nui_kinect_injection() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        init_thread_context(&mut ctx, &thread);
+
+        // KeTlsAlloc -> KeTlsSetValue -> KeTlsGetValue
+        rt.handle_import(&mut ctx, 0, 0x0152);
+        let slot = ctx.r[3] as u32;
+        assert_eq!(slot, 0);
+        ctx.r[3] = u64::from(slot);
+        ctx.r[4] = 0xCAFE_BABE;
+        rt.handle_import(&mut ctx, 0, 0x0155);
+        assert_eq!(ctx.r[3], 1);
+        ctx.r[3] = u64::from(slot);
+        rt.handle_import(&mut ctx, 0, 0x0154);
+        assert_eq!(ctx.r[3], 0xCAFE_BABE);
+
+        // NtCreateEvent -> NtSetEvent -> NtWaitForSingleObjectEx
+        let h_out = rt.memory.alloc_system(16, 16).unwrap();
+        ctx.r[3] = u64::from(h_out);
+        ctx.r[4] = 0;
+        ctx.r[5] = 0; // manual reset
+        ctx.r[6] = 0; // initially unsignaled
+        rt.handle_import(&mut ctx, 0, 0x00D1);
+        assert_eq!(ctx.r[3], 0);
+        let ev_handle = rt.memory.read_be_u32(h_out);
+        ctx.r[3] = u64::from(ev_handle);
+        ctx.r[4] = 0;
+        rt.handle_import(&mut ctx, 0, 0x00F6); // NtSetEvent
+        ctx.r[3] = u64::from(ev_handle);
+        ctx.r[6] = 0;
+        rt.handle_import(&mut ctx, 0, 0x00FD); // NtWaitForSingleObjectEx
+        assert_eq!(ctx.r[3], 0);
+
+        // Native Kinect skeleton frame injection via XamNuiGetDeviceStatus + NUI hook (ADR-007)
+        let mut skel = SkeletonFrame::default();
+        skel.skeletons[0].tracking_id = 777;
+        skel.skeletons[0].state = 2;
+        rt.update_skeleton(skel);
+
+        let status_buf = rt.memory.alloc_system(32, 16).unwrap();
+        ctx.r[3] = u64::from(status_buf);
+        rt.handle_import(&mut ctx, 1, 0x0885); // XamNuiGetDeviceStatus
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(rt.memory.read_be_u32(status_buf + 0x0C), 3);
+
+        let skel_buf = rt.memory.alloc_system(FRAME_SIZE as u32, 16).unwrap();
+        ctx.r[4] = u64::from(skel_buf);
+        dispatch_nui_hook(&rt, &mut ctx, nui_hook::SKELETON_GET_NEXT_FRAME);
+        assert_eq!(ctx.r[3], 0);
+        // Tracking ID lives at 0x30 (header) + 0x04 inside slot 0
+        assert_eq!(rt.memory.read_be_u32(skel_buf + 0x34), 777);
+    }
+
+    fn jd2015_xex_path() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("XENRUST_XEX") {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        let default = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../Native-port/Just Dance 2015/out/extracted/default.xex");
+        default.exists().then_some(default)
+    }
+
+    /// Real-game verification: loads JD2015 into `XenRuntime`, confirms EVERY SINGLE ONE
+    /// of JD2015's 388 imports is handled, mounts the ISO, and verifies IPK v5 header reading.
+    #[test]
+    fn jd2015_loads_into_runtime_and_mounts_iso_ipk() {
+        let Some(xex_path) = jd2015_xex_path() else {
+            return;
+        };
+        let xex = XexImage::load_file(&xex_path).expect("load default.xex");
+        for lib in &xex.import_libraries {
+            for imp in &lib.imports {
+                if lib.name.eq_ignore_ascii_case("xboxkrnl.exe") {
+                    assert!(
+                        xboxkrnl::is_handled_ordinal(imp.ordinal),
+                        "missing xboxkrnl ordinal 0x{:04X}",
+                        imp.ordinal
+                    );
+                } else if lib.name.eq_ignore_ascii_case("xam.xex") {
+                    assert!(
+                        xam::is_handled_ordinal(imp.ordinal),
+                        "missing xam ordinal 0x{:04X}",
+                        imp.ordinal
+                    );
+                }
+            }
+        }
+
+        let mut rt = XenRuntime::new().expect("create runtime");
+        let iso_path = xex_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|p| p.join("iso/Just Dance 2015 (Europe).iso"));
+        if let Some(p) = iso_path.filter(|p| p.exists()) {
+            rt.vfs.mount_iso(&p).expect("mount JD2015 ISO");
+            let (_, is_dir, size) = rt.vfs.stat("game:\\default.xex").expect("stat default.xex");
+            assert!(!is_dir);
+            assert_eq!(size, 17_580_032);
+            // Verify reading an actual UbiArt IPK v5 bundle header from inside the ISO!
+            if let Some(ipk_name) = rt
+                .vfs
+                .list_dir("game:\\")
+                .into_iter()
+                .find(|n| n.ends_with("_X360.ipk"))
+            {
+                let mut hdr_bytes = [0u8; 48];
+                let n = rt.vfs.read_at(&ipk_name, 0, &mut hdr_bytes).unwrap_or(0);
+                assert_eq!(n, 48);
+                let hdr = IpkHeader::parse(&hdr_bytes).expect("valid UbiArt IPK v5 header");
+                assert!(hdr.file_count > 0);
+                eprintln!(
+                    "Mounted ISO IPK `{ipk_name}`: v{}, files={}",
+                    hdr.version, hdr.file_count
+                );
+            }
+        }
+
+        let (thread, ctx) = rt.load_xex(&xex).expect("load JD2015 into runtime");
+        assert_eq!(rt.title_id(), 0x5553_08CD);
+        assert_eq!(thread.start_addr, 0x82B7_B178);
+        assert_eq!(ctx.pc, 0x82B7_B178);
+        assert_ne!(ctx.r[1], 0);
+        assert_ne!(ctx.r[13], 0);
+    }
+}

@@ -1,3 +1,15 @@
 [workspace]
-members = ["crates/kinect", "crates/xex", "crates/iso", "crates/ppc", "crates/cpu", "crates/recomp"]
+members = [
+    "crates/kinect",
+    "crates/xex",
+    "crates/iso",
+    "crates/ppc",
+    "crates/cpu",
+    "crates/recomp",
+    "crates/gpu",
+    "crates/audio",
+    "crates/input",
+    "crates/kernel",
+    "crates/runner",
+]
 resolver = "3"

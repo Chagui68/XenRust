@@ -1,0 +1,9 @@
+[package]
+name = "xenrust-audio"
+version = "0.1.0"
+edition = "2024"
+description = "Native XAudio2 render driver, XMA2 context decoder, and video frame pipeline for XenRust"
+publish = false
+
+[dependencies]
+cpal = "0.15"

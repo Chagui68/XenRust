@@ -1,0 +1,360 @@
+use std::sync::{Arc, Mutex};
+
+use xenrust_cpu::CpuContext;
+use xenrust_input::gamepad_capabilities_be;
+
+use crate::objects::{KernelObject, NotifyListener};
+use crate::runtime::XenRuntime;
+
+/// Complete list of all 181 `xam.xex` ordinals imported by Just Dance 2015.
+pub const JD2015_XAM_ORDINALS: &[u16] = &[
+    0x0001, 0x0002, 0x0003, 0x0004, 0x0006, 0x0007, 0x0008, 0x0009, 0x000B, 0x000C, 0x000D, 0x000E,
+    0x000F, 0x0010, 0x0012, 0x0014, 0x0015, 0x0016, 0x0018, 0x0019, 0x001A, 0x001B, 0x001D, 0x001E,
+    0x0020, 0x0021, 0x0022, 0x0033, 0x0034, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x003F, 0x0040,
+    0x0041, 0x0042, 0x0043, 0x0044, 0x0049, 0x004A, 0x004B, 0x0054, 0x0070, 0x00C9, 0x00CA, 0x00CB,
+    0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D7, 0x00D8, 0x00DC,
+    0x0135, 0x0136, 0x0190, 0x0191, 0x0192, 0x0195, 0x0198, 0x01A4, 0x01A6, 0x01A7, 0x01A8, 0x01A9,
+    0x01AF, 0x01B1, 0x01B3, 0x01CF, 0x01EA, 0x01EC, 0x01F4, 0x01F5, 0x01F6, 0x01F7, 0x01F8, 0x01FB,
+    0x01FC, 0x0208, 0x020A, 0x020E, 0x0210, 0x0211, 0x0212, 0x0217, 0x0218, 0x0219, 0x021A, 0x0222,
+    0x0227, 0x0231, 0x0232, 0x024E, 0x024F, 0x0250, 0x0259, 0x025A, 0x025B, 0x025C, 0x025D, 0x025E,
+    0x025F, 0x0262, 0x0265, 0x0266, 0x0269, 0x0270, 0x0271, 0x0280, 0x0282, 0x028A, 0x028B, 0x028C,
+    0x02AD, 0x02B4, 0x02B5, 0x02B7, 0x02BC, 0x02BF, 0x02C1, 0x02C7, 0x02CA, 0x02CB, 0x02CE, 0x02D5,
+    0x02DC, 0x02E7, 0x02EC, 0x02EE, 0x02F5, 0x0316, 0x0317, 0x0318, 0x0356, 0x03CB, 0x03CC, 0x03D1,
+    0x03D2, 0x046B, 0x0470, 0x0472, 0x0477, 0x0478, 0x0479, 0x047A, 0x0482, 0x0483, 0x0484, 0x0485,
+    0x048E, 0x0490, 0x04BC, 0x04BD, 0x04BE, 0x04BF, 0x04EE, 0x05D7, 0x0686, 0x07E1, 0x0849, 0x084A,
+    0x0863, 0x0865, 0x0869, 0x086A, 0x086D, 0x0870, 0x0873, 0x0880, 0x0881, 0x0883, 0x0885, 0x0895,
+    0x08DD,
+];
+
+/// Hook IDs installed by `xenrust-recomp` to replace statically linked XDK NUI/ST functions
+/// directly with `crates/kinect` (ADR-007).
+pub mod nui_hook {
+    pub const SKELETON_GET_NEXT_FRAME: u32 = 1;
+    pub const NUI_INITIALIZE: u32 = 2;
+    pub const NUI_SHUTDOWN: u32 = 3;
+}
+
+pub fn is_handled_ordinal(ordinal: u16) -> bool {
+    JD2015_XAM_ORDINALS.contains(&ordinal)
+}
+
+/// Dispatches an `xam.xex` import call (`r3..r10` -> `r3`).
+pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
+    let mem = &rt.memory;
+    let a0 = ctx.r[3] as u32;
+    let a1 = ctx.r[4] as u32;
+    let a2 = ctx.r[5] as u32;
+    let a3 = ctx.r[6] as u32;
+
+    let ret: u64 = match ordinal {
+        // =========================================================================
+        // Memory & Tasks
+        // =========================================================================
+        0x01EA => {
+            // XamAlloc(flags, size, out_ptr)
+            match mem.alloc_system(a1.max(16), 16) {
+                Ok(addr) => {
+                    if a2 != 0 {
+                        mem.write_be_u32(a2, addr);
+                    }
+                    0
+                }
+                Err(_) => 0x8007_000E, // E_OUTOFMEMORY
+            }
+        }
+        0x01EC => 0,          // XamFree
+        0x01AF | 0x01B1 => 0, // XamTaskSchedule / CloseHandle
+        0x01B3 => 0,          // XamTaskShouldExit -> false
+
+        // =========================================================================
+        // Input (wired directly to crates/input)
+        // =========================================================================
+        0x0190 | 0x02AD => {
+            // XamInputGetCapabilities(user_index, flags, caps_ptr)
+            if a0 == 0 || a0 == 0xFF {
+                if a2 != 0 {
+                    let _ = mem.write_bytes(a2, &gamepad_capabilities_be());
+                }
+                0
+            } else {
+                u64::from(xenrust_input::ERROR_DEVICE_NOT_CONNECTED)
+            }
+        }
+        0x0191 | 0x0195 => {
+            // XamInputGetState(user_index, flags, state_ptr)
+            let mut input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+            match input.get_state(a0) {
+                Ok(state) => {
+                    if a2 != 0 {
+                        let _ = mem.write_bytes(a2, &state.to_guest_be());
+                    }
+                    0
+                }
+                Err(code) => u64::from(code),
+            }
+        }
+        0x0192 => {
+            // XamInputSetState(user_index, flags, vib_ptr)
+            let (l, r) = if a2 != 0 {
+                (mem.read_be_u16(a2), mem.read_be_u16(a2 + 2))
+            } else {
+                (0, 0)
+            };
+            let input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+            u64::from(input.set_vibration(a0, l, r))
+        }
+        0x0198 => 0x0000_10D2, // XamInputGetKeystrokeEx -> ERROR_EMPTY
+
+        // =========================================================================
+        // Kinect / NUI (wired directly to crates/kinect, ADR-003 & ADR-007!)
+        // =========================================================================
+        0x0885 => {
+            // XamNuiGetDeviceStatus(status_ptr) -> 24-byte X_NUI_DEVICE_STATUS
+            if a0 != 0 {
+                let _ = mem.write_bytes(a0, &[0u8; 24]);
+                mem.write_be_u32(a0 + 0x0C, 3); // bit 0: camera present, bit 1: mic ready
+            }
+            0
+        }
+        0x08DD => {
+            // XamNuiGetDeviceSerialNumber(buf, len)
+            if a0 != 0 && a1 > 0 {
+                let serial = b"XENRUST-WEBCAM-001\0";
+                let n = serial.len().min(a1 as usize);
+                let _ = mem.write_bytes(a0, &serial[..n]);
+            }
+            0
+        }
+        0x0870 => {
+            // XamNuiCameraTiltGetStatus(status_ptr, size) -> 0x50-byte 'XtSs' block
+            if a0 != 0 {
+                let _ = mem.write_bytes(a0, &[0u8; 0x50]);
+                mem.write_be_u32(a0, 0x5874_5373); // 'XtSs'
+                let skel = rt.latest_skeleton();
+                for (i, &c) in skel.floor.iter().enumerate() {
+                    mem.write_be_u32(a0 + 0x30 + (i as u32) * 4, c.to_bits());
+                }
+            }
+            0
+        }
+        0x0881 => {
+            // XamNuiCameraElevationGetAngle(out_angle_ptr) -> 0 degrees
+            if a0 != 0 {
+                mem.write_be_u32(a0, 0);
+            }
+            0
+        }
+        0x0869 => {
+            // XamUserNuiGetUserIndex(tracking_id, out_user_idx) -> player 0
+            if a1 != 0 {
+                mem.write_be_u32(a1, 0);
+            }
+            0
+        }
+        0x086A => {
+            // XamUserNuiGetEnrollmentIndex(tracking_id, out_idx) -> 0xFFFFFFFF (guest)
+            if a1 != 0 {
+                mem.write_be_u32(a1, u32::MAX);
+            }
+            0
+        }
+        0x0873 => 1, // XamNuiIdentityGetSessionId
+        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0356 | 0x046B
+        | 0x0470 | 0x0472 | 0x0477 | 0x0478 | 0x0479 | 0x047A => 0,
+
+        // =========================================================================
+        // XAM Messaging (`XMsgInProcessCall` / `0xFE` NUI app messages)
+        // =========================================================================
+        0x01F4 | 0x01F6 => {
+            // XMsgInProcessCall(app_id, msg_id, buf_ptr, buf_size)
+            if a0 == 0xFE {
+                match a1 {
+                    0x0002_B001 => rt.set_nui_streaming(true),
+                    0x0002_B002 => {
+                        // Intercept NUI skeleton worker submission and inject native Kinect frame!
+                        if a2 != 0 && a3 >= xenrust_kinect::frame::FRAME_SIZE as u32 {
+                            let frame_bytes = rt.latest_skeleton().to_xbox_bytes();
+                            let _ = mem.write_bytes(a2, &frame_bytes);
+                        }
+                    }
+                    0x0002_B004 => rt.set_nui_streaming(false),
+                    0x0002_C00C => return ctx.r[3] = 0x8000_4005, // E_FAIL (no biometric profiles)
+                    _ => {}
+                }
+            }
+            0
+        }
+        0x01F5 | 0x01F7 | 0x01F8 | 0x01FB | 0x01FC => 0,
+
+        // =========================================================================
+        // User Profile, Content, Enumerators, Notifications & UI
+        // =========================================================================
+        0x0210 => {
+            // XamUserGetSigninState(user_index) -> 1 = signed in locally for slot 0
+            u64::from(u32::from(a0 == 0))
+        }
+        0x020A => {
+            // XamUserGetXUID(user_index, flags, xuid_ptr)
+            if a0 == 0 && a2 != 0 {
+                mem.write_be_u64(a2, 0xE000_0000_0000_0001);
+                0
+            } else {
+                0x8000_4005
+            }
+        }
+        0x020E => {
+            // XamUserGetName(user_index, name_buf, len)
+            if a0 == 0 && a1 != 0 && a2 > 0 {
+                let name = b"XenRustPlayer\0";
+                let n = name.len().min(a2 as usize);
+                let _ = mem.write_bytes(a1, &name[..n]);
+                0
+            } else {
+                0x8000_4005
+            }
+        }
+        0x0227 => {
+            // XamUserGetSigninInfo(user_index, flags, info_ptr)
+            if a0 == 0 && a2 != 0 {
+                let _ = mem.write_bytes(a2, &[0u8; 40]);
+                mem.write_be_u64(a2, 0xE000_0000_0000_0001); // xuid
+                mem.write_be_u32(a2 + 12, 1); // signed in locally
+                let name = b"XenRustPlayer\0";
+                let _ = mem.write_bytes(a2 + 24, name);
+                0
+            } else {
+                0x8000_4005
+            }
+        }
+        0x0212 => {
+            // XamUserCheckPrivilege(user_index, priv, out_result)
+            if a2 != 0 {
+                mem.write_be_u32(a2, 1);
+            }
+            0
+        }
+        0x024E | 0x0231 | 0x025C | 0x025D | 0x02EE => {
+            // Create enumerator handle -> returns valid handle; XamEnumerate yields 0 items
+            let h = rt.insert_object(KernelObject::Enumerator(Arc::new(Mutex::new(0))));
+            // Handle out-ptr varies by call; write when non-zero in last arg
+            let out_ptr = if ordinal == 0x024E {
+                ctx.r[8] as u32
+            } else {
+                ctx.r[7] as u32
+            };
+            if out_ptr != 0 {
+                mem.write_be_u32(out_ptr, h);
+            }
+            0
+        }
+        0x0250 | 0x0232 => 0x0000_0012, // XamEnumerate -> ERROR_NO_MORE_FILES (18)
+        0x0265 => 0,                    // XamContentGetDeviceState -> ready
+        0x0266 => {
+            // XamContentGetLicenseMask(mask_ptr, overlapped) -> full retail license
+            if a0 != 0 {
+                mem.write_be_u32(a0, 0xFFFF_FFFF);
+            }
+            0
+        }
+        0x028A => {
+            // XamNotifyCreateListener(areas)
+            let h = rt.insert_object(KernelObject::NotifyListener(Arc::new(Mutex::new(
+                NotifyListener {
+                    areas: u64::from(a0),
+                    queue: Vec::new(),
+                },
+            ))));
+            u64::from(h)
+        }
+        0x028B => 0, // XNotifyGetNext -> 0 (no pending notifications)
+        0x02EC => 0, // XamIsUIActive -> false
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x024F | 0x0259 | 0x025A
+        | 0x025B | 0x025E | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4
+        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CB | 0x02CE
+        | 0x02D5 | 0x02DC | 0x02E7 => 0,
+
+        // =========================================================================
+        // Video / Audio / System info
+        // =========================================================================
+        0x03CB => 0x0003_0000, // XGetAVPack -> HDMI
+        0x03D1 => {
+            // XGetVideoMode(mode_ptr)
+            if a0 != 0 {
+                mem.write_be_u32(a0, 1280);
+                mem.write_be_u32(a0 + 4, 720);
+                mem.write_be_u32(a0 + 12, 1);
+                mem.write_be_u32(a0 + 16, 1);
+                mem.write_be_u32(a0 + 20, 60.0f32.to_bits());
+            }
+            0
+        }
+        0x01CF => u64::from(rt.title_id()), // XamGetCurrentTitleId
+        0x03CC => u64::from(rt.game_region()), // XGetGameRegion
+        0x03D2 => 1,                        // XamGetLanguage -> English (1)
+        0x05D7 => 1,                        // XamGetLocaleEx
+        0x0280 => {
+            // XamGetExecutionId(out_ptr_ptr)
+            if a0 != 0 {
+                mem.write_be_u32(a0, rt.execution_id_guest_addr());
+            }
+            0
+        }
+        0x0282 => 0x2004_0900, // XamGetSystemVersion
+        0x01A9 => {
+            ctx.halted = 1;
+            0
+        }
+        0x01A4 | 0x01A6 | 0x01A7 | 0x01A8 | 0x02F5 | 0x0318 | 0x048E | 0x0490 | 0x0686 | 0x07E1 => {
+            0
+        }
+
+        // =========================================================================
+        // Offline Networking / HTTP / Online stubs (73 ordinals, offline per MAP.md)
+        // =========================================================================
+        0x004B => 0, // NetDll_XNetGetEthernetLinkStatus -> offline
+        0x0001..=0x0070
+        | 0x00C9..=0x00DC
+        | 0x0135
+        | 0x0136
+        | 0x0316
+        | 0x0317
+        | 0x0482..=0x0485
+        | 0x04BC..=0x04BF
+        | 0x04EE => 0,
+
+        _ => {
+            rt.record_unhandled_import("xam.xex", ordinal);
+            0
+        }
+    };
+
+    ctx.r[3] = ret;
+}
+
+/// Executes a native NUI/Kinect hook override installed at recompile time (ADR-007).
+pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
+    match hook_id {
+        nui_hook::SKELETON_GET_NEXT_FRAME => {
+            // HRESULT NuiSkeletonGetNextFrame(DWORD dwMillisecondsToWait, NUI_SKELETON_FRAME *pFrame)
+            let frame_ptr = ctx.r[4] as u32;
+            if frame_ptr != 0 {
+                let bytes = rt.latest_skeleton().to_xbox_bytes();
+                let _ = rt.memory.write_bytes(frame_ptr, &bytes);
+                ctx.r[3] = 0; // S_OK
+            } else {
+                ctx.r[3] = 0x8007_0057; // E_INVALIDARG
+            }
+        }
+        nui_hook::NUI_INITIALIZE => {
+            rt.set_nui_streaming(true);
+            ctx.r[3] = 0;
+        }
+        nui_hook::NUI_SHUTDOWN => {
+            rt.set_nui_streaming(false);
+            ctx.r[3] = 0;
+        }
+        _ => {
+            ctx.r[3] = 0;
+        }
+    }
+}

@@ -113,6 +113,13 @@ impl GuestMemory {
         self.base
     }
 
+    /// Returns `true` if the 64 KiB granule containing `guest_addr` has been committed.
+    pub fn is_committed(&self, guest_addr: u32) -> bool {
+        let g = (guest_addr / COMMIT_GRANULE) as usize;
+        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        book.committed_granules.get(g).copied().unwrap_or(false)
+    }
+
     /// Commits `[guest_addr, guest_addr + size)` as readable and writable guest memory.
     pub fn commit(&self, guest_addr: u32, size: u32) -> Result<(), MemoryError> {
         if size == 0 {

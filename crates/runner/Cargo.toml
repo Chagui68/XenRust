@@ -1,0 +1,22 @@
+[package]
+name = "xenrust-runner"
+version = "0.1.0"
+edition = "2024"
+description = "XenRust native Xbox 360 static-recompilation launcher and runtime for Windows"
+publish = false
+
+[[bin]]
+name = "xenrust"
+path = "src/main.rs"
+
+[dependencies]
+xenrust-audio = { path = "../audio" }
+xenrust-cpu = { path = "../cpu" }
+xenrust-gpu = { path = "../gpu" }
+xenrust-input = { path = "../input" }
+xenrust-iso = { path = "../iso" }
+xenrust-kernel = { path = "../kernel" }
+xenrust-kinect = { path = "../kinect" }
+xenrust-ppc = { path = "../ppc" }
+xenrust-recomp = { path = "../recomp" }
+xenrust-xex = { path = "../xex" }

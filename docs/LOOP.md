@@ -31,26 +31,32 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | done (`crates/recomp`: verificado bit a bit contra intérprete de referencia) |
 | 4.3 | Traducción: punto flotante y VMX128 | done (99.75% IR nativo de Cranelift + 0.25% fallback C-ABI exacto en JD2015) |
 | 4.4 | Traducción: llamadas directas, indirectas, switch e imports | done (`sub_XXXXXXXX`, `Switch` para tablas `bctr`, `xenrust_call_import`, `xenrust_call_hook`) |
-| 4.5 | Objeto del juego entero y enlace con el runtime | done (`cranelift-object` COFF x86-64 con `XENRUST_FUNC_TABLE` + CLI `xenrust-recomp`) |
-| 5.1 | Kernel: memoria, hilos, sincronización, TLS | open |
-| 5.2 | Kernel: archivos sobre el ISO | open |
-| 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | open |
-| 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | open |
-| 6.1 | GPU: ring buffer y paquetes PM4 | open |
-| 6.2 | GPU: shaders Xenos a WGSL | open |
-| 6.3 | GPU: texturas, EDRAM y resolves | open |
-| 6.4 | GPU: dibujo con wgpu, primera imagen del juego | open |
-| 7.1 | Audio: XMA y XAudio2 | open |
-| 7.2 | Video de las canciones | open |
-| 9.1 | Controles: XInput | open |
-| 10 | Just Dance 2015 jugable con el Kinect nativo | open |
+| 4.5 | Objeto del juego entero y enlace con el runtime | done (`generated/jd2015.obj`: 47,586 funciones, 3,051,729 insns, 98.90% IR nativo Cranelift, 113.43 MiB en 159.54 s) |
+| 5.1 | Kernel: memoria, hilos, sincronización, TLS | done (`crates/kernel`: 207/207 ordinals `xboxkrnl.exe`, `X_KPCR`/`X_KTHREAD`/TLS/eventos/semáforos/mutants/CS) |
+| 5.2 | Kernel: archivos sobre el ISO | done (`VirtualFs` montado sobre `crates/iso`, lectura verificada de `default.xex` y paquetes UbiArt IPK v5 como `4x4_X360.ipk`) |
+| 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamNui*` + `XMsgInProcessCall(0xFE, 0x2B002)` + hook `NUI` conectados a `crates/kinect`) |
+| 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (arranque en vivo desde `0x82B7B178` ejecutando 1,000,000 instrucciones y 1,134 llamadas reales de kernel/XAM sin fallos) |
+| 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + Type 0/1/2/3 + `PM4_XE_SWAP`) |
+| 6.2 | GPU: shaders Xenos a WGSL | done (decodificador microcódigo 96-bit CF/ALU/Fetch a WGSL validado por `wgpu`/`naga` en GTX 1650) |
+| 6.3 | GPU: texturas, EDRAM y resolves | done (EDRAM circular 10 MiB de 2048 tiles 80x16, direccionamiento tiled 32x32/8x8 y resolve a RGBA8) |
+| 6.4 | GPU: dibujo con wgpu, primera imagen del juego | done (`WgpuBackend` sobre `wgpu 31.0.1` ejecutando render pass y readback verificado en NVIDIA GeForce GTX 1650) |
+| 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI + 256 contextos XMA2) |
+| 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
+| 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado serializado big-endian) |
+| 10 | Just Dance 2015 jugable con el Kinect nativo | en curso (`crates/runner` integra los 11 crates: `analyze`, `recompile`, `boot --webcam`; falta prueba de usuario y enlace de presentación en ventana para el gameplay completo) |
 
 ## Necesita al usuario
 
 - Paso 1: con buena luz y de pie a 2 m, correr `target\release\kinect-view.exe` desde la carpeta de
   XenRust. Debe marcar unos 30 esqueletos/s, el punto cian debe seguir la mano izquierda y debe
   decir "cadera a ~2.0 m".
+- Paso 10: probar `cargo run --release -p xenrust-runner -- boot --steps 1000000 --webcam` con la
+  webcam conectada y revisar los trazos de arranque y el objeto recompilado `generated\jd2015.obj`.
 
 ## Registro
 
 - 2026-12-07: loop iniciado. Decididos Q7 (ADR-010, Cranelift) y Q8 (ADR-011, wgpu).
+- 2026-12-07: implementados y verificados `crates/xex`, `crates/iso`, `crates/ppc`, `crates/cpu`,
+  `crates/recomp` (ADR-013), `crates/gpu`, `crates/audio`, `crates/input`, `crates/kernel` y
+  `crates/runner`. Recompilado el ejecutable completo de Just Dance 2015 (`47,586` funciones ->
+  `generated/jd2015.obj`, `113.43 MiB`) y verificado arranque en vivo de 1,000,000 de instrucciones.

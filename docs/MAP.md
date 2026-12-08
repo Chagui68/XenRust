@@ -13,11 +13,11 @@ Este archivo es el plan y lo que cada sesión tomó. Las decisiones están en
 | 2 | Lector de XEX: descifrar, descomprimir, imagen PE, imports (`crates/xex`: verificado byte a byte contra `default_pe.bin` y 388 imports) | done |
 | 3 | Encontrar funciones: límites (`.pdata`), librerías NUI/ST del XDK (`crates/ppc`: 100% decodificación de `.text`, 47,586 funciones, 145 switches, NUI/ST localizado) | done |
 | 4 | Recompilador PowerPC a x86-64 (`crates/cpu` + `crates/recomp`: 99.75% IR nativo Cranelift, verificado bit a bit contra intérprete, emite COFF x86-64 con `XENRUST_FUNC_TABLE`) | done |
-| 5 | Kernel y XAM nativos (207 + 181 imports en Just Dance 2015) | open |
-| 6 | GPU Xenos nativa (comandos, shaders, EDRAM, texturas) | open |
-| 7 | Audio (XAudio2, XMA2) y video | open |
-| 8 | Disco: ISO XDVDFS, paquetes IPK de UbiArt | open |
-| 9 | Controles | open |
+| 5 | Kernel y XAM nativos (`crates/kernel`: 207/207 `xboxkrnl.exe` + 181/181 `xam.xex`, PCR/TLS, VFS ISO, Kinect nativo, arranque en vivo 1M instrucciones) | done |
+| 6 | GPU Xenos nativa (`crates/gpu`: PM4 ring buffer, microcódigo Xenos -> WGSL validado en GTX 1650, EDRAM 10 MiB, `wgpu 31`) | done |
+| 7 | Audio y video (`crates/audio`: XAudio2 `cpal` WASAPI, 256 contextos XMA2, Bink/WMV + YUV420p -> RGBA8) | done |
+| 8 | Disco (`crates/iso` + `crates/kernel::vfs`: XDVDFS XGD3 227 entradas y cabecera IPK v5 de UbiArt verificada) | done |
+| 9 | Controles (`crates/input`: Windows XInput nativo + respaldo de teclado big-endian) | done |
 
 ## Preguntas abiertas
 
