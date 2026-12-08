@@ -50,6 +50,8 @@ pub struct XenRuntime {
     pub gpu: Mutex<CommandProcessor>,
     pub edram: Mutex<Edram>,
     pub audio: AudioSystem,
+    /// Guest physical block of the 64-byte `XMA_CONTEXT_DATA` slots `XMACreateContext` hands out.
+    pub xma_contexts: u32,
     pub input: Mutex<InputSystem>,
     handles: Mutex<HandleTable>,
     threads_by_tid: Mutex<BTreeMap<u32, Arc<Mutex<KernelThread>>>>,
@@ -96,12 +98,14 @@ pub struct XenRuntime {
 impl XenRuntime {
     pub fn new() -> Result<Self, MemoryError> {
         let memory = GuestMemory::new()?;
+        let xma_contexts = memory.alloc_physical(xenrust_audio::MAX_XMA_CONTEXTS as u32 * 64, 256)?;
         Ok(Self {
             memory,
             vfs: VirtualFs::new(),
             gpu: Mutex::new(CommandProcessor::new()),
             edram: Mutex::new(Edram::new()),
             audio: AudioSystem::new(),
+            xma_contexts,
             input: Mutex::new(InputSystem::default()),
             handles: Mutex::new(HandleTable::new()),
             threads_by_tid: Mutex::new(BTreeMap::new()),

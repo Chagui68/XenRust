@@ -41,6 +41,28 @@ mod tests {
     }
 
     #[test]
+    fn xma_create_context_hands_out_guest_pointers_that_release_takes_back() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let out = rt.memory.alloc_system(8, 8).unwrap();
+        let create = |ctx: &mut CpuContext| {
+            ctx.r[3] = u64::from(out);
+            rt.handle_import(ctx, 0, 0x0224);
+            assert_eq!(ctx.r[3], 0, "XMACreateContext succeeds");
+            rt.memory.read_be_u32(out)
+        };
+        let (a, b) = (create(&mut ctx), create(&mut ctx));
+        // Games copy their 64-byte XMA_CONTEXT_DATA straight into the pointer: it must be guest physical RAM.
+        assert!(a >= 0xA000_0000, "context pointer {a:#X}");
+        assert_eq!(b, a + 64);
+        rt.memory.write_be_u32(b + 60, 0x1234_5678);
+        assert_eq!(rt.memory.read_be_u32(b + 60), 0x1234_5678);
+        ctx.r[3] = u64::from(a);
+        rt.handle_import(&mut ctx, 0, 0x0226);
+        assert_eq!(create(&mut ctx), a, "XMAReleaseContext frees the slot its pointer names");
+    }
+
+    #[test]
     fn interlocked_pop_entry_slist_pops_the_entries_a_guest_pushed() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());

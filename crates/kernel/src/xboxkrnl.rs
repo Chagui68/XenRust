@@ -920,10 +920,10 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(status::SUCCESS)
         }
         0x0224 => {
-            // XMACreateContext(out_context_ptr)
+            // XMACreateContext(out_context_ptr): the guest pointer of the slot's XMA_CONTEXT_DATA.
             if let Some(idx) = rt.audio.alloc_xma_context() {
                 if a0 != 0 {
-                    mem.write_be_u32(a0, idx);
+                    mem.write_be_u32(a0, rt.xma_contexts + idx * 64);
                 }
                 u64::from(status::SUCCESS)
             } else {
@@ -931,7 +931,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         0x0226 => {
-            rt.audio.free_xma_context(a0);
+            // XMAReleaseContext(context_ptr)
+            rt.audio.free_xma_context(a0.wrapping_sub(rt.xma_contexts) / 64);
             u64::from(status::SUCCESS)
         }
         0x034C => {
