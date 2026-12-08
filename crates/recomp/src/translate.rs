@@ -1294,6 +1294,38 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 }
                 false
             }
+            Opcode::Sraw | Opcode::Srawi => {
+                self.stats.native_insns += 1;
+                let s = self.load_gpr(insn.rt());
+                let s32 = self.builder.ins().ireduce(types::I32, s);
+                let sh = if insn.opcode == Opcode::Srawi {
+                    self.builder.ins().iconst(types::I64, i64::from(insn.rb()))
+                } else {
+                    let b = self.load_gpr(insn.rb());
+                    self.builder.ins().band_imm_s(b, 0x3F)
+                };
+                // Shift amounts 32..63 fill with the sign: clamp the shift to 31.
+                let sh32 = self.builder.ins().ireduce(types::I32, sh);
+                let thirty_one = self.builder.ins().iconst(types::I32, 31);
+                let eff = self.builder.ins().umin(sh32, thirty_one);
+                let res32 = self.builder.ins().sshr(s32, eff);
+                let res = self.builder.ins().sextend(types::I64, res32);
+                // CA: negative source and some 1 bits shifted out.
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let bit = self.builder.ins().ishl(one, sh);
+                let mask = self.builder.ins().iadd_imm_s(bit, -1);
+                let low = self.builder.ins().uextend(types::I64, s32);
+                let lost = self.builder.ins().band(low, mask);
+                let any_lost = self.builder.ins().icmp_imm_s(IntCC::NotEqual, lost, 0);
+                let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, s32, 0);
+                let ca = self.builder.ins().band(neg, any_lost);
+                self.set_xer_ca(ca);
+                self.store_gpr(insn.ra(), res);
+                if insn.rc() {
+                    self.update_cr0(res);
+                }
+                false
+            }
             Opcode::Sld | Opcode::Srd => {
                 self.stats.native_insns += 1;
                 let s = self.load_gpr(insn.rt());
@@ -1973,6 +2005,30 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 let b = self.load_fpr(insn.rb());
                 let bi = self.builder.ins().bitcast(types::I64, self.mf_guest, b);
                 let f = self.builder.ins().fcvt_from_sint(types::F64, bi);
+                self.store_fpr(insn.rt(), f);
+                false
+            }
+            Opcode::Fctiw | Opcode::Fctiwz | Opcode::Fctid | Opcode::Fctidz => {
+                self.stats.native_insns += 1;
+                let b = self.load_fpr(insn.rb());
+                // shortcut: the non-z forms round to nearest even, ignoring FPSCR[RN] (as the interpreter does).
+                let r = if matches!(insn.opcode, Opcode::Fctiwz | Opcode::Fctidz) {
+                    self.builder.ins().trunc(b)
+                } else {
+                    self.builder.ins().nearest(b)
+                };
+                let nan = self.builder.ins().fcmp(FloatCC::Unordered, b, b);
+                let bits = if matches!(insn.opcode, Opcode::Fctiw | Opcode::Fctiwz) {
+                    let iv = self.builder.ins().fcvt_to_sint_sat(types::I32, r);
+                    let min = self.builder.ins().iconst(types::I32, i64::from(i32::MIN));
+                    let iv = self.builder.ins().select(nan, min, iv);
+                    self.builder.ins().uextend(types::I64, iv)
+                } else {
+                    let iv = self.builder.ins().fcvt_to_sint_sat(types::I64, r);
+                    let min = self.builder.ins().iconst(types::I64, i64::MIN);
+                    self.builder.ins().select(nan, min, iv)
+                };
+                let f = self.builder.ins().bitcast(types::F64, self.mf_guest, bits);
                 self.store_fpr(insn.rt(), f);
                 false
             }

@@ -43,7 +43,10 @@ mod tests {
 
     /// Runs a PowerPC function BOTH through `xenrust-cpu`'s reference interpreter AND through
     /// Cranelift native x86-64 machine code, asserting bit-identical CPU and memory results.
-    fn assert_matches_interpreter(words: &[u32], init_ctx: impl Fn(&mut CpuContext, &GuestMemory)) {
+    fn assert_matches_interpreter(
+        words: &[u32],
+        init_ctx: impl Fn(&mut CpuContext, &GuestMemory),
+    ) -> TranslateStats {
         let code_addr = 0x8200_0000u32;
         let data_addr = 0x8201_0000u32;
         let mut code_bytes = Vec::with_capacity(words.len() * 4);
@@ -106,9 +109,9 @@ mod tests {
         let mut cctx = Context::new();
         let mut fb_ctx = FunctionBuilderContext::new();
         cctx.func.signature = sig;
-        {
+        let stats = {
             let mut builder = FunctionBuilder::new(&mut cctx.func, &mut fb_ctx);
-            let _ = translate_function(
+            let stats = translate_function(
                 &mut module,
                 &mut builder,
                 &func_info,
@@ -118,7 +121,8 @@ mod tests {
                 false,
             );
             builder.finalize(module.target_config());
-        }
+            stats
+        };
         module.define_function(fid, &mut cctx).unwrap();
         module.finalize_definitions().unwrap();
         let code_ptr = module.get_finalized_function(fid);
@@ -157,6 +161,40 @@ mod tests {
             mem_ref.read_bytes(data_addr, 64),
             "guest memory mismatch"
         );
+        stats
+    }
+
+    #[test]
+    fn shift_algebraic_and_float_to_int_conversions_run_natively() {
+        let program: &[u32] = &[
+            0x7C64_1E70, // srawi r4, r3, 3   (negative, lost bits: CA = 1)
+            0x7C65_0E71, // srawi. r5, r3, 1
+            0x7CE6_0670, // srawi r6, r7, 0   (CA = 0)
+            0x7C68_4630, // sraw r8, r3, r8   (shift 40: all sign bits)
+            0x7CE9_5630, // sraw r9, r7, r10
+            0xFC00_081E, // fctiwz f0, f1
+            0xFC40_101C, // fctiw f2, f2     (tie: rounds to even)
+            0xFC60_1E5E, // fctidz f3, f3
+            0xFC80_265C, // fctid f4, f4
+            0xFCA0_281E, // fctiwz f5, f5    (NaN)
+            0xFCC0_365E, // fctidz f6, f6    (too large: saturates)
+            0xFCE0_381E, // fctiwz f7, f7    (too small: saturates)
+            0x4E80_0020, // blr
+        ];
+        let stats = assert_matches_interpreter(program, |ctx, _mem| {
+            ctx.r[3] = 0xFFFF_FFFF_8000_0005;
+            ctx.r[7] = 0x1234_5678;
+            ctx.r[8] = 40;
+            ctx.r[10] = 4;
+            ctx.f[1] = -7.9;
+            ctx.f[2] = 2.5;
+            ctx.f[3] = -3.0e12;
+            ctx.f[4] = 1.5e10 + 0.5;
+            ctx.f[5] = f64::NAN;
+            ctx.f[6] = 1.0e30;
+            ctx.f[7] = -1.0e30;
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
     }
 
     #[test]
