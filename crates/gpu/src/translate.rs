@@ -431,12 +431,8 @@ impl Gen<'_> {
     fn scalar(&mut self, alu: &Alu, vector_uses_src3: bool) {
         let op = alu.scalar_op;
         let s3 = alu.src[2];
-        let a_comp = XYZW[((3 + (s3.swizzle >> 6)) & 3) as usize];
-        let b_comp = if vector_uses_src3 {
-            XYZW[((2 + (s3.swizzle >> 4)) & 3) as usize]
-        } else {
-            XYZW[(s3.swizzle & 3) as usize]
-        };
+        // `alu_src` already applies the swizzle, so its slots are read: `a` at W, `b` at X or Z.
+        let b_slot = if vector_uses_src3 { "z" } else { "x" };
         if (42..=47).contains(&op) {
             // Constant `a` (src3) with a temp `b` whose index is packed into other fields.
             let c = self.alu_src(alu, 2);
@@ -448,13 +444,13 @@ impl Gen<'_> {
             if s3.negate {
                 b = format!("(-{b})");
             }
-            self.line(&format!("let sa = {c}.{a_comp};"));
+            self.line(&format!("let sa = {c}.w;"));
             self.line(&format!("let sb = {b};"));
         } else {
             let e = self.alu_src(alu, 2);
             self.line(&format!("let s3v = {e};"));
-            self.line(&format!("let sa = s3v.{a_comp};"));
-            self.line(&format!("let sb = s3v.{b_comp};"));
+            self.line("let sa = s3v.w;");
+            self.line(&format!("let sb = s3v.{b_slot};"));
         }
         let fmax = "3.402823466e+38";
         let setp = |c: &str| format!("p0 = {c}; let s0 = select(1.0, 0.0, p0);");
@@ -934,6 +930,41 @@ mod tests {
             instrs.iter().for_each(|i| dw.extend_from_slice(i));
             validate(&translate(stage, &dw));
         }
+    }
+
+    /// The register component a `let {name} = ...;` line reads, following every swizzle in it.
+    fn picked(wgsl: &str, name: &str) -> char {
+        let find = |n: &str| {
+            let start = wgsl.find(&format!("let {n} = ")).unwrap_or_else(|| panic!("no {n}: {wgsl}")) + n.len() + 7;
+            wgsl[start..start + wgsl[start..].find(';').unwrap()].to_string()
+        };
+        let mut expr = find(name);
+        if expr.contains("s3v") {
+            expr = expr.replace("s3v", &find("s3v"));
+        }
+        let mut comps: Vec<char> = "xyzw".chars().collect();
+        for seg in expr.split('.').filter(|g| !g.is_empty() && g.chars().all(|c| "xyzw".contains(c))) {
+            comps = seg.chars().map(|c| comps["xyzw".find(c).unwrap()]).collect();
+        }
+        comps[0]
+    }
+
+    #[test]
+    fn scalar_operands_read_the_swizzled_component_of_the_raw_register_once() {
+        // src3 swizzle slots (relative): x -> z, y -> y, z -> z, w -> x.
+        let swz = 2 | 1 << 6;
+        // mul_const_0 (42): a = c19 at slot w (x), b = r0 at slot x (z), as JD2015's UI uv shader.
+        let d0 = 1 << 8 | 0b0001 << 20 | 42 << 26;
+        let t = translate(ShaderStage::Vertex, &shader(1, 0, &[[d0, swz, 19]]));
+        validate(&t);
+        assert_eq!(picked(&t.wgsl, "sa"), 'x', "{}", t.wgsl);
+        assert_eq!(picked(&t.wgsl, "sb"), 'z', "{}", t.wgsl);
+        // adds (0) on temp r7 with the same swizzle: a = r7.x, b = r7.z.
+        let d0 = 1 << 8 | 0b0001 << 20;
+        let t = translate(ShaderStage::Vertex, &shader(1, 0, &[[d0, swz, 7 | 1 << 29]]));
+        validate(&t);
+        assert_eq!(picked(&t.wgsl, "sa"), 'x', "{}", t.wgsl);
+        assert_eq!(picked(&t.wgsl, "sb"), 'z', "{}", t.wgsl);
     }
 
     #[test]
