@@ -557,10 +557,12 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             self.builder
                 .ins()
                 .store(self.mf_trusted, dec, self.ctx, ctx_offset::CTR);
+            // Only the low 32 bits count, as on the console (Xenia truncates the same way).
+            let dec32 = self.builder.ins().ireduce(types::I32, dec);
             if (bo & 0x02) != 0 {
-                self.builder.ins().icmp_imm_s(IntCC::Equal, dec, 0)
+                self.builder.ins().icmp_imm_s(IntCC::Equal, dec32, 0)
             } else {
-                self.builder.ins().icmp_imm_s(IntCC::NotEqual, dec, 0)
+                self.builder.ins().icmp_imm_s(IntCC::NotEqual, dec32, 0)
             }
         } else {
             self.builder.ins().iconst(types::I8, 1)

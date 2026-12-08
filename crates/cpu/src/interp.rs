@@ -64,7 +64,8 @@ pub const fn ppc_mask64(mb: u8, me: u8) -> u64 {
 pub fn eval_branch_condition(ctx: &mut CpuContext, bo: u8, bi: u8) -> bool {
     let ctr_ok = if (bo & 0x04) == 0 {
         ctx.ctr = ctx.ctr.wrapping_sub(1);
-        let ctr_zero = ctx.ctr == 0;
+        // Only the low 32 bits count, as on the console (Xenia truncates the same way).
+        let ctr_zero = ctx.ctr as u32 == 0;
         if (bo & 0x02) != 0 {
             ctr_zero
         } else {
@@ -1312,4 +1313,21 @@ pub unsafe extern "C" fn xenrust_exec_fallback(ctx: *mut CpuContext, raw: u32, c
     ));
     let mut hooks = NoopHooks::default();
     let _ = step_instruction(ctx_ref, &borrowed_mem, &mut hooks, cia, raw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bdnz_tests_only_the_low_32_bits_of_ctr() {
+        // The CRT's `_fptostr` does `mtctr` of `lwz decpt + 6`: 0x1_0000_0001 for decpt -5. The
+        // console (and Xenia) test CTR's low 32 bits, so the loop runs once, not 4 billion times.
+        let mut ctx = CpuContext::new(std::ptr::null_mut(), std::ptr::null_mut());
+        ctx.ctr = 0x1_0000_0001;
+        assert!(!eval_branch_condition(&mut ctx, 16, 0), "bdnz falls through");
+        assert_eq!(ctx.ctr, 0x1_0000_0000);
+        ctx.ctr = 0x1_0000_0001;
+        assert!(eval_branch_condition(&mut ctx, 18, 0), "bdz branches");
+    }
 }

@@ -228,6 +228,22 @@ mod tests {
     }
 
     #[test]
+    fn bdnz_counts_down_the_low_32_bits_of_a_64_bit_ctr() {
+        let program: &[u32] = &[
+            0xE866_0000, // ld r3, 0(r6)  (0x1_0000_0001)
+            0x7C69_03A6, // mtctr r3
+            0x3880_0000, // li r4, 0
+            0x3884_0001, // loop: addi r4, r4, 1
+            0x4200_FFFC, // bdnz loop
+            0x4E80_0020, // blr
+        ];
+        assert_matches_interpreter(program, |ctx, mem| {
+            ctx.r[6] = 0x8201_0000;
+            mem.write_be_u64(0x8201_0000, 0x1_0000_0001);
+        });
+    }
+
+    #[test]
     fn xbox360_strlen_nor_dot_uses_32bit_cr0() {
         // Exact Xbox 360 XDK CRT `strlen` machine code (`0x82C8A640..0x82C8A6B8`).
         // Relies on Xbox 360 32-bit CR0 (`MSR.SF = 0`) so `nor. r8, r8, r8` on `0x0000_0000_FFFF_FFFF`
