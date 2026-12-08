@@ -152,3 +152,8 @@ El mismo `Device` de wgpu sirve a la ventana y al renderer; sin ventana se usa u
 Consequences: Cero copias GPU->CPU por frame en el caso normal. El costo es un traductor de ucode
 completo (ALU vectorial y escalar, predicados, fetch de vértices y texturas, exports), que se
 prueba instrucción por instrucción contra `ucode.h` de Xenia y con validación de naga.
+Amendment (2026-12-07): en v1 cada resolve lee el render target de vuelta (espera a la GPU) y lo
+escribe tiled en memoria invitada; el frontbuffer y las texturas leen siempre de memoria invitada.
+Es más simple y correcto con cualquier uso que haga el juego de esa memoria; el costo es una espera
+por resolve. Las texturas se cachean por fetch constant y hash de sus bytes, revalidado tras cada
+resolve. Mantener las copias en la GPU queda para cuando la velocidad lo pida.

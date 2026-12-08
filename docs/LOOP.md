@@ -37,9 +37,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamInputGetState` x1886, `XamUser*`, `XamContent*`, `XMsgInProcessCall(0xFE)` y `XamNui*` conectados a `crates/kinect`) |
 | 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
-| 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs`: los 18 shaders reales del juego validan con naga; falta usarlos en el renderer) |
-| 6.3 | GPU: texturas, EDRAM y resolves | open (hay direccionamiento tiled; faltan fetch de texturas, render targets y resolves reales) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | open (la ventana presenta RGBA; los `DRAW_INDX` se descartan) |
+| 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan point sprites y memexport) |
+| 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM y resolves a memoria invitada funcionan; faltan mips, 3D/cube, MSAA y resolves de depth) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; las pantallas de arranque se ven; faltan listas de puntos y velocidad: 6.5 swaps/s) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
 | 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
@@ -74,3 +74,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   WGSL (`translate.rs`: 30 ops vectoriales, ops escalares 0-50, bucles, llamadas, predicados, vertex
   y texture fetch). `run --dump-shaders DIR` guarda el corpus; los 18 shaders del juego validan con naga.
   Histograma de primitivas: 93 % de los draws son listas de puntos.
+- 2026-12-07: renderer Xenos (`xenos.rs`) conectado al command processor: ensamblado de primitivas,
+  shaders traducidos, blend/depth/cull, texturas 2D cacheadas por hash y resolves leídos de vuelta y
+  escritos tiled en memoria invitada. Primeros frames reales de JD2015 (aviso de micrófono, logo de
+  Ubisoft, vídeo de intro). En 20 s: 580 draws dibujados, 141 resolves, 9,504 draws de puntos sin
+  dibujar, 131 swaps (antes 44/s sin dibujar: la lectura de vuelta por resolve y los buffers por draw
+  frenan). Siguiente: listas de puntos y velocidad.
