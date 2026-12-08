@@ -39,13 +39,13 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
 | 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan memexport: ~70 draws de un punto por frame con máscara de color 0) |
 | 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM y resolves a memoria invitada funcionan; faltan mips, 3D/cube, MSAA y resolves de depth) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; de la intro a la pantalla Welcome igual que Xenia, ~31 swaps/s; falta un hilo de CP asíncrono) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; resolves en la GPU (ADR-018); ~11-12 swaps/s en la canción; faltan caché de vertex buffers y un hilo de CP asíncrono) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
 | 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (con `XENRUST_FAKE_PLAYER` llega a la partida de "Happy": fondo, barra del jugador y pictogramas; faltan el video del bailarín (Bink), audio XMA2 en partida y la prueba del usuario con la webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (con `XENRUST_FAKE_PLAYER` "Happy" se juega entera, con bailarín; faltan pictogramas sin copias, música XMA2, velocidad y la prueba del usuario con la webcam) |
 
 ## Necesita al usuario
 
@@ -108,3 +108,13 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   falso, "Happy" pasa de "Step in!" a "Get ready!" y a la partida (fondo, barra del jugador,
   pictogramas), 7 min sin fallos. Falta el bailarín: el video Bink no se decodifica. Siguiente:
   video de la canción.
+- 2026-12-08: "Happy" se juega de principio a fin con el jugador falso (intro, partida y pantalla
+  final, 8 min sin fallos). `srawi`/`sraw` y `fctiw(z)`/`fctid(z)` nativos. Los resolves 8888 se
+  quedan en la GPU y se escriben en memoria solo cuando el juego los lee (ADR-018): de ~5 a ~11-12
+  swaps/s en la canción, 8,183 swaps en 480 s, 0.135 s de resolves. Ahora el costo está en preparar
+  los dibujos (145 s de 480; 24.8 GB de vertex buffers subidos) y en esperar a la GPU (57 s).
+  `XENOS_TRACE_EVERY=n` traza un frame de cada n con constantes, vértices, recorte y WGSL.
+  Pictogramas encimados: los visibles salen de lotes de 16 quads (`vs 910a099869b199dc`, 96 vértices)
+  con posiciones en constantes indexadas por `a0` (`c[25..32 + 8*quad]`, `c[153 + a0]`); los quads sin
+  usar se dibujan con posiciones viejas. Sospechoso principal: `LOAD_ALU_CONSTANT` ignora el tipo
+  (bits 16-23). Siguiente: volcar `c25`-`c168` de ese dibujo y compararlo con Xenia.

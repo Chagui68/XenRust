@@ -525,7 +525,7 @@ impl XenosRenderer {
         };
         let consts = buffer("xenos consts", &words_to_bytes(&regs[ALU_CONSTS..FETCH_CONSTS]), wgpu::BufferUsages::UNIFORM);
         let draw = buffer("xenos draw", &words_to_bytes(&d), wgpu::BufferUsages::UNIFORM);
-        let vdata = buffer("xenos vdata", &vdata, wgpu::BufferUsages::STORAGE);
+        let vbuf = buffer("xenos vdata", &vdata, wgpu::BufferUsages::STORAGE);
         let vlist_buf = buffer("xenos vlist", &words_to_bytes(&vlist), wgpu::BufferUsages::STORAGE);
         let mut bound = Vec::new();
         let mut bound_fetch = Vec::new();
@@ -537,7 +537,7 @@ impl XenosRenderer {
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: consts.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: draw.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: vdata.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: vbuf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: vlist_buf.as_entire_binding() },
         ];
         for (k, view, sampler) in &bound {
@@ -566,9 +566,9 @@ impl XenosRenderer {
                 })
                 .collect();
             eprintln!(
-                "[xenos] draw {} prim {} n {} surf {:08X} mode {} mask {:X} blend {:08X} depth {:08X} colorctl {:08X} vte {:08X} vs {vs_hash:016x} ps {ps_hash:016x} v0 [{} {} {} {}] {tex:?}",
+                "[xenos] draw {} prim {} n {} surf {:08X} mode {} mask {:X} blend {:08X} depth {:08X} colorctl {:08X} vte {:08X} clip {:08X} scissor [{x0} {y0} {x1} {y1}] vs {vs_hash:016x} ps {ps_hash:016x} v0 [{} {} {} {}] {tex:?}",
                 self.stats.draws, call.prim, call.count, regs[RB_SURFACE_INFO], regs[RB_MODECONTROL], mask,
-                regs[RB_BLENDCONTROL0], regs[RB_DEPTHCONTROL], regs[RB_COLORCONTROL], regs[PA_CL_VTE_CNTL],
+                regs[RB_BLENDCONTROL0], regs[RB_DEPTHCONTROL], regs[RB_COLORCONTROL], regs[PA_CL_VTE_CNTL], regs[0x2204],
                 pos(0), pos(1), pos(2), pos(3)
             );
             let mut used: Vec<usize> = [&vs_t.wgsl, &ps_t.wgsl]
@@ -586,6 +586,22 @@ impl XenosRenderer {
                 })
                 .collect();
             eprintln!("    consts {} bools {:08X?}", c.join(" "), &regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
+            // First fetched vertices: x y z and the 4th word as hex, using the shader's fetch stride.
+            let stride: Option<usize> = vs_t.wgsl.split(" + vi * ").nth(1).and_then(|r| r.split(')').next()?.parse().ok());
+            if let (Some(stride), Some(&k)) = (stride, program.vfetch.first()) {
+                let word = |i: usize| vdata.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+                let verts: Vec<String> = vlist
+                    .iter()
+                    .filter(|e| **e & 0x8000_0000 == 0)
+                    .take(6)
+                    .map(|&e| {
+                        let b = d[40 + k as usize] as usize + e as usize * stride;
+                        let f = |i: usize| f32::from_bits(word(b + i));
+                        format!("({} {} {} {:08X})", f(0), f(1), f(2), word(b + 3))
+                    })
+                    .collect();
+                eprintln!("    verts {}", verts.join(" "));
+            }
             for (hash, t) in [(vs_hash, &vs_t), (ps_hash, &ps_t)] {
                 if self.traced_shaders.insert(hash) {
                     eprintln!("[wgsl {hash:016x}]
