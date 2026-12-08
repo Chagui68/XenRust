@@ -54,7 +54,8 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   decir "cadera a ~2.0 m".
 - Paso 10: probar `.\generated\jd2015_native.exe run --window --webcam` (o regenerarlo con
   `xenrust recompile` + `xenrust link`) para abrir la ventana nativa `wgpu` 1280x720 con el Kinect por webcam.
-  En la pantalla Welcome: Enter = A, Esc = B, Espacio = Start, flechas = cruceta. Decir hasta dónde llega.
+  Teclas: Enter = A, Esc = B, Espacio = Start, flechas = cruceta (en Welcome: derecha y luego A).
+  Con la webcam, ponerse delante en "Step in!" de una canción y decir si arranca y sigue el baile.
 
 ## Registro
 
@@ -88,3 +89,11 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   nunca avanzaba: el juego se paraba en el aviso de autoguardado). `XMACreateContext` devolvía el índice
   y no un puntero invitado: fallo en "Identifying". Ahora llega a la pantalla Welcome (90 s, 4,387
   swaps, sin fallos). Siguiente: memexport y entrada para pasar de Welcome.
+- 2026-12-08: el pad funciona: JD2015 lee el mando solo con `XamInputGetKeystrokeEx` (era un stub
+  vacío) y `XamInputGetCapabilitiesEx` leía el usuario del argumento equivocado. Añadido
+  `XENRUST_PRESS=segundos:botón,...` para pruebas sin usuario. `XamShowDeviceSelectorUI` elige el disco
+  duro y completa el overlapped. Arreglado otro bug del traductor: las ops escalares aplicaban dos
+  veces el swizzle de src3 (las portadas salían como una columna estirada). Con el script se llega a
+  Welcome, avatar, Dancer Card, menú de canciones, ficha de "Happy" y la pantalla "Step in!", que
+  espera un jugador Kinect. Pendiente: aviso "storage device removed" al guardar, jugador sintético
+  para probar la partida sin persona, memexport (~70 draws de puntos por frame).
