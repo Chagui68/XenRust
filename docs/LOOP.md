@@ -37,7 +37,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamInputGetState` x1886, `XamUser*`, `XamContent*`, `XMsgInProcessCall(0xFE)` y `XamNui*` conectados a `crates/kinect`) |
 | 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
-| 6.2 | GPU: shaders Xenos a WGSL | open (ADR-014: el traductor actual es una plantilla fija; falta el traductor real de ucode) |
+| 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs`: los 18 shaders reales del juego validan con naga; falta usarlos en el renderer) |
 | 6.3 | GPU: texturas, EDRAM y resolves | open (hay direccionamiento tiled; faltan fetch de texturas, render targets y resolves reales) |
 | 6.4 | GPU: dibujo con wgpu y presentación en ventana | open (la ventana presenta RGBA; los `DRAW_INDX` se descartan) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
@@ -70,3 +70,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   endian, argumentos de `VdSwap`, y un dispatcher NT único (antes `NtWaitForMultipleObjectsEx`
   solo esperaba el primer handle y el hilo principal quedaba bloqueado). Primeros 721 swaps.
   Reabiertos 6.2-6.4: no se dibuja nada todavía (ADR-014).
+- 2026-12-07: decoder de microcódigo Xenos (`ucode.rs`, CF/ALU/fetch según `ucode.h`) y traductor a
+  WGSL (`translate.rs`: 30 ops vectoriales, ops escalares 0-50, bucles, llamadas, predicados, vertex
+  y texture fetch). `run --dump-shaders DIR` guarda el corpus; los 18 shaders del juego validan con naga.
+  Histograma de primitivas: 93 % de los draws son listas de puntos.

@@ -9,3 +9,6 @@ publish = false
 pollster = "0.4"
 wgpu = "31.0.1"
 xenrust-cpu = { path = "../cpu" }
+
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in"] }

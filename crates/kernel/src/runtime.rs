@@ -79,6 +79,10 @@ pub struct XenRuntime {
     interrupt_cv: Condvar,
     interrupt_thread_started: AtomicBool,
     latest_frame: Mutex<Option<PresentedFrame>>,
+    /// Where `LoadShader` microcode is saved (`--dump-shaders`), one file per distinct shader.
+    shader_dump_dir: OnceLock<std::path::PathBuf>,
+    /// Draw count per Xenos primitive type.
+    prim_histogram: Mutex<BTreeMap<u8, u64>>,
     swap_count: AtomicU64,
     debug_log: Mutex<Vec<String>>,
     unhandled_imports: Mutex<Vec<(String, u16)>>,
@@ -125,6 +129,8 @@ impl XenRuntime {
             interrupt_cv: Condvar::new(),
             interrupt_thread_started: AtomicBool::new(false),
             latest_frame: Mutex::new(None),
+            shader_dump_dir: OnceLock::new(),
+            prim_histogram: Mutex::new(BTreeMap::new()),
             swap_count: AtomicU64::new(0),
             debug_log: Mutex::new(Vec::new()),
             unhandled_imports: Mutex::new(Vec::new()),
@@ -141,6 +147,17 @@ impl XenRuntime {
     pub fn enable_native_threads(self: &Arc<Self>) {
         let _ = self.self_weak.set(Arc::downgrade(self));
         self.native_threads_enabled.store(true, Ordering::Release);
+    }
+
+    pub fn set_shader_dump_dir(&self, dir: std::path::PathBuf) {
+        let _ = self.shader_dump_dir.set(dir);
+    }
+
+    pub fn prim_histogram(&self) -> BTreeMap<u8, u64> {
+        self.prim_histogram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_trace_imports(&self, enabled: bool) {
@@ -745,6 +762,22 @@ impl XenRuntime {
             gpu.take_commands()
         };
         for cmd in cmds {
+            match &cmd {
+                GpuCommand::LoadShader { stage, dwords } => {
+                    if let Some(dir) = self.shader_dump_dir.get() {
+                        dump_shader(dir, *stage, dwords);
+                    }
+                }
+                GpuCommand::Draw { prim_type, .. } => {
+                    *self
+                        .prim_histogram
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(*prim_type)
+                        .or_default() += 1;
+                }
+                GpuCommand::Swap { .. } => {}
+            }
             if let GpuCommand::Swap {
                 frontbuffer_phys,
                 width,
@@ -1060,4 +1093,20 @@ pub unsafe extern "C" fn xenrust_timebase(ctx: *mut CpuContext) -> u64 {
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
     rt.timebase()
+}
+
+/// Saves shader microcode as little-endian dwords, named by stage and content hash, once.
+fn dump_shader(dir: &std::path::Path, stage: xenrust_gpu::ShaderStage, dwords: &[u32]) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dwords.hash(&mut h);
+    let prefix = match stage {
+        xenrust_gpu::ShaderStage::Vertex => "vs",
+        xenrust_gpu::ShaderStage::Pixel => "ps",
+    };
+    let path = dir.join(format!("{prefix}_{:016x}.bin", h.finish()));
+    if !path.exists() {
+        let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(path, bytes));
+    }
 }

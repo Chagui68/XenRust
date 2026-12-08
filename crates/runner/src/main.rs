@@ -530,6 +530,7 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
         println!("  [{}] {p}", if *ok { "OK" } else { "MISS" });
     }
     println!("GPU PM4 packets: {packets}, draws: {draws}, frame swaps: {swaps}");
+    println!("Draws by primitive type: {:?}", rt.prim_histogram());
     if !missing.is_empty() {
         println!(
             "Unseeded indirect targets ({}): {:?}",
@@ -556,6 +557,7 @@ fn cmd_run(
     trace: bool,
     timeout_secs: u64,
     dump_dir: Option<PathBuf>,
+    shader_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, iso_path) = load_xex_from_arg(path)?;
@@ -566,6 +568,9 @@ fn cmd_run(
         println!("Mounted ISO VFS: {}", iso.display());
     }
     rt.set_trace_imports(trace);
+    if let Some(dir) = shader_dir {
+        rt.set_shader_dump_dir(dir);
+    }
 
     #[cfg(xenrust_linked_game)]
     let (linked_count, linked_entry) = {
@@ -846,7 +851,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--dump-frames")
                 .map(|w| PathBuf::from(&w[1]));
-            cmd_run(&path, windowed, webcam, trace, timeout_secs, dump_dir)
+            let shader_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--dump-shaders")
+                .map(|w| PathBuf::from(&w[1]));
+            cmd_run(
+                &path,
+                windowed,
+                webcam,
+                trace,
+                timeout_secs,
+                dump_dir,
+                shader_dir,
+            )
         }
         "boot" => {
             let max_steps = args

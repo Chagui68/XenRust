@@ -4,6 +4,8 @@ pub mod edram;
 pub mod pm4;
 pub mod renderer;
 pub mod shader;
+pub mod translate;
+pub mod ucode;
 
 pub use edram::{
     EDRAM_TILE_BYTES, EDRAM_TILE_COUNT, EDRAM_TOTAL_BYTES, Edram, TextureFormat,
