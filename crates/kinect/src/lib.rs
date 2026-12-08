@@ -74,9 +74,24 @@ impl Kinect {
     }
 }
 
+/// One frame with a person standing still 2.5 m in front of the camera: lets the game start a
+/// song with nobody at the webcam (unattended runs, `XENRUST_FAKE_PLAYER`).
+pub fn standing_player() -> SkeletonFrame {
+    Tracker::default().frame(&[joints::synthetic(2.5, 0.0)], 0.033)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standing_player_is_one_tracked_skeleton_on_the_floor() {
+        let f = standing_player();
+        assert_eq!(f.skeletons[0].state, 2);
+        assert_ne!(f.skeletons[0].tracking_id, 0);
+        assert!(f.skeletons[1..].iter().all(|s| s.state == 0));
+        assert!(f.floor[3] > 0.5, "floor below the camera: {:?}", f.floor);
+    }
 
     fn median(mut v: Vec<f32>) -> f32 {
         v.sort_by(f32::total_cmp);

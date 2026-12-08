@@ -157,3 +157,34 @@ escribe tiled en memoria invitada; el frontbuffer y las texturas leen siempre de
 Es más simple y correcto con cualquier uso que haga el juego de esa memoria; el costo es una espera
 por resolve. Las texturas se cachean por fetch constant y hash de sus bytes, revalidado tras cada
 resolve. Mantener las copias en la GPU queda para cuando la velocidad lo pida.
+
+## ADR-015: La RAM física se ve igual en 0xA0000000 y 0xC0000000
+Status: accepted (2026-12-08)
+Context: En la consola, las direcciones 0xA0000000, 0xC0000000 y 0xE0000000 son vistas de la misma
+RAM física. D3D reserva las texturas por 0xA0000000, pero `LockRect` devuelve punteros 0xC0000000.
+XenRust comprometía cada rango por separado: el juego leía su textura de profundidad del Kinect en
+0xC2D88000 y fallaba (página sin comprometer, o bytes distintos de los que escribió por 0xA).
+Decision: `GuestMemory` reserva los 4 GiB como placeholder de Windows (`VirtualAlloc2`) y mapea una
+sección de 512 MiB (`SEC_RESERVE`) en 0xA0000000 y en 0xC0000000 (`MapViewOfFile3`). El resto queda
+como reserva normal que se compromete a pedido. Comprometer una página por una vista la compromete
+para todas.
+Consequences: Escribir por una vista se lee por la otra, sin copias. Requiere Windows 10 1803 o más
+nuevo. 0xE0000000 sigue sin alias: en la consola está desplazada 0x1000 bytes, y una vista de Windows
+(granularidad 64 KiB) no puede expresar ese desplazamiento.
+
+## ADR-016: Funciones NUI del juego reemplazadas por el Kinect nativo
+Status: accepted (2026-12-08)
+Context: Sin un Kinect, el `NuiInitialize` real del juego falla, y el adaptador `KinectAdapter_x360`
+(0x82CD5DC8) nunca arranca. El juego no pide esqueletos, y el lobby se queda en "Step in!". El
+adaptador hace `NuiInitialize`, `NuiSetFrameEndEvent`, `NuiSkeletonTrackingEnable` y tres
+`NuiImageStreamOpen`. Después, en cada frame, espera el evento (1 ms) y llama a
+`NuiSkeletonGetNextFrame` y a `NuiImageStreamGetNextFrame` (0x82CD5B90).
+Decision: El recompilador reemplaza esas seis funciones (direcciones fijas de este `default.xex`) por
+hooks de `crates/kernel`. `NuiInitialize`, `TrackingEnable` y `ImageStreamOpen` responden S_OK.
+`SetFrameEndEvent` guarda el evento del juego, y `update_skeleton` lo señala con cada esqueleto nuevo.
+`GetNextFrame` copia el último esqueleto, con número de frame y marca de tiempo propios. Los streams
+de imagen responden `E_NUI_FRAME_NO_DATA`, y el juego los salta. `XENRUST_FAKE_PLAYER` alimenta un
+jugador quieto a 2.5 m (30 Hz) para correr el juego sin nadie frente a la cámara.
+Consequences: Aplica ADR-007 con funciones concretas. Sin imagen de profundidad ni color, el juego no
+puede refinar las manos con la profundidad ni mostrar el video del jugador: queda para cuando lo pida.
+Otras funciones NUI del juego siguen siendo las reales, con la librería sin inicializar.

@@ -32,6 +32,10 @@ pub mod nui_hook {
     pub const SKELETON_GET_NEXT_FRAME: u32 = 1;
     pub const NUI_INITIALIZE: u32 = 2;
     pub const NUI_SHUTDOWN: u32 = 3;
+    pub const SET_FRAME_END_EVENT: u32 = 4;
+    pub const SKELETON_TRACKING_ENABLE: u32 = 5;
+    pub const IMAGE_STREAM_OPEN: u32 = 6;
+    pub const IMAGE_STREAM_GET_NEXT_FRAME: u32 = 7;
 }
 
 pub fn is_handled_ordinal(ordinal: u16) -> bool {
@@ -404,6 +408,10 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
             if frame_ptr != 0 {
                 let bytes = rt.latest_skeleton().to_xbox_bytes();
                 let _ = rt.memory.write_bytes(frame_ptr, &bytes);
+                // liTimeStamp (+0x00) and dwFrameNumber (+0x08) of NUI_SKELETON_FRAME.
+                let (number, ms) = rt.nui_frame_stamp();
+                rt.memory.write_be_u64(frame_ptr, ms);
+                rt.memory.write_be_u32(frame_ptr + 8, number);
                 ctx.r[3] = 0; // S_OK
             } else {
                 ctx.r[3] = 0x8007_0057; // E_INVALIDARG
@@ -417,6 +425,23 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
             rt.set_nui_streaming(false);
             ctx.r[3] = 0;
         }
+        nui_hook::SET_FRAME_END_EVENT => {
+            // NuiSetFrameEndEvent(HANDLE hEvent, DWORD dwFlags)
+            let obj = crate::xboxkrnl::handle_object(rt, &rt.memory, ctx, ctx.r[3] as u32);
+            rt.set_nui_frame_event(obj.unwrap_or(0));
+            ctx.r[3] = 0;
+        }
+        nui_hook::IMAGE_STREAM_OPEN => {
+            // NuiImageStreamOpen(type, resolution, flags, frame_limit, hNextFrameEvent, phStream)
+            let out = ctx.r[8] as u32;
+            if out != 0 {
+                rt.memory.write_be_u32(out, 0x4E55_4900 | (ctx.r[3] as u32 & 0xFF));
+            }
+            ctx.r[3] = 0;
+        }
+        // shortcut: no depth or color image yet (the game skips a stream without a frame);
+        // feed the webcam picture here when the game needs the player's video.
+        nui_hook::IMAGE_STREAM_GET_NEXT_FRAME => ctx.r[3] = 0x8301_0001, // E_NUI_FRAME_NO_DATA
         _ => {
             ctx.r[3] = 0;
         }

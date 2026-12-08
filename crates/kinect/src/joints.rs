@@ -112,7 +112,6 @@ pub fn project(p: [f32; 3]) -> [f32; 2] {
     [CX - p[0] * FOCAL_PX / z, CY - p[1] * FOCAL_PX / z]
 }
 
-#[cfg(test)]
 pub(crate) fn synthetic(z: f32, du: f32) -> crate::pose::Pose {
     use crate::pose::{HEIGHT, Landmark, Pose, WIDTH};
     // A person facing the camera, mid-hip at the image centre shifted `du` px, `z` m away.

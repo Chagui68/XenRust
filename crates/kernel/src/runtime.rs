@@ -63,6 +63,10 @@ pub struct XenRuntime {
     start_time: Instant,
     nui_streaming: AtomicBool,
     latest_skeleton: Mutex<SkeletonFrame>,
+    /// Guest event the game set with `NuiSetFrameEndEvent` (0 = none); signalled per skeleton.
+    nui_frame_event: AtomicU32,
+    nui_frame_number: AtomicU32,
+    nui_frame_ms: AtomicU64,
     title_id: AtomicU32,
     game_region: AtomicU32,
     main_module_handle: AtomicU32,
@@ -116,6 +120,9 @@ impl XenRuntime {
             start_time: Instant::now(),
             nui_streaming: AtomicBool::new(false),
             latest_skeleton: Mutex::new(SkeletonFrame::default()),
+            nui_frame_event: AtomicU32::new(0),
+            nui_frame_number: AtomicU32::new(0),
+            nui_frame_ms: AtomicU64::new(0),
             title_id: AtomicU32::new(0),
             game_region: AtomicU32::new(0x00FF_FFFF),
             main_module_handle: AtomicU32::new(0x8000_1000),
@@ -337,6 +344,27 @@ impl XenRuntime {
             .latest_skeleton
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = frame;
+        let ms = (self.start_time.elapsed().as_millis() as u64)
+            .max(self.nui_frame_ms.load(Ordering::Relaxed) + 1);
+        self.nui_frame_ms.store(ms, Ordering::Relaxed);
+        self.nui_frame_number.fetch_add(1, Ordering::Relaxed);
+        let ev = self.nui_frame_event.load(Ordering::Relaxed);
+        if ev != 0 {
+            self.dispatcher.set(&self.memory, ev);
+        }
+    }
+
+    /// The guest event object to signal after each new skeleton (`NuiSetFrameEndEvent`).
+    pub fn set_nui_frame_event(&self, obj: u32) {
+        self.nui_frame_event.store(obj, Ordering::Relaxed);
+    }
+
+    /// Frame number and time stamp (ms, strictly increasing) of the latest skeleton.
+    pub fn nui_frame_stamp(&self) -> (u32, u64) {
+        (
+            self.nui_frame_number.load(Ordering::Relaxed),
+            self.nui_frame_ms.load(Ordering::Relaxed),
+        )
     }
 
     pub fn latest_skeleton(&self) -> SkeletonFrame {

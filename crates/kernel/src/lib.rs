@@ -192,6 +192,72 @@ mod tests {
         assert_eq!(rt.memory.read_be_u32(skel_buf + 0x34), 777);
     }
 
+    /// Runs one NUI hook with `args` in r3.. and returns r3.
+    fn nui_hook_call(rt: &XenRuntime, ctx: &mut CpuContext, hook: u32, args: &[u32]) -> u32 {
+        for (i, &a) in args.iter().enumerate() {
+            ctx.r[3 + i] = u64::from(a);
+        }
+        dispatch_nui_hook(rt, ctx, hook);
+        ctx.r[3] as u32
+    }
+
+    #[test]
+    fn nui_frame_end_event_is_signalled_by_each_new_skeleton() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        init_thread_context(&mut ctx, &thread);
+        let buf = rt.memory.alloc_system(0x40, 16).unwrap();
+        let zero_timeout = buf + 0x30; // i64 0: poll
+        let wait = |ctx: &mut CpuContext, h: u32| {
+            for (i, a) in [h, 0, 0, zero_timeout].into_iter().enumerate() {
+                ctx.r[3 + i] = u64::from(a);
+            }
+            rt.handle_import(ctx, 0, 0x00FD);
+            ctx.r[3] as u32
+        };
+        // The game's auto-reset "frame end" event (NtCreateEvent type 1).
+        for (i, a) in [buf, 0, 1, 0].into_iter().enumerate() {
+            ctx.r[3 + i] = u64::from(a);
+        }
+        rt.handle_import(&mut ctx, 0, 0x00D1);
+        let ev = rt.memory.read_be_u32(buf);
+
+        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::NUI_INITIALIZE, &[0x400B, u32::MAX]), 0);
+        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SET_FRAME_END_EVENT, &[ev, 0]), 0);
+        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_TRACKING_ENABLE, &[0, 2]), 0);
+        assert_eq!(wait(&mut ctx, ev), status::TIMEOUT, "no skeleton yet");
+        rt.update_skeleton(xenrust_kinect::standing_player());
+        assert_eq!(wait(&mut ctx, ev), 0, "a new skeleton ends a NUI frame");
+        assert_eq!(wait(&mut ctx, ev), status::TIMEOUT);
+
+        // Each frame the game reads carries a new frame number (+0x08) and time stamp (+0x00).
+        let frame = rt.memory.alloc_system(FRAME_SIZE as u32, 16).unwrap();
+        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_GET_NEXT_FRAME, &[0, frame]), 0);
+        let (n1, t1) = (rt.memory.read_be_u32(frame + 8), rt.memory.read_be_u64(frame));
+        assert_eq!(rt.memory.read_be_u32(frame + 0x30), 2, "slot 0 tracked");
+        rt.update_skeleton(xenrust_kinect::standing_player());
+        nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_GET_NEXT_FRAME, &[0, frame]);
+        assert_eq!(rt.memory.read_be_u32(frame + 8), n1 + 1);
+        assert!(rt.memory.read_be_u64(frame) > t1);
+    }
+
+    #[test]
+    fn nui_image_streams_open_but_never_deliver_a_frame() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let out = rt.memory.alloc_system(16, 16).unwrap();
+        let open = nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &[1, 2, 0, 1, 0, out]);
+        assert_eq!(open, 0);
+        let stream = rt.memory.read_be_u32(out);
+        assert_ne!(stream, 0);
+        // The game skips a stream whose frame pointer stays 0.
+        let got = nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &[stream, 0, out + 4]);
+        assert_eq!(got, 0x8301_0001, "E_NUI_FRAME_NO_DATA");
+        assert_eq!(rt.memory.read_be_u32(out + 4), 0);
+    }
+
     #[test]
     fn nt_handles_and_ke_pointers_share_one_dispatcher() {
         let rt = XenRuntime::new().expect("create runtime");

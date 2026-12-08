@@ -24,7 +24,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use xenrust_cpu::{CpuContext, StepOutcome, step_instruction, xenrust_exec_fallback};
+use xenrust_cpu::{CpuContext, StepOutcome, run_until, step_instruction, xenrust_exec_fallback};
 use xenrust_gpu::{SurfacePresenter, WgpuBackend};
 use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
@@ -114,6 +114,22 @@ unsafe extern "system" fn guest_fault_veh(
                         c.r[30],
                         c.r[31]
                     );
+                    // Guest back chain: [sp] = caller's sp, saved LR at caller sp - 8.
+                    let rd = |a: u32| {
+                        // SAFETY: only called on stack addresses inside the 4 GiB reservation,
+                        // between this frame's sp and 1 MiB above it (committed guest stack).
+                        u32::from_be_bytes(unsafe { *(base as *const [u8; 4]).byte_add(a as usize) })
+                    };
+                    let (mut sp, mut chain) = (c.r[1] as u32, String::new());
+                    for _ in 0..24 {
+                        let next = rd(sp);
+                        if next <= sp || next.wrapping_sub(sp) > 0x10_0000 || next >= 0x8000_0000 {
+                            break;
+                        }
+                        chain += &format!(" 0x{:08X}", rd(next - 8));
+                        sp = next;
+                    }
+                    eprintln!("  guest back chain:{chain}");
                 }
             } else {
                 eprintln!(
@@ -206,6 +222,17 @@ fn default_game_path() -> PathBuf {
 }
 
 fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
+    if std::env::var_os("XENRUST_FAKE_PLAYER").is_some() {
+        println!("Fake Kinect player standing 2.5 m away (XENRUST_FAKE_PLAYER)");
+        let rt = Arc::clone(rt);
+        std::thread::spawn(move || {
+            loop {
+                rt.update_skeleton(xenrust_kinect::standing_player());
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        return;
+    }
     if !enable_webcam {
         return;
     }
@@ -255,6 +282,19 @@ fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         analysis.pdata_entries.len(),
         analysis.import_thunks.len(),
     );
+    for (label, funcs) in &nui.string_xrefs {
+        println!("NUI string {label:?}: {funcs:08X?}");
+    }
+    println!(
+        "NUI camera callers {:08X?}, LDIDecompress callers {:08X?}",
+        nui.camera_request_callers, nui.ldi_decompress_callers
+    );
+    for s in &nui.nui_message_sites {
+        println!(
+            "NUI msg 0x{:X} at 0x{:08X} in 0x{:08X}",
+            s.msg_id, s.site_addr, s.func_start
+        );
+    }
     println!(
         "NUI/ST Hooks: submit={:?}, shutdown={:?}, consumers={:?}",
         nui.skeleton_frame_submit_funcs
@@ -292,6 +332,23 @@ fn cmd_recompile(
     for &addr in &nui.nui_shutdown_funcs {
         hooks.insert(addr, nui_hook::NUI_SHUTDOWN);
     }
+    // JD2015 XDK NUI entry points, read off the game's KinectAdapter_x360 setup (0x82CD5DC8) and
+    // frame update (0x82CD5B90). The real NuiInitialize fails without a Kinect, so the game's
+    // Kinect adapter never starts; these hooks feed it from crates/kinect instead (ADR-007).
+    // shortcut: fixed addresses for this default.xex; find them by pattern for other titles.
+    for (addr, hook) in [
+        (0x82AE_1EA0, nui_hook::NUI_INITIALIZE),
+        (0x82AE_2F18, nui_hook::SET_FRAME_END_EVENT),
+        (0x82AE_4820, nui_hook::SKELETON_TRACKING_ENABLE),
+        (0x82AE_3C00, nui_hook::IMAGE_STREAM_OPEN),
+        (0x82AE_2FC0, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME),
+        (0x82AE_49C0, nui_hook::SKELETON_GET_NEXT_FRAME),
+    ] {
+        if analysis.functions.contains_key(&addr) {
+            hooks.insert(addr, hook);
+        }
+    }
+    println!("NUI hooks: {hooks:08X?}");
 
     let opts = RecompileOptions {
         opt_level: if fast { "none" } else { "speed" },
@@ -579,6 +636,65 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
             println!("  {line}");
         }
     }
+}
+
+/// Runs guest function `addr` in the reference interpreter and as linked native code from the
+/// same start state, then compares r3 and a 4 KiB scratch area: finds recompiler bugs.
+/// Arguments go to r3.. as hex; `@N` is a pointer to scratch + N.
+fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    anchor_runtime_symbols();
+    let (xex, _) = load_xex_from_arg(&default_game_path())?;
+    let rt = XenRuntime::new()?;
+    #[cfg(xenrust_linked_game)]
+    register_linked_game_table(&rt);
+    let rt = Arc::new(rt);
+    let (thread, _) = rt.load_xex(&xex)?;
+    let scratch = rt.memory.alloc_system(0x1000, 16)?;
+    let regs: Vec<u64> = args
+        .iter()
+        .map(|a| match a.strip_prefix('@') {
+            Some(off) => u64::from(scratch) + u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0),
+            None => u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0),
+        })
+        .collect();
+    let run = |native: bool| {
+        let _ = rt.memory.write_bytes(scratch, &[0u8; 0x1000]);
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        init_thread_context(&mut ctx, &thread);
+        for (i, &v) in regs.iter().enumerate() {
+            ctx.r[3 + i] = v;
+        }
+        ctx.lr = 0xFFFF_FFF0;
+        if native {
+            rt.handle_indirect(&mut ctx, addr);
+        } else {
+            let mut hooks = RuntimeInterpreterHooks { runtime: &rt };
+            let (_, steps) = run_until(&mut ctx, &rt.memory, &mut hooks, addr, 0xFFFF_FFF0, 50_000_000);
+            println!("interpreter: {steps} steps");
+        }
+        let mut mem = vec![0u8; 0x1000];
+        for (i, b) in mem.iter_mut().enumerate() {
+            *b = rt.memory.read_u8(scratch + i as u32);
+        }
+        (ctx.r[3], mem)
+    };
+    let (ri, mi) = run(false);
+    let (rn, mn) = run(true);
+    println!("r3 interpreter 0x{ri:X}, native 0x{rn:X}");
+    for row in (0..0x180).step_by(0x20) {
+        if mn[row..row + 0x20].iter().any(|&b| b != 0) {
+            println!("  native scratch+0x{row:03X}: {:02X?}", &mn[row..row + 0x20]);
+        }
+    }
+    let diffs: Vec<usize> = (0..mi.len()).filter(|&i| mi[i] != mn[i]).collect();
+    for &i in diffs.iter().take(32) {
+        println!("  scratch+0x{i:03X}: interpreter {:02X}, native {:02X}", mi[i], mn[i]);
+    }
+    println!(
+        "{}",
+        if ri == rn && diffs.is_empty() { "SAME" } else { "DIFFERENT" }
+    );
+    Ok(())
 }
 
 fn cmd_run(
@@ -925,6 +1041,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Ok(())
+        }
+        "diffcall" => {
+            let addr = args
+                .get(1)
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .ok_or("usage: diffcall 0xADDR [r3 r4 ...] (hex, or @N for scratch+N)")?;
+            cmd_diffcall(addr, &args[2..])
         }
         other => {
             eprintln!("Unknown command `{other}`. Use: analyze | recompile | link | run | boot");
