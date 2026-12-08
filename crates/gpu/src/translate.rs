@@ -986,7 +986,7 @@ mod tests {
             let stage = if name.starts_with("vs") { ShaderStage::Vertex } else { ShaderStage::Pixel };
             let bytes = std::fs::read(e.path()).unwrap();
             let dw: Vec<u32> =
-                bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let t = translate(stage, &dw);
             let header = format!(
                 "// vfetch {:?} textures {:?}\n",
@@ -1010,7 +1010,7 @@ mod tests {
             let stage = if name.starts_with("vs") { ShaderStage::Vertex } else { ShaderStage::Pixel };
             let bytes = std::fs::read(e.path()).unwrap();
             let dw: Vec<u32> =
-                bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let t = translate(stage, &dw);
             let module = naga::front::wgsl::parse_str(&t.wgsl)
                 .unwrap_or_else(|err| panic!("{name}: {}", err.emit_to_string(&t.wgsl)));

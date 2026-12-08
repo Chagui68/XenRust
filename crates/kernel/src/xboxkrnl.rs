@@ -61,7 +61,22 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(mem.alloc_system(a0.max(16), 16).unwrap_or(0))
         }
         0x000F => 0, // ExFreePool
-        0x002C => 0, // InterlockedPopEntrySList
+        0x002C => {
+            // InterlockedPopEntrySList(header): X_SLIST_HEADER is { next: be u32, depth: be u16,
+            // sequence: be u16 }, swapped as one u64 like the guest's own ldarx/stdcx pushes.
+            loop {
+                let old = mem.atomic_load_be_u64(a0);
+                let first = (old >> 32) as u32;
+                if first == 0 {
+                    break 0;
+                }
+                let depth = u64::from(((old >> 16) as u16).wrapping_sub(1));
+                let new = u64::from(mem.read_be_u32(first)) << 32 | depth << 16 | (old & 0xFFFF);
+                if mem.atomic_cas_be_u64(a0, old, new) {
+                    break u64::from(first);
+                }
+            }
+        }
         0x00BA => {
             // MmAllocatePhysicalMemoryEx(flags, size, protect, min, max, align)
             let align = a5.max(0x1000);

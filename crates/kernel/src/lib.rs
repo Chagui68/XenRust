@@ -41,6 +41,25 @@ mod tests {
     }
 
     #[test]
+    fn interlocked_pop_entry_slist_pops_the_entries_a_guest_pushed() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let m = &rt.memory;
+        // X_SLIST_HEADER { next: be u32, depth: be u16, sequence: be u16 } holding e1 -> e2.
+        let (head, e1, e2) = (m.alloc_system(8, 8).unwrap(), m.alloc_system(8, 8).unwrap(), m.alloc_system(8, 8).unwrap());
+        m.write_be_u32(e2, 0);
+        m.write_be_u32(e1, e2);
+        m.write_be_u32(head, e1);
+        m.write_be_u32(head + 4, 2 << 16 | 7);
+        for want in [e1, e2, 0] {
+            ctx.r[3] = u64::from(head);
+            rt.handle_import(&mut ctx, 0, 0x002C);
+            assert_eq!(ctx.r[3], u64::from(want));
+        }
+        assert_eq!(m.read_be_u32(head + 4), 7, "depth 0, sequence kept");
+    }
+
+    #[test]
     fn kernel_memory_events_tls_and_nui_kinect_injection() {
         let rt = XenRuntime::new().expect("create runtime");
         let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)

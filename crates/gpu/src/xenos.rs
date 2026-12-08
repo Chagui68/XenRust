@@ -1390,11 +1390,11 @@ mod tests {
         r[0x2114] = f(0.0);
         let (s, o) = ndc_transform(&r, 1280, 2048);
         // Guest NDC (-1, 1) is pixel (0, 0); host NDC for pixel (0, 0) is (-1, 1).
-        assert!(((-1.0 * s[0] + o[0]) + 1.0).abs() < 1e-6);
+        assert!(((-s[0] + o[0]) + 1.0).abs() < 1e-6);
         assert!(((1.0 * s[1] + o[1]) - 1.0).abs() < 1e-6);
         // Guest NDC (1, -1) is pixel (1280, 720): host y = 1 - 2 * 720 / 2048.
         assert!(((1.0 * s[0] + o[0]) - 1.0).abs() < 1e-6);
-        assert!(((-1.0 * s[1] + o[1]) - (1.0 - 1440.0 / 2048.0)).abs() < 1e-6);
+        assert!(((-s[1] + o[1]) - (1.0 - 1440.0 / 2048.0)).abs() < 1e-6);
     }
 
     /// The translator test encodings: `exece` of `count` instructions at slot 1.
@@ -1485,6 +1485,7 @@ mod tests {
     /// base 0, then resolves 32x32 pixels of the 1x pitch-64 surface at base 0 to a tiled 8888
     /// texture. Returns its texel reader, the renderer and the texture's physical address; `None`
     /// without a GPU.
+    #[expect(clippy::type_complexity, reason = "test helper returns its reader closure")]
     fn draw_and_resolve(surface: u32, s: f32) -> Option<(impl Fn(u32, u32) -> Vec<u8>, XenosRenderer, u32)> {
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
