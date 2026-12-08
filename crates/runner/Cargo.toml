@@ -10,6 +10,7 @@ name = "xenrust"
 path = "src/main.rs"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 winit = "0.30"
 windows-sys = { version = "0.59", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 xenrust-audio = { path = "../audio" }

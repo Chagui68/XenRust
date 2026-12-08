@@ -28,9 +28,9 @@ use xenrust_cpu::{CpuContext, StepOutcome, step_instruction, xenrust_exec_fallba
 use xenrust_gpu::{SurfacePresenter, WgpuBackend};
 use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
-    RuntimeInterpreterHooks, XenRuntime, init_thread_context, nui_hook, xenrust_call_hook,
-    xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32,
-    xenrust_timebase,
+    PresentedFrame, RuntimeInterpreterHooks, XenRuntime, init_thread_context, nui_hook,
+    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
+    xenrust_mmio_write32, xenrust_timebase,
 };
 use xenrust_ppc::{analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
@@ -499,9 +499,9 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     let files = rt.opened_files();
     let missing = rt.missing_targets();
     let logs = rt.debug_log_snapshot();
-    let (packets, swaps) = {
+    let (packets, draws, swaps) = {
         let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        (g.packets_processed, rt.swap_count())
+        (g.packets_processed, g.draws_processed, rt.swap_count())
     };
     println!(
         "=== Native Execution Summary ({:.2}s) ===",
@@ -529,7 +529,7 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     for (p, ok) in files.iter().take(30) {
         println!("  [{}] {p}", if *ok { "OK" } else { "MISS" });
     }
-    println!("GPU PM4 packets: {packets}, frame swaps: {swaps}");
+    println!("GPU PM4 packets: {packets}, draws: {draws}, frame swaps: {swaps}");
     if !missing.is_empty() {
         println!(
             "Unseeded indirect targets ({}): {:?}",
@@ -555,6 +555,7 @@ fn cmd_run(
     enable_webcam: bool,
     trace: bool,
     timeout_secs: u64,
+    dump_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, iso_path) = load_xex_from_arg(path)?;
@@ -650,12 +651,34 @@ fn cmd_run(
         event_loop.run_app(&mut app)?;
     } else {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut next_dump = Instant::now();
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+            if let Some(dir) = &dump_dir
+                && Instant::now() >= next_dump
+                && let Some(frame) = rt.latest_frame()
+            {
+                next_dump += Duration::from_secs(1);
+                dump_frame_png(dir, &frame)?;
+            }
         }
     }
 
     print_runtime_summary(&rt, t0.elapsed());
+    Ok(())
+}
+
+/// Saves a presented frame as `frame_NNNNN.png`, numbered by swap, for checking output offline.
+fn dump_frame_png(dir: &Path, frame: &PresentedFrame) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("frame_{:05}.png", frame.frame_index));
+    image::save_buffer(
+        &path,
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        image::ExtendedColorType::Rgba8,
+    )?;
     Ok(())
 }
 
@@ -819,7 +842,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .find(|w| w[0] == "--timeout-secs")
                 .and_then(|w| w[1].parse::<u64>().ok())
                 .unwrap_or(5);
-            cmd_run(&path, windowed, webcam, trace, timeout_secs)
+            let dump_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--dump-frames")
+                .map(|w| PathBuf::from(&w[1]));
+            cmd_run(&path, windowed, webcam, trace, timeout_secs, dump_dir)
         }
         "boot" => {
             let max_steps = args

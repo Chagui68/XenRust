@@ -37,9 +37,11 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamInputGetState` x1886, `XamUser*`, `XamContent*`, `XMsgInProcessCall(0xFE)` y `XamNui*` conectados a `crates/kinect`) |
 | 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
-| 6.2 | GPU: shaders Xenos a WGSL | done (decodificador microcódigo 96-bit CF/ALU/Fetch a WGSL validado por `wgpu`/`naga` en GTX 1650) |
-| 6.3 | GPU: texturas, EDRAM y resolves | done (EDRAM circular 10 MiB de 2048 tiles 80x16, direccionamiento tiled 32x32/8x8 y resolve a RGBA8) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | done (`WgpuBackend` + `SurfacePresenter` `winit`/`wgpu 31.0.1` validado en NVIDIA GeForce GTX 1650) |
+| 6.2 | GPU: shaders Xenos a WGSL | open (ADR-014: el traductor actual es una plantilla fija; falta el traductor real de ucode) |
+| 6.3 | GPU: texturas, EDRAM y resolves | open (hay direccionamiento tiled; faltan fetch de texturas, render targets y resolves reales) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | open (la ventana presenta RGBA; los `DRAW_INDX` se descartan) |
+| 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
+| 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
@@ -63,3 +65,8 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   `lwarx`/`stwcx.` atómicos HW, `RtlCriticalSection` y `KeWaitForSingleObject` reales multi-hilo,
   `FileNetworkOpenInformation` (clase 34) y registros de salida de `Xam*CreateEnumerator`.
   Ejecución nativa verificada 12 s sin fallos: 634,284 llamadas kernel/XAM, 31 hilos, 63 archivos ISO, 73 paquetes PM4.
+- 2026-12-07: revisión del código de Gemini. Arreglados: ordinal del callback de interrupciones de
+  GPU (0x01D5), vblank a 60 Hz y `PM4_INTERRUPT`, `WAIT_REG_MEM`/`COND_WRITE`/`MEM_WRITE` con
+  endian, argumentos de `VdSwap`, y un dispatcher NT único (antes `NtWaitForMultipleObjectsEx`
+  solo esperaba el primer handle y el hilo principal quedaba bloqueado). Primeros 721 swaps.
+  Reabiertos 6.2-6.4: no se dibuja nada todavía (ADR-014).

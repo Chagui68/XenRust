@@ -132,3 +132,23 @@ instrucciones reales de Just Dance 2015). El 0.25% restante llama a `xenrust_exe
 Consequences: 100% de las funciones del juego se recompilan a un archivo objeto COFF x86-64 válido
 sin `unimplemented!()`, y el 99.75% corre como código nativo directo. Cada función queda registrada
 en `XENRUST_FUNC_TABLE` dentro del propio `.obj` para despachos indirectos (`bctrl`/`bctr`) O(log N).
+
+## ADR-014: Renderer Xenos sobre wgpu, dibujando en el hilo del command processor
+Status: accepted (2026-12-07)
+Context: Con el dispatcher NT y las interrupciones de GPU, Just Dance 2015 llega a 721 `VdSwap` en
+30 s, pero la pantalla sigue vacía: el traductor de shaders era una plantilla fija, los `DRAW_INDX`
+se descartaban y nada copiaba la EDRAM al frontbuffer. Los pasos 6.2 a 6.4 estaban marcados `done`
+sin dibujar nada.
+Decision: Un `XenosRenderer` en `crates/gpu` dibuja cada `DRAW_INDX` en el momento, leyendo el
+archivo de registros del command processor (sin copiarlo por draw). Los shaders de microcódigo se
+traducen a WGSL con el flujo de control como `loop { switch pc }`, como hace Xenia con SPIR-V. Los
+vértices se copian por draw del rango que usa el fetch constant a un storage buffer y el shader los
+decodifica (big-endian y formato) a mano. Las texturas se des-tilean y convierten en la CPU y se
+cachean por dirección. Los render targets viven en texturas de wgpu indexadas por base de EDRAM; un
+resolve copia a una textura cacheada por dirección invitada, y el swap presenta la textura que está
+en la dirección del frontbuffer. Se lee de vuelta a memoria invitada solo si el juego la necesita.
+El mismo `Device` de wgpu sirve a la ventana y al renderer; sin ventana se usa uno headless y
+`--dump-frames` guarda PNG para verificar.
+Consequences: Cero copias GPU->CPU por frame en el caso normal. El costo es un traductor de ucode
+completo (ALU vectorial y escalar, predicados, fetch de vértices y texturas, exports), que se
+prueba instrucción por instrucción contra `ucode.h` de Xenia y con validación de naga.

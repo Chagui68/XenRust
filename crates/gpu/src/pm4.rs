@@ -110,6 +110,8 @@ pub struct CommandProcessor {
     /// Xenia's `counter_`: counts vblanks and swaps; `EVENT_WRITE_SHD` fences can write it.
     pub vblank_counter: u32,
     pub packets_processed: u64,
+    /// `DRAW_INDX` / `DRAW_INDX_2` packets seen, resolves included.
+    pub draws_processed: u64,
     pub pending_commands: Vec<GpuCommand>,
     /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
     pending_interrupts: Vec<u32>,
@@ -140,6 +142,7 @@ impl CommandProcessor {
             frame_counter: 0,
             vblank_counter: 0,
             packets_processed: 0,
+            draws_processed: 0,
             pending_commands: Vec::new(),
             pending_interrupts: Vec::new(),
         }
@@ -434,6 +437,7 @@ impl CommandProcessor {
                     .push(GpuCommand::LoadShader { stage, dwords });
             }
             pm4_op::DRAW_INDX if payload.len() >= 2 => {
+                self.draws_processed += 1;
                 let init = payload[1];
                 let prim_type = (init & 0x3F) as u8;
                 let source_select = ((init >> 6) & 3) as u8;
@@ -455,6 +459,7 @@ impl CommandProcessor {
                 });
             }
             pm4_op::DRAW_INDX_2 if !payload.is_empty() => {
+                self.draws_processed += 1;
                 let init = payload[0];
                 let prim_type = (init & 0x3F) as u8;
                 let source_select = ((init >> 6) & 3) as u8;
