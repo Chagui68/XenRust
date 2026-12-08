@@ -89,6 +89,8 @@ pub enum GpuCommand {
         is_resolve_copy: bool,
     },
     Swap {
+        /// Texture fetch constant 0 as `VdSwap` wrote it: the frontbuffer's layout and format.
+        fetch: [u32; 6],
         frontbuffer_phys: u32,
         width: u32,
         height: u32,
@@ -113,6 +115,11 @@ pub struct CommandProcessor {
     /// `DRAW_INDX` / `DRAW_INDX_2` packets seen, resolves included.
     pub draws_processed: u64,
     pub pending_commands: Vec<GpuCommand>,
+    /// Diagnostics: draws per `[RB_SURFACE_INFO, RB_COLOR_INFO, RB_DEPTH_INFO, RB_MODECONTROL]`.
+    pub draw_targets: std::collections::BTreeMap<[u32; 4], u64>,
+    /// Diagnostics: resolves per `[surface, color, depth, copy_control, dest_info, dest_pitch,
+    /// window_offset, vf0 rect x0|y0<<16, x1|y1<<16]`.
+    pub resolve_states: std::collections::BTreeMap<[u32; 9], u64>,
     /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
     pending_interrupts: Vec<u32>,
 }
@@ -144,6 +151,8 @@ impl CommandProcessor {
             packets_processed: 0,
             draws_processed: 0,
             pending_commands: Vec::new(),
+            draw_targets: Default::default(),
+            resolve_states: Default::default(),
             pending_interrupts: Vec::new(),
         }
     }
@@ -151,6 +160,33 @@ impl CommandProcessor {
     /// One display vblank (60 Hz): advances the counter fences read.
     pub fn vblank(&mut self) {
         self.vblank_counter = self.vblank_counter.wrapping_add(1);
+    }
+
+    fn record_target_stats(&mut self, mem: &GuestMemory) {
+        let r = &self.regs;
+        let key = [r[0x2000], r[0x2001], r[0x2002], r[reg::RB_MODECONTROL]];
+        *self.draw_targets.entry(key).or_insert(0) += 1;
+        if r[reg::RB_MODECONTROL] & 7 != 6 {
+            return;
+        }
+        let (vf0, vf1) = (r[reg::SHADER_CONSTANT_FETCH_BASE], r[reg::SHADER_CONSTANT_FETCH_BASE + 1]);
+        let mut rect = [0u32; 2];
+        if (vf1 >> 2) & 0xFF_FFFF == 6 {
+            let va = mem.physical_to_virtual(vf0 & 0x1FFF_FFFC);
+            let f: Vec<f32> = (0..6)
+                .map(|i| f32::from_bits(gpu_swap(mem.read_be_u32(va + i * 4).swap_bytes(), vf1 & 3).swap_bytes()))
+                .collect();
+            let (x0, x1) = (f[0].min(f[2]).min(f[4]), f[0].max(f[2]).max(f[4]));
+            let (y0, y1) = (f[1].min(f[3]).min(f[5]), f[1].max(f[3]).max(f[5]));
+            rect = [x0 as u32 & 0xFFFF | (y0 as u32) << 16, x1 as u32 & 0xFFFF | (y1 as u32) << 16];
+        }
+        let src = (r[reg::RB_COPY_CONTROL] & 7) as usize;
+        let color = [0x2001, 0x2003, 0x2004, 0x2005].get(src).map_or(0, |&i| r[i]);
+        let key = [
+            r[0x2000], color, r[0x2002], r[reg::RB_COPY_CONTROL], r[reg::RB_COPY_DEST_INFO],
+            r[reg::RB_COPY_DEST_PITCH], r[0x2080], rect[0], rect[1],
+        ];
+        *self.resolve_states.entry(key).or_insert(0) += 1;
     }
 
     /// Takes the CPU indexes of `PM4_INTERRUPT` packets executed since the last call.
@@ -438,6 +474,7 @@ impl CommandProcessor {
             }
             pm4_op::DRAW_INDX if payload.len() >= 2 => {
                 self.draws_processed += 1;
+                self.record_target_stats(mem);
                 let init = payload[1];
                 let prim_type = (init & 0x3F) as u8;
                 let source_select = ((init >> 6) & 3) as u8;
@@ -460,6 +497,7 @@ impl CommandProcessor {
             }
             pm4_op::DRAW_INDX_2 if !payload.is_empty() => {
                 self.draws_processed += 1;
+                self.record_target_stats(mem);
                 let init = payload[0];
                 let prim_type = (init & 0x3F) as u8;
                 let source_select = ((init >> 6) & 3) as u8;
@@ -529,7 +567,9 @@ impl CommandProcessor {
             pm4_op::XE_SWAP if payload.len() >= 4 && payload[0] == SWAP_SIGNATURE => {
                 self.frame_counter += 1;
                 self.vblank_counter = self.vblank_counter.wrapping_add(1);
+                let f = reg::SHADER_CONSTANT_FETCH_BASE;
                 self.pending_commands.push(GpuCommand::Swap {
+                    fetch: std::array::from_fn(|i| self.regs[f + i]),
                     frontbuffer_phys: payload[1] & 0x1FFF_FFFF,
                     width: payload[2],
                     height: payload[3],
@@ -643,6 +683,26 @@ mod tests {
     use super::*;
 
     const K8IN32: u32 = 2;
+
+    #[test]
+    fn xe_swap_carries_the_frontbuffer_fetch_constant() {
+        let mem = GuestMemory::new().expect("reserve guest memory");
+        let mut cp = CommandProcessor::new();
+        let fetch = [0x8A00_0002, 0x0123_4086, 0x059F_E4FF, 0x0000_0D10, 0, 0x0000_0200];
+        let mut pkts = vec![make_packet_type0(
+            reg::SHADER_CONSTANT_FETCH_BASE as u16,
+            6,
+            false,
+        )];
+        pkts.extend(fetch);
+        pkts.extend([make_packet_type3(pm4_op::XE_SWAP, 4), SWAP_SIGNATURE, 0x0123_4000, 1280, 720]);
+        cp.execute_slice(&pkts, &mem);
+        let cmds = cp.take_commands();
+        assert!(
+            matches!(cmds.last(), Some(GpuCommand::Swap { fetch: f, .. }) if *f == fetch),
+            "{cmds:?}"
+        );
+    }
 
     struct Rig {
         mem: GuestMemory,

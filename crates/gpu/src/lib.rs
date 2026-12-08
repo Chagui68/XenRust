@@ -4,13 +4,11 @@ pub mod edram;
 pub mod pm4;
 pub mod renderer;
 pub mod shader;
+pub mod texture;
 pub mod translate;
 pub mod ucode;
 
-pub use edram::{
-    EDRAM_TILE_BYTES, EDRAM_TILE_COUNT, EDRAM_TOTAL_BYTES, Edram, TextureFormat,
-    xenos_tiled_2d_offset,
-};
+pub use edram::{EDRAM_TILE_BYTES, EDRAM_TILE_COUNT, EDRAM_TOTAL_BYTES, Edram};
 pub use pm4::{
     CommandProcessor, GpuCommand, REGISTER_FILE_SIZE, SWAP_SIGNATURE, ShaderStage,
     make_packet_type0, make_packet_type2, make_packet_type3, pm4_op, reg,

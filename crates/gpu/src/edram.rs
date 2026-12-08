@@ -7,42 +7,6 @@ pub const EDRAM_TILE_HEIGHT: usize = 16;
 pub const EDRAM_TILE_BYTES: usize = EDRAM_TILE_WIDTH * EDRAM_TILE_HEIGHT * 4; // 5120
 pub const EDRAM_TOTAL_BYTES: usize = EDRAM_TILE_COUNT * EDRAM_TILE_BYTES; // 10 MiB
 
-/// Xbox 360 texture / resolve surface color formats (subset used by frontbuffers & D3D9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextureFormat {
-    A8R8G8B8,
-    A2R10G10B10,
-    R5G6B5,
-    Dxt1,
-    Unknown(u8),
-}
-
-impl TextureFormat {
-    pub const fn from_xenos(code: u8) -> Self {
-        match code {
-            6 => Self::A8R8G8B8,
-            37 => Self::A2R10G10B10,
-            4 => Self::R5G6B5,
-            18 => Self::Dxt1,
-            other => Self::Unknown(other),
-        }
-    }
-}
-
-/// Computes the byte offset inside an Xbox 360 2D tiled texture (`log2_bpp`: 2 = 32bpp, 1 = 16bpp).
-/// Implements the standard Xenos 32x32 macro-tile + 8x8 micro-tile address swizzle.
-pub const fn xenos_tiled_2d_offset(x: u32, y: u32, pitch_aligned: u32, log2_bpp: u32) -> u32 {
-    let macro_x = x >> 5;
-    let macro_y = y >> 5;
-    let macro_pitch = pitch_aligned >> 5;
-    let macro_offset = ((macro_y * macro_pitch + macro_x) << (10 + log2_bpp)) & !0xFFF;
-    let micro_x = x & 0x1F;
-    let micro_y = y & 0x1F;
-    let micro =
-        ((micro_y >> 3) << 8) | ((micro_x >> 3) << 6) | ((micro_y & 7) << 3) | (micro_x & 7);
-    macro_offset + (micro << log2_bpp)
-}
-
 /// Software mirror of Xbox 360 10 MiB EDRAM and resolve helper (Step 6.3).
 pub struct Edram {
     pub memory: Vec<u8>,

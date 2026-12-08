@@ -531,6 +531,17 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     }
     println!("GPU PM4 packets: {packets}, draws: {draws}, frame swaps: {swaps}");
     println!("Draws by primitive type: {:?}", rt.prim_histogram());
+    {
+        let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        println!("Draw targets [surface, color, depth, modecontrol] x count:");
+        for (k, n) in &g.draw_targets {
+            println!("  {:08X?} x {n}", k);
+        }
+        println!("Resolves [surface, color, depth, copy_ctl, dest_info, dest_pitch, win_off, rect0, rect1] x count:");
+        for (k, n) in &g.resolve_states {
+            println!("  {:08X?} x {n}", k);
+        }
+    }
     if !missing.is_empty() {
         println!(
             "Unseeded indirect targets ({}): {:?}",
