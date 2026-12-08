@@ -63,6 +63,57 @@ mod tests {
     }
 
     #[test]
+    fn xam_input_get_keystroke_ex_writes_the_pressed_pad_button_then_reports_empty() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        rt.input.lock().unwrap().script = vec![(0.0, xenrust_input::buttons::A)];
+        let (user, ks) = (rt.memory.alloc_system(4, 4).unwrap(), rt.memory.alloc_system(8, 8).unwrap());
+        rt.memory.write_be_u32(user, 0xFF);
+        let poll = |ctx: &mut CpuContext| {
+            // XINPUT_FLAG_ANY_USER | XINPUT_FLAG_KEYBOARD, as JD2015 asks.
+            (ctx.r[3], ctx.r[4], ctx.r[5]) = (u64::from(user), 0x4000_0002, u64::from(ks));
+            rt.handle_import(ctx, 1, 0x0198);
+            ctx.r[3]
+        };
+        assert_eq!(poll(&mut ctx), 0);
+        // X_INPUT_KEYSTROKE { virtual_key, unicode, flags: be u16, user_index, hid_code: u8 }
+        assert_eq!(rt.memory.read_bytes(ks, 8), [0x58, 0x00, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(rt.memory.read_be_u32(user), 0, "ANY_USER returns the user who pressed");
+        assert_eq!(poll(&mut ctx), 0x10D2, "ERROR_EMPTY while A stays held");
+    }
+
+    #[test]
+    fn xam_input_get_capabilities_ex_reads_the_user_from_its_second_argument() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let caps = rt.memory.alloc_system(32, 8).unwrap();
+        for (user, want) in [(0, 0), (3, 1167)] {
+            // XamInputGetCapabilitiesEx(unk = 1, user_index, flags = GAMEPAD, caps_ex)
+            (ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6]) = (1, user, 1, u64::from(caps));
+            rt.handle_import(&mut ctx, 1, 0x02AD);
+            assert_eq!(ctx.r[3], want, "user {user}");
+        }
+        assert_eq!(rt.memory.read_bytes(caps, 2), [0, 0], "caps zeroed for an absent pad");
+        (ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6]) = (1, 0xFF, 1, u64::from(caps));
+        rt.handle_import(&mut ctx, 1, 0x02AD);
+        assert_eq!(rt.memory.read_bytes(caps, 2), [1, 1], "XINPUT_DEVTYPE_GAMEPAD on slot 0");
+    }
+
+    #[test]
+    fn xam_show_device_selector_ui_picks_the_hard_drive_and_completes_the_overlapped() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let (dev, ov) = (rt.memory.alloc_system(4, 4).unwrap(), rt.memory.alloc_system(0x1C, 8).unwrap());
+        rt.memory.write_be_u32(ov, 997);
+        // XamShowDeviceSelectorUI(user, content_type, flags, total_requested, device_id_ptr, overlapped)
+        ctx.r[3..9].copy_from_slice(&[0, 1, 0, 0x10_0000, u64::from(dev), u64::from(ov)]);
+        rt.handle_import(&mut ctx, 1, 0x02CB);
+        assert_eq!(ctx.r[3], 997, "ERROR_IO_PENDING");
+        assert_eq!(rt.memory.read_be_u32(dev), 1, "the HDD device id");
+        assert_eq!(rt.memory.read_be_u32(ov), 0, "XAM_OVERLAPPED.result");
+    }
+
+    #[test]
     fn interlocked_pop_entry_slist_pops_the_entries_a_guest_pushed() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());

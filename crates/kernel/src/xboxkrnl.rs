@@ -1087,7 +1087,7 @@ fn current_kthread(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
 }
 
 /// The guest object behind a handle, including the current-thread pseudo handle.
-fn handle_object(rt: &XenRuntime, mem: &GuestMemory, ctx: &CpuContext, handle: u32) -> Option<u32> {
+pub(crate) fn handle_object(rt: &XenRuntime, mem: &GuestMemory, ctx: &CpuContext, handle: u32) -> Option<u32> {
     if handle == CURRENT_THREAD {
         return Some(current_kthread(mem, ctx));
     }

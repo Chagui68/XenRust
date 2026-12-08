@@ -39,6 +39,21 @@ pub fn is_handled_ordinal(ordinal: u16) -> bool {
 }
 
 /// Dispatches an `xam.xex` import call (`r3..r10` -> `r3`).
+/// Completes `XAM_OVERLAPPED { result, length, context, event, completion_routine, completion_context,
+/// extended_error }` now and signals its event; returns `ERROR_IO_PENDING` for the call.
+/// shortcut: completion routines (APCs) are not queued, add them when a title passes one.
+fn complete_overlapped(rt: &XenRuntime, ctx: &CpuContext, ov: u32, result: u32) -> u64 {
+    let mem = &rt.memory;
+    mem.write_be_u32(ov, result);
+    mem.write_be_u32(ov + 4, 0);
+    mem.write_be_u32(ov + 0x18, result);
+    let event = mem.read_be_u32(ov + 0xC);
+    if let Some(obj) = (event != 0).then(|| crate::xboxkrnl::handle_object(rt, mem, ctx, event)).flatten() {
+        rt.dispatcher.set(mem, obj);
+    }
+    997
+}
+
 pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
     let mem = &rt.memory;
     let a0 = ctx.r[3] as u32;
@@ -70,10 +85,17 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         // Input (wired directly to crates/input)
         // =========================================================================
         0x0190 | 0x02AD => {
-            // XamInputGetCapabilities(user_index, flags, caps_ptr)
-            if a0 == 0 || a0 == 0xFF {
-                if a2 != 0 {
-                    let _ = mem.write_bytes(a2, &gamepad_capabilities_be());
+            // XamInputGetCapabilities(user_index, flags, caps_ptr) and
+            // XamInputGetCapabilitiesEx(unk, user_index, flags, caps_ex_ptr): caps_ex has 12 more bytes.
+            let (user, caps, size) = if ordinal == 0x02AD { (a1, a3, 32) } else { (a0, a2, 20) };
+            if caps != 0 {
+                let _ = mem.write_bytes(caps, &[0; 32][..size]);
+            }
+            if ordinal == 0x02AD && a0 > 1 {
+                0x32 // ERROR_NOT_SUPPORTED
+            } else if user == 0 || user == 0xFF {
+                if caps != 0 {
+                    let _ = mem.write_bytes(caps, &gamepad_capabilities_be());
                 }
                 0
             } else {
@@ -103,7 +125,33 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
             u64::from(input.set_vibration(a0, l, r))
         }
-        0x0198 => 0x0000_10D2, // XamInputGetKeystrokeEx -> ERROR_EMPTY
+        0x0198 => {
+            // XamInputGetKeystrokeEx(user_index_ptr, flags, keystroke_ptr): X_INPUT_KEYSTROKE is
+            // { virtual_key, unicode, flags: be u16, user_index, hid_code: u8 }.
+            if a2 == 0 {
+                0xA0 // ERROR_BAD_ARGUMENTS
+            } else {
+                let user = if a0 != 0 { mem.read_be_u32(a0) } else { 0xFF };
+                let key = rt.input.lock().unwrap_or_else(|e| e.into_inner()).get_keystroke(user);
+                let mut out = [0u8; 8];
+                if let Ok(Some((vk, flags, idx))) = key {
+                    out[..2].copy_from_slice(&vk.to_be_bytes());
+                    out[4..6].copy_from_slice(&flags.to_be_bytes());
+                    out[6] = idx;
+                }
+                let _ = mem.write_bytes(a2, &out);
+                match key {
+                    Ok(Some((_, _, idx))) => {
+                        if a1 & 0x4000_0000 != 0 && a0 != 0 {
+                            mem.write_be_u32(a0, u32::from(idx)); // XINPUT_FLAG_ANY_USER: who pressed
+                        }
+                        0
+                    }
+                    Ok(None) => 0x10D2, // ERROR_EMPTY
+                    Err(code) => u64::from(code),
+                }
+            }
+        }
 
         // =========================================================================
         // Kinect / NUI (wired directly to crates/kinect, ADR-003 & ADR-007!)
@@ -271,11 +319,22 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             ))));
             u64::from(h)
         }
+        0x02CB => {
+            // XamShowDeviceSelectorUI(user, content_type, flags, total_requested: u64, device_id_ptr,
+            // overlapped): no UI, the hard drive (device 1) is chosen, as Xenia does headless.
+            let (dev, ov) = (ctx.r[7] as u32, ctx.r[8] as u32);
+            if ov == 0 || dev == 0 {
+                0x57 // ERROR_INVALID_PARAMETER
+            } else {
+                mem.write_be_u32(dev, 1);
+                complete_overlapped(rt, ctx, ov, 0)
+            }
+        }
         0x028B => 0, // XNotifyGetNext -> 0 (no pending notifications)
         0x02EC => 0, // XamIsUIActive -> false
         0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x024F | 0x0259 | 0x025A
         | 0x025B | 0x025E | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4
-        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CB | 0x02CE
+        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE
         | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================

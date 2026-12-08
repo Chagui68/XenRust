@@ -89,6 +89,11 @@ pub fn gamepad_capabilities_be() -> [u8; 20] {
 pub struct InputSystem {
     packet_counter: u32,
     keyboard_fallback: bool,
+    /// `XENRUST_PRESS` presses on the slot-0 pad, timed from `start`, for unattended runs.
+    pub script: Vec<(f32, u16)>,
+    start: std::time::Instant,
+    /// Buttons each slot last reported through `get_keystroke`.
+    keys_last: [u16; 4],
 }
 
 impl Default for InputSystem {
@@ -99,15 +104,38 @@ impl Default for InputSystem {
 
 impl InputSystem {
     pub fn new(keyboard_fallback: bool) -> Self {
+        let script = std::env::var("XENRUST_PRESS").map_or(Ok(Vec::new()), |s| parse_press_script(&s));
         Self {
             packet_counter: 1,
             keyboard_fallback,
+            script: script.unwrap_or_else(|e| {
+                eprintln!("XENRUST_PRESS ignored: {e}");
+                Vec::new()
+            }),
+            start: std::time::Instant::now(),
+            keys_last: [0; 4],
         }
     }
 
     /// Queries controller `user_index` (`0..=3`, or `0xFF` for any connected controller).
     pub fn get_state(&mut self, user_index: u32) -> Result<ControllerState, u32> {
         let idx = if user_index == 0xFF { 0 } else { user_index };
+        let mut state = self.poll(idx)?;
+        if idx == 0 {
+            state.gamepad.buttons |= scripted_buttons(&self.script, self.start.elapsed().as_secs_f32());
+        }
+        Ok(state)
+    }
+
+    /// Next `XamInputGetKeystroke` event of `user_index` as (`VK_PAD_*`, flags, slot), one button
+    /// change per call. shortcut: no auto-repeat while held, add it if menus need held scrolling.
+    pub fn get_keystroke(&mut self, user_index: u32) -> Result<Option<(u16, u16, u8)>, u32> {
+        let idx = if user_index == 0xFF { 0 } else { user_index };
+        let buttons = self.get_state(idx)?.gamepad.buttons;
+        Ok(next_keystroke(&mut self.keys_last[idx as usize], buttons).map(|(vk, f)| (vk, f, idx as u8)))
+    }
+
+    fn poll(&mut self, idx: u32) -> Result<ControllerState, u32> {
         if idx >= 4 {
             return Err(ERROR_DEVICE_NOT_CONNECTED);
         }
@@ -178,6 +206,59 @@ impl InputSystem {
     }
 }
 
+pub const KEYSTROKE_KEYDOWN: u16 = 0x0001;
+pub const KEYSTROKE_KEYUP: u16 = 0x0002;
+
+/// XInput `VK_PAD_*` code of each `buttons` bit, low bit first; 0 for the unused bit.
+const PAD_VK: [u16; 16] = [
+    0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817, 0x5805, 0x5804, 0x5838, 0, 0x5800, 0x5801,
+    0x5802, 0x5803,
+];
+
+/// Reports one change between `last` and `buttons` as (`VK_PAD_*`, flags), releases first like XInput.
+pub fn next_keystroke(last: &mut u16, buttons: u16) -> Option<(u16, u16)> {
+    let changed = (buttons ^ *last) & !0x0800;
+    let ups = changed & !buttons;
+    let pick = if ups != 0 { ups } else { changed };
+    if pick == 0 {
+        return None;
+    }
+    let i = pick.trailing_zeros();
+    *last ^= 1 << i;
+    let flags = if buttons & 1 << i != 0 { KEYSTROKE_KEYDOWN } else { KEYSTROKE_KEYUP };
+    Some((PAD_VK[i as usize], flags))
+}
+
+/// Parses `secs:button` pairs separated by commas (`40:A,46:down`); buttons are A B X Y START BACK
+/// UP DOWN LEFT RIGHT.
+pub fn parse_press_script(s: &str) -> Result<Vec<(f32, u16)>, String> {
+    s.split(',')
+        .map(|item| {
+            let (t, name) = item.trim().split_once(':').ok_or_else(|| format!("`{item}`: want secs:button"))?;
+            let t: f32 = t.trim().parse().map_err(|_| format!("`{item}`: bad time"))?;
+            let b = match name.trim().to_ascii_uppercase().as_str() {
+                "A" => buttons::A,
+                "B" => buttons::B,
+                "X" => buttons::X,
+                "Y" => buttons::Y,
+                "START" => buttons::START,
+                "BACK" => buttons::BACK,
+                "UP" => buttons::DPAD_UP,
+                "DOWN" => buttons::DPAD_DOWN,
+                "LEFT" => buttons::DPAD_LEFT,
+                "RIGHT" => buttons::DPAD_RIGHT,
+                other => return Err(format!("`{other}`: unknown button")),
+            };
+            Ok((t, b))
+        })
+        .collect()
+}
+
+/// Buttons a press script holds at `t` seconds: each press lasts a quarter second.
+pub fn scripted_buttons(script: &[(f32, u16)], t: f32) -> u16 {
+    script.iter().filter(|&&(at, _)| (at..at + 0.25).contains(&t)).fold(0, |b, &(_, x)| b | x)
+}
+
 #[cfg(windows)]
 fn key_down(vk: i32) -> bool {
     // SAFETY: `GetAsyncKeyState` is thread-safe and takes any virtual key code.
@@ -244,6 +325,36 @@ mod tests {
         assert_eq!(bytes[7], 0xFF);
         assert_eq!(i16::from_be_bytes([bytes[8], bytes[9]]), 0x1234);
         assert_eq!(i16::from_be_bytes([bytes[10], bytes[11]]), -0x1234);
+    }
+
+    #[test]
+    fn a_press_script_holds_each_button_for_a_quarter_second_from_its_time() {
+        let script = parse_press_script("1.5:A, 3:start,4:down").unwrap();
+        assert_eq!(scripted_buttons(&script, 1.4), 0);
+        assert_eq!(scripted_buttons(&script, 1.6), buttons::A);
+        assert_eq!(scripted_buttons(&script, 1.8), 0, "released, so the game sees a new press next time");
+        assert_eq!(scripted_buttons(&script, 3.1), buttons::START);
+        assert_eq!(scripted_buttons(&script, 4.0), buttons::DPAD_DOWN);
+        assert!(parse_press_script("2:Z").is_err());
+    }
+
+    #[test]
+    fn keystrokes_report_each_button_change_once_releases_first() {
+        let mut last = 0u16;
+        assert_eq!(next_keystroke(&mut last, buttons::A), Some((0x5800, KEYSTROKE_KEYDOWN)));
+        assert_eq!(next_keystroke(&mut last, buttons::A), None);
+        assert_eq!(next_keystroke(&mut last, buttons::DPAD_DOWN | buttons::START), Some((0x5800, KEYSTROKE_KEYUP)));
+        assert_eq!(next_keystroke(&mut last, buttons::DPAD_DOWN | buttons::START), Some((0x5811, KEYSTROKE_KEYDOWN)));
+        assert_eq!(next_keystroke(&mut last, buttons::DPAD_DOWN | buttons::START), Some((0x5814, KEYSTROKE_KEYDOWN)));
+        assert_eq!(next_keystroke(&mut last, buttons::DPAD_DOWN | buttons::START), None);
+    }
+
+    #[test]
+    fn a_scripted_press_arrives_as_a_keystroke_on_slot_zero() {
+        let mut input = InputSystem::new(true);
+        input.script = vec![(0.0, buttons::Y)];
+        assert_eq!(input.get_keystroke(0xFF), Ok(Some((0x5803, KEYSTROKE_KEYDOWN, 0))));
+        assert_eq!(input.get_keystroke(0), Ok(None));
     }
 
     #[test]
