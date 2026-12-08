@@ -67,6 +67,8 @@ pub struct XenRuntime {
     nui_frame_event: AtomicU32,
     nui_frame_number: AtomicU32,
     nui_frame_ms: AtomicU64,
+    /// Probed guest functions: `addr -> (calls, ms of the first call, ms of the last call)`.
+    probes: Mutex<BTreeMap<u32, (u64, u64, u64)>>,
     title_id: AtomicU32,
     game_region: AtomicU32,
     main_module_handle: AtomicU32,
@@ -84,6 +86,7 @@ pub struct XenRuntime {
     interrupt_queue: Mutex<Vec<u32>>,
     interrupt_cv: Condvar,
     interrupt_thread_started: AtomicBool,
+    audio_thread_started: AtomicBool,
     latest_frame: Mutex<Option<PresentedFrame>>,
     /// Where `LoadShader` microcode is saved (`--dump-shaders`), one file per distinct shader.
     shader_dump_dir: OnceLock<std::path::PathBuf>,
@@ -123,6 +126,7 @@ impl XenRuntime {
             nui_frame_event: AtomicU32::new(0),
             nui_frame_number: AtomicU32::new(0),
             nui_frame_ms: AtomicU64::new(0),
+            probes: Mutex::new(BTreeMap::new()),
             title_id: AtomicU32::new(0),
             game_region: AtomicU32::new(0x00FF_FFFF),
             main_module_handle: AtomicU32::new(0x8000_1000),
@@ -139,6 +143,7 @@ impl XenRuntime {
             interrupt_queue: Mutex::new(Vec::new()),
             interrupt_cv: Condvar::new(),
             interrupt_thread_started: AtomicBool::new(false),
+            audio_thread_started: AtomicBool::new(false),
             latest_frame: Mutex::new(None),
             shader_dump_dir: OnceLock::new(),
             prim_histogram: Mutex::new(BTreeMap::new()),
@@ -365,6 +370,21 @@ impl XenRuntime {
             self.nui_frame_number.load(Ordering::Relaxed),
             self.nui_frame_ms.load(Ordering::Relaxed),
         )
+    }
+
+    /// Counts one entry into the probed guest function `addr`.
+    pub fn count_probe(&self, addr: u32) {
+        let ms = self.start_time.elapsed().as_millis() as u64;
+        let mut p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        let e = p.entry(addr).or_insert((0, ms, ms));
+        e.0 += 1;
+        e.2 = ms;
+    }
+
+    /// `(addr, calls, ms of the first call, ms of the last call)` per probed function, by address.
+    pub fn probe_counts(&self) -> Vec<(u32, u64, u64, u64)> {
+        let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        p.iter().map(|(&a, &(n, first, last))| (a, n, first, last)).collect()
     }
 
     pub fn latest_skeleton(&self) -> SkeletonFrame {
@@ -637,6 +657,23 @@ impl XenRuntime {
     }
 
     /// A guest store to a GPU register: may run ring packets, present a frame, raise interrupts.
+    /// An MMIO read: the APU's XMA registers (ADR-017) or the GPU's.
+    pub fn mmio_read32(&self, addr: u32) -> u32 {
+        if addr & 0xFFFF_0000 == xenrust_audio::xma::APU_MMIO_BASE {
+            return self.audio.apu.mmio_read32(addr, self.xma_contexts);
+        }
+        self.gpu.lock().unwrap_or_else(|e| e.into_inner()).mmio_read32(addr)
+    }
+
+    /// An MMIO write: the APU's XMA registers (ADR-017) or the GPU's.
+    pub fn mmio_write32(&self, addr: u32, val: u32) {
+        if addr & 0xFFFF_0000 == xenrust_audio::xma::APU_MMIO_BASE {
+            self.audio.apu.mmio_write32(&self.memory, addr, val, self.xma_contexts);
+            return;
+        }
+        self.gpu_mmio_write32(addr, val);
+    }
+
     pub fn gpu_mmio_write32(&self, addr: u32, val: u32) {
         let irqs = {
             let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
@@ -659,6 +696,74 @@ impl XenRuntime {
         self.interrupt_cv.notify_one();
     }
 
+    /// A guest stack and PCR for a host thread that runs guest callbacks: `(pcr, stack_top)`.
+    fn system_guest_thread(&self) -> Option<(u32, u32)> {
+        let tid = self.alloc_thread_id();
+        let tls = *self.tls_info.lock().unwrap_or_else(|e| e.into_inner());
+        let thread = match setup_guest_thread(&self.memory, tid, 0x4_0000, tls, 0, 0, 0, false) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[kernel] no guest stack for a system thread: {e:?}");
+                return None;
+            }
+        };
+        let pcr_stack = (thread.pcr_addr, thread.stack_base - 0x100);
+        self.register_thread_by_tid(tid, Arc::new(Mutex::new(thread)));
+        Some(pcr_stack)
+    }
+
+    /// Calls each XAudio render driver client's callback once, with its context word in r3.
+    pub fn pump_audio_clients(&self, ctx: &mut CpuContext) {
+        let (sp, pcr) = (ctx.r[1], ctx.r[13]);
+        for (callback, arg) in self.audio.clients() {
+            ctx.r[1] = sp;
+            ctx.r[13] = pcr;
+            ctx.r[3] = u64::from(arg);
+            ctx.lr = 0xFFFF_FFF0;
+            ctx.halted = 0;
+            self.execute_guest_entry(ctx, callback);
+        }
+    }
+
+    /// The audio hardware's clock: one host thread asks every render driver client for a frame
+    /// of 256 samples at 48 kHz (every 5.333 ms), as the console does.
+    // shortcut: paced by the wall clock, not the host device; the output queue drops the oldest
+    // samples past 200 ms, so a drifting device clock costs a glitch now and then.
+    pub fn start_audio_thread(&self) {
+        if !self.native_threads_enabled.load(Ordering::Acquire)
+            || self.audio_thread_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Some((pcr, stack_top)) = self.system_guest_thread() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("xenrust-audio".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let period = Duration::from_micros(5333);
+                let mut ctx =
+                    CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+                let mut next = Instant::now();
+                loop {
+                    ctx.r[1] = u64::from(stack_top);
+                    ctx.r[13] = u64::from(pcr);
+                    rt.pump_audio_clients(&mut ctx);
+                    next += period;
+                    let now = Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    } else if now - next > Duration::from_millis(100) {
+                        next = now; // fell far behind: drop the backlog instead of bursting
+                    }
+                }
+            });
+    }
+
     /// One host thread with its own guest stack and PCR plays the GPU interrupt DPC: 60 Hz
     /// vblanks (also retrying a ring stalled on `WAIT_REG_MEM`) and queued `PM4_INTERRUPT`s.
     fn start_interrupt_thread(&self) {
@@ -670,17 +775,9 @@ impl XenRuntime {
         let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
             return;
         };
-        let tid = self.alloc_thread_id();
-        let tls = *self.tls_info.lock().unwrap_or_else(|e| e.into_inner());
-        let thread = match setup_guest_thread(&self.memory, tid, 0x4_0000, tls, 0, 0, 0, false) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("[gpu] no guest stack for the interrupt thread: {e:?}");
-                return;
-            }
+        let Some((pcr, stack_top)) = self.system_guest_thread() else {
+            return;
         };
-        let (pcr, stack_top) = (thread.pcr_addr, thread.stack_base - 0x100);
-        self.register_thread_by_tid(tid, Arc::new(Mutex::new(thread)));
         let _ = std::thread::Builder::new()
             .name("xenrust-gpu-interrupts".into())
             .stack_size(8 * 1024 * 1024)
@@ -1039,12 +1136,11 @@ pub struct RuntimeInterpreterHooks<'a> {
 
 impl InterpreterHooks for RuntimeInterpreterHooks<'_> {
     fn mmio_read32(&mut self, addr: u32) -> u32 {
-        let gpu = self.runtime.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        gpu.mmio_read32(addr)
+        self.runtime.mmio_read32(addr)
     }
 
     fn mmio_write32(&mut self, addr: u32, val: u32) {
-        self.runtime.gpu_mmio_write32(addr, val);
+        self.runtime.mmio_write32(addr, val);
     }
 
     fn timebase(&self) -> u64 {
@@ -1093,6 +1189,10 @@ pub unsafe extern "C" fn xenrust_call_hook(ctx: *mut CpuContext, hook_id: u32) {
         return;
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
+    if hook_id >= 0x8000_0000 {
+        rt.count_probe(hook_id);
+        return;
+    }
     dispatch_nui_hook(rt, ctx_ref, hook_id);
 }
 
@@ -1106,8 +1206,7 @@ pub unsafe extern "C" fn xenrust_mmio_read32(ctx: *mut CpuContext, addr: u32) ->
         return 0;
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
-    let gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    gpu.mmio_read32(addr)
+    rt.mmio_read32(addr)
 }
 
 /// # Safety
@@ -1120,7 +1219,7 @@ pub unsafe extern "C" fn xenrust_mmio_write32(ctx: *mut CpuContext, addr: u32, v
         return;
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
-    rt.gpu_mmio_write32(addr, val);
+    rt.mmio_write32(addr, val);
 }
 
 /// # Safety

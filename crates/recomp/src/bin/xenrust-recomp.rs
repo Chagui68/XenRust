@@ -55,6 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opt_level,
         max_functions: None,
         hook_overrides: BTreeMap::new(),
+        ..Default::default()
     };
     let report = compile_to_object_file(&xex, &analysis, &out_path, &opts)?;
     let native_pct =

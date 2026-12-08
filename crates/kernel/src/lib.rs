@@ -202,6 +202,54 @@ mod tests {
     }
 
     #[test]
+    fn audio_pump_calls_each_registered_client_with_its_argument_word() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        init_thread_context(&mut ctx, &thread);
+        // The game's render callback: `*(*r3) = 0x55`.
+        let code = rt.memory.alloc_system(0x10, 16).unwrap();
+        for (i, w) in [0x8083_0000u32, 0x38A0_0055, 0x90A4_0000, 0x4E80_0020].into_iter().enumerate() {
+            rt.memory.write_be_u32(code + i as u32 * 4, w);
+        }
+        let result = rt.memory.alloc_system(4, 4).unwrap();
+        let regs = rt.memory.alloc_system(0x10, 4).unwrap();
+        rt.memory.write_be_u32(regs, code); // XAUDIO_DRIVER_CLIENT_REGISTER.callback
+        rt.memory.write_be_u32(regs + 4, result); // .context
+        ctx.r[3] = u64::from(regs);
+        ctx.r[4] = u64::from(regs + 8);
+        rt.handle_import(&mut ctx, 0, 0x01F3); // XAudioRegisterRenderDriverClient
+        assert_eq!(rt.memory.read_be_u32(regs + 8) & 0xFFFF_0000, 0x4155_0000, "driver handle");
+
+        rt.pump_audio_clients(&mut ctx);
+        assert_eq!(rt.memory.read_be_u32(result), 0x55, "the callback ran with r3 -> its context");
+    }
+
+    #[test]
+    fn apu_registers_go_to_the_xma_unit_not_the_gpu() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        // SAFETY: `ctx.runtime` points to the live `rt`.
+        let base = unsafe { xenrust_mmio_read32(&mut ctx, 0x7FEA_1800) }.swap_bytes();
+        assert_eq!(base, xenrust_cpu::GuestMemory::virtual_to_physical(rt.xma_contexts));
+    }
+
+    #[test]
+    fn probe_hooks_count_calls_per_guest_function() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        for id in [0x82CA_74B8, 0x82CA_7308, 0x82CA_74B8] {
+            // SAFETY: `ctx.runtime` points to the live `rt`.
+            unsafe { xenrust_call_hook(&mut ctx, id) };
+        }
+        let counts = rt.probe_counts();
+        let calls: Vec<(u32, u64)> = counts.iter().map(|&(a, n, _, _)| (a, n)).collect();
+        assert_eq!(calls, vec![(0x82CA_7308, 1), (0x82CA_74B8, 2)]);
+        assert!(counts.iter().all(|&(_, _, first, last)| first <= last));
+    }
+
+    #[test]
     fn nui_frame_end_event_is_signalled_by_each_new_skeleton() {
         let rt = XenRuntime::new().expect("create runtime");
         let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)

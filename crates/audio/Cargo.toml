@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 cpal = "0.15"
+xenrust-cpu = { path = "../cpu" }

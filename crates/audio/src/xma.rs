@@ -1,0 +1,397 @@
+//! Xbox 360 XMA hardware: the APU registers at `0x7FEA_0000` and the 64-byte `XMA_CONTEXT_DATA`
+//! contexts they kick (ADR-017).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use xenrust_cpu::GuestMemory;
+
+/// Base of the APU register window (`0x7FEA_0000..0x7FEB_0000`).
+pub const APU_MMIO_BASE: u32 = 0x7FEA_0000;
+const BYTES_PER_PACKET: u32 = 2048;
+const BITS_PER_PACKET: u32 = BYTES_PER_PACKET * 8;
+const BITS_PER_PACKET_HEADER: u32 = 32;
+const BYTES_PER_OUTPUT_BLOCK: usize = 256;
+/// Output blocks one frame fills per channel: 512 samples x 2 bytes / 256.
+const BLOCKS_PER_FRAME_CHANNEL: u32 = 4;
+
+/// APU register indexes (byte offset / 4).
+mod reg {
+    pub const CONTEXT_ARRAY_ADDRESS: usize = 0x600;
+    pub const CURRENT_CONTEXT_INDEX: usize = 0x606;
+    pub const KICK: usize = 0x650;
+    pub const CLEAR: usize = 0x6A0;
+    /// One bit per context: 256 contexts in 8 registers per group.
+    pub const GROUP_LEN: usize = 8;
+}
+
+const fn bits(w: u32, shift: u32, n: u32) -> u32 {
+    (w >> shift) & ((1 << n) - 1)
+}
+
+fn put(w: &mut u32, shift: u32, n: u32, v: u32) {
+    let m = ((1u32 << n) - 1) << shift;
+    *w = (*w & !m) | ((v << shift) & m);
+}
+
+/// The fields of the 64-byte big-endian `XMA_CONTEXT_DATA` the hardware reads and updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XmaContextData {
+    pub input_buffer_0_packet_count: u32,
+    pub loop_count: u32,
+    pub input_buffer_0_valid: bool,
+    pub input_buffer_1_valid: bool,
+    pub output_buffer_block_count: u32,
+    pub output_buffer_write_offset: u32,
+    pub input_buffer_1_packet_count: u32,
+    pub subframe_decode_count: u32,
+    pub output_buffer_padding: u32,
+    pub sample_rate: u32,
+    pub is_stereo: bool,
+    pub output_buffer_valid: bool,
+    /// Bit offset into the current input buffer.
+    pub input_buffer_read_offset: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub current_buffer: u32,
+    pub input_buffer_0_ptr: u32,
+    pub input_buffer_1_ptr: u32,
+    pub output_buffer_ptr: u32,
+    pub output_buffer_read_offset: u32,
+}
+
+impl XmaContextData {
+    pub fn from_words(w: &[u32; 16]) -> Self {
+        Self {
+            input_buffer_0_packet_count: bits(w[0], 0, 12),
+            loop_count: bits(w[0], 12, 8),
+            input_buffer_0_valid: bits(w[0], 20, 1) != 0,
+            input_buffer_1_valid: bits(w[0], 21, 1) != 0,
+            output_buffer_block_count: bits(w[0], 22, 5),
+            output_buffer_write_offset: bits(w[0], 27, 5),
+            input_buffer_1_packet_count: bits(w[1], 0, 12),
+            subframe_decode_count: bits(w[1], 20, 4),
+            output_buffer_padding: bits(w[1], 24, 3),
+            sample_rate: bits(w[1], 27, 2),
+            is_stereo: bits(w[1], 29, 1) != 0,
+            output_buffer_valid: bits(w[1], 31, 1) != 0,
+            input_buffer_read_offset: bits(w[2], 0, 26),
+            loop_start: bits(w[3], 0, 26),
+            loop_end: bits(w[4], 0, 26),
+            current_buffer: bits(w[4], 31, 1),
+            input_buffer_0_ptr: w[5],
+            input_buffer_1_ptr: w[6],
+            output_buffer_ptr: w[7],
+            output_buffer_read_offset: bits(w[9], 0, 5),
+        }
+    }
+
+    /// Writes the fields back into `w`, keeping every other bit.
+    pub fn to_words(&self, w: &mut [u32; 16]) {
+        put(&mut w[0], 0, 12, self.input_buffer_0_packet_count);
+        put(&mut w[0], 12, 8, self.loop_count);
+        put(&mut w[0], 20, 1, u32::from(self.input_buffer_0_valid));
+        put(&mut w[0], 21, 1, u32::from(self.input_buffer_1_valid));
+        put(&mut w[0], 22, 5, self.output_buffer_block_count);
+        put(&mut w[0], 27, 5, self.output_buffer_write_offset);
+        put(&mut w[1], 0, 12, self.input_buffer_1_packet_count);
+        put(&mut w[1], 20, 4, self.subframe_decode_count);
+        put(&mut w[1], 24, 3, self.output_buffer_padding);
+        put(&mut w[1], 27, 2, self.sample_rate);
+        put(&mut w[1], 29, 1, u32::from(self.is_stereo));
+        put(&mut w[1], 31, 1, u32::from(self.output_buffer_valid));
+        put(&mut w[2], 0, 26, self.input_buffer_read_offset);
+        put(&mut w[3], 0, 26, self.loop_start);
+        put(&mut w[4], 0, 26, self.loop_end);
+        put(&mut w[4], 31, 1, self.current_buffer);
+        w[5] = self.input_buffer_0_ptr;
+        w[6] = self.input_buffer_1_ptr;
+        w[7] = self.output_buffer_ptr;
+        put(&mut w[9], 0, 5, self.output_buffer_read_offset);
+    }
+
+    fn words(mem: &GuestMemory, va: u32) -> [u32; 16] {
+        std::array::from_fn(|i| mem.read_be_u32(va + i as u32 * 4))
+    }
+
+    pub fn load(mem: &GuestMemory, va: u32) -> Self {
+        Self::from_words(&Self::words(mem, va))
+    }
+
+    pub fn store(&self, mem: &GuestMemory, va: u32) {
+        let mut w = Self::words(mem, va);
+        self.to_words(&mut w);
+        for (i, v) in w.into_iter().enumerate() {
+            mem.write_be_u32(va + i as u32 * 4, v);
+        }
+    }
+
+    fn input_valid(&self, buffer: u32) -> bool {
+        if buffer == 0 { self.input_buffer_0_valid } else { self.input_buffer_1_valid }
+    }
+
+    /// Retires the current input buffer and starts reading the other one.
+    fn swap_input_buffer(&mut self) {
+        if self.current_buffer == 0 {
+            self.input_buffer_0_valid = false;
+        } else {
+            self.input_buffer_1_valid = false;
+        }
+        self.current_buffer ^= 1;
+        self.input_buffer_read_offset = BITS_PER_PACKET_HEADER;
+    }
+
+    /// Moves past one input packet and returns how many frames start in it (`packet[0] >> 2`).
+    fn next_packet(&mut self, mem: &GuestMemory) -> u32 {
+        if self.loop_count != 0 && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER) {
+            self.input_buffer_read_offset = self.loop_start.max(BITS_PER_PACKET_HEADER);
+            if self.loop_count != 255 {
+                self.loop_count -= 1;
+            }
+        }
+        if !self.input_valid(self.current_buffer) {
+            self.swap_input_buffer();
+            return 0;
+        }
+        let (ptr, count) = if self.current_buffer == 0 {
+            (self.input_buffer_0_ptr, self.input_buffer_0_packet_count)
+        } else {
+            (self.input_buffer_1_ptr, self.input_buffer_1_packet_count)
+        };
+        let index = self.input_buffer_read_offset / BITS_PER_PACKET;
+        if index >= count {
+            self.swap_input_buffer();
+            return 0;
+        }
+        let header = mem.read_bytes(mem.physical_to_virtual(ptr) + index * BYTES_PER_PACKET, 1)[0];
+        if index + 1 >= count {
+            self.swap_input_buffer();
+        } else {
+            self.input_buffer_read_offset = (index + 1) * BITS_PER_PACKET + BITS_PER_PACKET_HEADER;
+        }
+        u32::from(header >> 2)
+    }
+}
+
+/// Fills a kicked context's output ring with its frames.
+// shortcut: stage A of ADR-017 writes each frame as silence; stage B decodes XMA2 to PCM.
+fn work(mem: &GuestMemory, c: &mut XmaContextData, pending: &mut u32) {
+    let cap = c.output_buffer_block_count;
+    if !c.output_buffer_valid || cap == 0 {
+        return;
+    }
+    let read = c.output_buffer_read_offset % cap;
+    let mut write = c.output_buffer_write_offset % cap;
+    // The ring is empty when the offsets meet while the buffer is valid.
+    let mut free = if write < read { read - write } else { cap - write + read };
+    let per_pass = c.subframe_decode_count.max(1);
+    let min_free = per_pass + c.output_buffer_padding;
+    let blocks_per_frame = BLOCKS_PER_FRAME_CHANNEL << u32::from(c.is_stereo);
+    let out = mem.physical_to_virtual(c.output_buffer_ptr);
+    let silence = [0u8; BYTES_PER_OUTPUT_BLOCK];
+    let mut empty_packets = 0;
+    while free >= min_free {
+        if *pending == 0 {
+            if !c.input_buffer_0_valid && !c.input_buffer_1_valid || empty_packets > 1024 {
+                break;
+            }
+            *pending = c.next_packet(mem) * blocks_per_frame;
+            empty_packets += u32::from(*pending == 0);
+            continue;
+        }
+        // A frame is delivered whole: the game only kicks again for new input.
+        for _ in 0..(*pending).min(per_pass).min(free) {
+            let _ = mem.write_bytes(out + write * BYTES_PER_OUTPUT_BLOCK as u32, &silence);
+            write = (write + 1) % cap;
+            free -= 1;
+            *pending -= 1;
+        }
+    }
+    c.output_buffer_write_offset = write;
+    if free == 0 {
+        c.output_buffer_valid = false;
+    }
+}
+
+/// The APU's XMA registers and the state its contexts keep between kicks.
+#[derive(Debug)]
+pub struct Apu {
+    regs: Mutex<Vec<u32>>,
+    /// Output blocks still owed by the frame each context is emitting.
+    pending_blocks: Mutex<Vec<u32>>,
+    kicks: AtomicU64,
+}
+
+impl Default for Apu {
+    fn default() -> Self {
+        Self {
+            regs: Mutex::new(vec![0; 0x4000]),
+            pending_blocks: Mutex::new(vec![0; crate::MAX_XMA_CONTEXTS]),
+            kicks: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Apu {
+    /// Contexts kicked so far.
+    pub fn kicks(&self) -> u64 {
+        self.kicks.load(Ordering::Relaxed)
+    }
+
+    /// A register read; `contexts` is the guest block of `XMA_CONTEXT_DATA` slots. Values are
+    /// byte-reversed, as the game reads them with `lwbrx`.
+    pub fn mmio_read32(&self, addr: u32, contexts: u32) -> u32 {
+        let r = ((addr & 0xFFFF) / 4) as usize;
+        let mut regs = self.regs.lock().unwrap_or_else(|e| e.into_inner());
+        let v = match r {
+            reg::CONTEXT_ARRAY_ADDRESS => GuestMemory::virtual_to_physical(contexts),
+            // Rotates so the game's lock code never sees a context stuck in the hardware.
+            reg::CURRENT_CONTEXT_INDEX => {
+                regs[r] = (regs[r] + 1) % crate::MAX_XMA_CONTEXTS as u32;
+                regs[r]
+            }
+            _ => regs[r],
+        };
+        v.swap_bytes()
+    }
+
+    /// A register write (byte-reversed, from `stwbrx`). Kicks run the contexts at once, so a lock
+    /// never has to wait for one.
+    pub fn mmio_write32(&self, mem: &GuestMemory, addr: u32, val: u32, contexts: u32) {
+        let r = ((addr & 0xFFFF) / 4) as usize;
+        let v = val.swap_bytes();
+        self.regs.lock().unwrap_or_else(|e| e.into_inner())[r] = v;
+        let group = |base: usize| (base..base + reg::GROUP_LEN).contains(&r).then(|| (r - base) * 32);
+        let (kick, clear) = (group(reg::KICK), group(reg::CLEAR));
+        let Some(first) = kick.or(clear) else {
+            return;
+        };
+        let mut pending = self.pending_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        for id in (0..32).filter(|b| v & (1 << b) != 0).map(|b| first + b) {
+            let va = contexts + id as u32 * 64;
+            let mut c = XmaContextData::load(mem, va);
+            if kick.is_some() {
+                self.kicks.fetch_add(1, Ordering::Relaxed);
+                work(mem, &mut c, &mut pending[id]);
+            } else {
+                c.input_buffer_0_valid = false;
+                c.input_buffer_1_valid = false;
+                c.output_buffer_valid = false;
+                c.input_buffer_read_offset = BITS_PER_PACKET_HEADER;
+                c.output_buffer_read_offset = 0;
+                c.output_buffer_write_offset = 0;
+                pending[id] = 0;
+            }
+            c.store(mem, va);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xenrust_cpu::GuestMemory;
+
+    fn store(mem: &GuestMemory, va: u32, w: &[u32; 16]) {
+        for (i, &v) in w.iter().enumerate() {
+            mem.write_be_u32(va + i as u32 * 4, v);
+        }
+    }
+
+    #[test]
+    fn context_data_uses_the_hardware_bit_layout() {
+        let mut w = [0u32; 16];
+        w[0] = 3 | (2 << 12) | (1 << 20) | (16 << 22) | (5 << 27);
+        w[1] = 2 | (4 << 20) | (3 << 27) | (1 << 29) | (1 << 31);
+        w[2] = 0x1234;
+        w[3] = 0x20;
+        w[4] = 0x40 | (1 << 31);
+        w[5] = 0x0010_0000;
+        w[6] = 0x0020_0000;
+        w[7] = 0x0030_0000;
+        w[9] = 7 | (1 << 31);
+        let c = XmaContextData::from_words(&w);
+        assert_eq!(
+            (c.input_buffer_0_packet_count, c.loop_count, c.input_buffer_0_valid, c.output_buffer_block_count),
+            (3, 2, true, 16)
+        );
+        assert_eq!(c.output_buffer_write_offset, 5);
+        assert_eq!(
+            (c.input_buffer_1_packet_count, c.subframe_decode_count, c.sample_rate, c.is_stereo, c.output_buffer_valid),
+            (2, 4, 3, true, true)
+        );
+        assert_eq!((c.input_buffer_read_offset, c.loop_start, c.loop_end, c.current_buffer), (0x1234, 0x20, 0x40, 1));
+        assert_eq!(
+            (c.input_buffer_0_ptr, c.input_buffer_1_ptr, c.output_buffer_ptr, c.output_buffer_read_offset),
+            (0x10_0000, 0x20_0000, 0x30_0000, 7)
+        );
+        let mut back = w;
+        c.to_words(&mut back);
+        assert_eq!(back, w, "storing writes back the same bits");
+    }
+
+    #[test]
+    fn a_kick_turns_input_packets_into_output_frames() {
+        let mem = GuestMemory::new().unwrap();
+        let phys = GuestMemory::virtual_to_physical;
+        let contexts = mem.alloc_physical(64 * 4, 256).unwrap();
+        let input = mem.alloc_physical(2 * 2048, 2048).unwrap();
+        let output = mem.alloc_physical(16 * 256, 256).unwrap();
+        mem.write_bytes(input, &[3 << 2, 0, 0, 0]).unwrap(); // packet 0: 3 frames start here
+        mem.write_bytes(input + 2048, &[3 << 2, 0, 0, 0]).unwrap(); // packet 1: 3 more
+        mem.write_bytes(output, &[0xAA; 16 * 256]).unwrap();
+        let mut w = [0u32; 16];
+        w[0] = 2 | (1 << 20) | (16 << 22); // 2 packets in buffer 0, valid, 16 output blocks
+        w[1] = (4 << 20) | (3 << 27) | (1 << 31); // 4 subframes per pass, 48 kHz, mono, output valid
+        w[2] = 32; // just past packet 0's header
+        w[5] = phys(input);
+        w[7] = phys(output);
+        let ctx1 = contexts + 64;
+        store(&mem, ctx1, &w);
+
+        let apu = Apu::default();
+        assert_eq!(apu.mmio_read32(0x7FEA_1800, contexts).swap_bytes(), phys(contexts));
+        apu.mmio_write32(&mem, 0x7FEA_1940, (1u32 << 1).swap_bytes(), contexts); // kick context 1
+
+        // Packet 0's 3 frames fill 12 blocks; packet 1 fills the last 4 and keeps 8 for later.
+        let c = XmaContextData::load(&mem, ctx1);
+        assert_eq!(c.output_buffer_write_offset, 0, "16 blocks written, wrapped to the read offset");
+        assert!(!c.output_buffer_valid, "a full output buffer goes back to the game");
+        assert!(!c.input_buffer_0_valid, "both packets of buffer 0 were read");
+        assert_eq!(c.current_buffer, 1);
+        assert!(mem.read_bytes(output, 16 * 256).iter().all(|&b| b == 0), "stage A writes silence");
+
+        // The game plays 8 blocks and kicks again: the 8 kept blocks fill the ring.
+        let mut w = [0u32; 16];
+        for (i, v) in w.iter_mut().enumerate() {
+            *v = mem.read_be_u32(ctx1 + i as u32 * 4);
+        }
+        let mut c = XmaContextData::from_words(&w);
+        c.output_buffer_read_offset = 8;
+        c.output_buffer_valid = true;
+        c.to_words(&mut w);
+        store(&mem, ctx1, &w);
+        apu.mmio_write32(&mem, 0x7FEA_1940, (1u32 << 1).swap_bytes(), contexts);
+        let c = XmaContextData::load(&mem, ctx1);
+        assert_eq!(c.output_buffer_write_offset, 8);
+        assert!(!c.output_buffer_valid);
+    }
+
+    #[test]
+    fn a_clear_resets_the_context_buffers() {
+        let mem = GuestMemory::new().unwrap();
+        let contexts = mem.alloc_physical(64 * 34, 256).unwrap();
+        let ctx33 = contexts + 33 * 64;
+        let mut w = [0u32; 16];
+        w[0] = 1 | (1 << 20) | (1 << 21) | (4 << 22) | (2 << 27);
+        w[1] = 1 << 31;
+        w[2] = 5000;
+        w[9] = 3;
+        store(&mem, ctx33, &w);
+        Apu::default().mmio_write32(&mem, 0x7FEA_1A84, (1u32 << 1).swap_bytes(), contexts); // clear 33
+        let c = XmaContextData::load(&mem, ctx33);
+        assert!(!c.input_buffer_0_valid && !c.input_buffer_1_valid && !c.output_buffer_valid);
+        assert_eq!(c.input_buffer_read_offset, 32);
+        assert_eq!((c.output_buffer_write_offset, c.output_buffer_read_offset), (0, 0));
+    }
+}

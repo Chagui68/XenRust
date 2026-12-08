@@ -2,8 +2,9 @@
 //!
 //! Commands:
 //! - `xenrust analyze [xex-or-iso]`: inspects XEX2, ISO, PPC decode rate, and NUI/ST hooks.
-//! - `xenrust recompile [xex-or-iso] [--fast] [--out generated/jd2015.obj]`: recompiles all PPC
-//!   functions into a Windows x64 COFF `.obj`.
+//! - `xenrust recompile [xex-or-iso] [--fast] [--out generated/jd2015.obj] [--probe A,B]`:
+//!   recompiles all PPC functions into a Windows x64 COFF `.obj`; probed functions (hex guest
+//!   addresses) count their calls, printed at the end of `run`.
 //! - `xenrust link [obj-path] [--out generated/jd2015_native.exe]`: links the recompiled `.obj`
 //!   against the pure-Rust runtime to produce a standalone native Windows x64 game executable.
 //! - `xenrust run [xex-or-iso] [--window] [--webcam] [--trace] [--timeout-secs N]`: executes the
@@ -319,6 +320,7 @@ fn cmd_recompile(
     out_obj: &Path,
     fast: bool,
     max_funcs: Option<usize>,
+    probes: std::collections::BTreeSet<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let (xex, _) = load_xex_from_arg(path)?;
@@ -354,6 +356,7 @@ fn cmd_recompile(
         opt_level: if fast { "none" } else { "speed" },
         max_functions: max_funcs,
         hook_overrides: hooks,
+        probes,
     };
     let report = compile_to_object_file(&xex, &analysis, out_obj, &opts)?;
     let native_pct =
@@ -582,6 +585,19 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     for (tid, start, param) in threads.iter().take(20) {
         println!("  tid={tid} start=0x{start:08X} param=0x{param:08X}");
     }
+    for (addr, calls, first_ms, last_ms) in rt.probe_counts() {
+        println!("Probe 0x{addr:08X}: {calls} calls, first at {first_ms} ms, last at {last_ms} ms");
+    }
+    let mut by_op: BTreeMap<String, u64> = BTreeMap::new();
+    for (raw, n) in xenrust_cpu::fallback_hits() {
+        *by_op.entry(format!("{:?}", decode(raw).opcode)).or_default() += n;
+    }
+    let mut by_op: Vec<_> = by_op.into_iter().collect();
+    by_op.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (op, n) in by_op.iter().take(25) {
+        println!("Fallback {op}: {n}");
+    }
+    println!("XMA context kicks: {}", rt.audio.apu.kicks());
     println!("VFS file opens:  {} attempts", files.len());
     for (p, ok) in files.iter().take(30) {
         println!("  [{}] {p}", if *ok { "OK" } else { "MISS" });
@@ -747,6 +763,9 @@ fn cmd_run(
     install_fault_diagnostics(rt.memory.base_ptr());
     rt.enable_native_threads();
     maybe_start_webcam(&rt, enable_webcam);
+    if std::env::var_os("XENRUST_PROFILE_FALLBACKS").is_some() {
+        xenrust_cpu::FALLBACK_PROFILE.store(true, Ordering::Relaxed);
+    }
 
     let (main_thread, _) = rt.load_xex(&xex)?;
     let entry = if linked_count > 0 {
@@ -971,7 +990,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--max-funcs")
                 .and_then(|w| w[1].parse::<usize>().ok());
-            cmd_recompile(&path, &out_obj, fast, max_funcs)
+            let probes = args
+                .windows(2)
+                .find(|w| w[0] == "--probe")
+                .map(|w| w[1].split(',').filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect())
+                .unwrap_or_default();
+            cmd_recompile(&path, &out_obj, fast, max_funcs, probes)
         }
         "link" => {
             let obj_path = args

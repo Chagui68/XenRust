@@ -188,3 +188,23 @@ jugador quieto a 2.5 m (30 Hz) para correr el juego sin nadie frente a la cámar
 Consequences: Aplica ADR-007 con funciones concretas. Sin imagen de profundidad ni color, el juego no
 puede refinar las manos con la profundidad ni mostrar el video del jugador: queda para cuando lo pida.
 Otras funciones NUI del juego siguen siendo las reales, con la librería sin inicializar.
+
+## ADR-017: Registros XMA del APU y contextos que avanzan
+Status: accepted (2026-12-08)
+Context: La música de JD2015 es XMA2 (contenedor RAKI "X360xma2", 48 kHz estéreo), decodificada por
+los contextos de hardware XMA. La librería XMA del juego lee `ContextArrayAddress` (0x7FEA1800) y
+escribe kick, lock y clear (0x7FEA1940, 0x7FEA1A40, 0x7FEA1A80) con `stwbrx`, un bit por contexto,
+con índice `(física(contexto) - ContextArrayAddress) >> 6`. XenRust mandaba todo el MMIO al GPU (con
+`addr & 0xFFFF`): el juego leía 0 como base, calculaba índices basura, y escribía bits en registros
+del GPU. Ningún contexto avanzaba. El reloj de la canción sigue a la música: en la partida, la letra
+y el video del bailarín se quedaban en el primer instante (el video decodifica unos frames y espera).
+Decision: `crates/audio` tiene el APU: 0x7FEA0000..0x7FEAFFFF va a su archivo de registros (valores
+con los bytes invertidos, como `lwbrx`/`stwbrx`). `ContextArrayAddress` devuelve la dirección física
+del bloque de contextos de `XMACreateContext`, y `CurrentContextIndex` rota. Un kick procesa el
+contexto en el acto: `XMA_CONTEXT_DATA` con el layout de bits del hardware, paquetes de 2048 bytes,
+512 muestras por frame y canal, bloques de salida de 256 bytes, cambio entre los dos buffers de
+entrada y bucles. Etapa A (esta): cada frame que empieza en un paquete (`packet[0] >> 2`) produce su
+salida en silencio. Etapa B: decodificar XMA2 a PCM en Rust, sin FFmpeg ni código de Xenia, con la
+misma contabilidad de frames.
+Consequences: La música avanza al ritmo real aunque, en la etapa A, sin sonido. Con eso deberían
+avanzar la letra y el video del bailarín. La etapa B es necesaria para jugar de verdad.

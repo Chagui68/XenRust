@@ -1,6 +1,8 @@
 //! Native XAudio2 render driver, XMA2 hardware context decoder, and song video frame
 //! converter for XenRust (Steps 7.1 & 7.2).
 
+pub mod xma;
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -24,78 +26,6 @@ pub struct AudioClient {
     pub frames_submitted: u64,
 }
 
-/// Decoded Xbox 360 `XMA_CONTEXT_DATA` (64 bytes big-endian in guest physical RAM).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct XmaContextData {
-    pub input_buffer_0_ptr: u32,
-    pub input_buffer_0_packet_count: u32,
-    pub input_buffer_1_ptr: u32,
-    pub input_buffer_1_packet_count: u32,
-    pub input_buffer_read_offset: u32,
-    pub output_buffer_ptr: u32,
-    pub output_buffer_block_count: u32,
-    pub output_buffer_write_offset: u32,
-    pub output_buffer_read_offset: u32,
-    pub input_buffer_0_valid: bool,
-    pub input_buffer_1_valid: bool,
-    pub output_buffer_valid: bool,
-    pub is_stereo: bool,
-    pub sample_rate_idx: u8,
-    pub loop_count: u8,
-}
-
-impl XmaContextData {
-    /// Parses the 16 big-endian `u32` words of an Xbox 360 hardware `XMA_CONTEXT_DATA` block.
-    pub fn from_be_words(w: &[u32; 16]) -> Self {
-        Self {
-            input_buffer_0_packet_count: w[0] & 0x0FFF,
-            loop_count: ((w[0] >> 12) & 0xFF) as u8,
-            input_buffer_1_packet_count: w[1] & 0x0FFF,
-            input_buffer_read_offset: w[2] & 0x03FF_FFFF,
-            input_buffer_0_ptr: w[4],
-            input_buffer_1_ptr: w[5],
-            output_buffer_block_count: w[6] & 0x1F,
-            sample_rate_idx: ((w[6] >> 25) & 0x3) as u8,
-            is_stereo: ((w[6] >> 27) & 1) != 0,
-            output_buffer_ptr: w[7],
-            output_buffer_write_offset: (w[9] >> 8) & 0x1F,
-            output_buffer_read_offset: w[9] & 0x1F,
-            input_buffer_0_valid: (w[10] & 1) != 0,
-            input_buffer_1_valid: ((w[10] >> 1) & 1) != 0,
-            output_buffer_valid: ((w[10] >> 2) & 1) != 0,
-        }
-    }
-
-    /// Writes updated valid/offset flags back to the 16 big-endian words.
-    pub fn apply_to_be_words(&self, w: &mut [u32; 16]) {
-        w[2] = (w[2] & !0x03FF_FFFF) | (self.input_buffer_read_offset & 0x03FF_FFFF);
-        w[9] = (w[9] & !0x1FFF)
-            | ((self.output_buffer_write_offset & 0x1F) << 8)
-            | (self.output_buffer_read_offset & 0x1F);
-        let mut flags = w[10] & !0x7;
-        if self.input_buffer_0_valid {
-            flags |= 1;
-        }
-        if self.input_buffer_1_valid {
-            flags |= 2;
-        }
-        if self.output_buffer_valid {
-            flags |= 4;
-        }
-        w[10] = flags;
-    }
-
-    /// Sample rate in Hz encoded by XMA2 `sample_rate_idx`.
-    pub const fn sample_rate_hz(&self) -> u32 {
-        match self.sample_rate_idx {
-            0 => 24_000,
-            1 => 32_000,
-            2 => 44_100,
-            _ => 48_000,
-        }
-    }
-}
-
 /// Shared stereo PCM ring buffer feeding the host audio output device.
 #[derive(Debug)]
 pub struct AudioSystem {
@@ -105,6 +35,8 @@ pub struct AudioSystem {
     xma_allocated: Mutex<[bool; MAX_XMA_CONTEXTS]>,
     driver_tic: Mutex<u32>,
     speaker_config: u32,
+    /// The XMA registers at `0x7FEA_0000` (ADR-017).
+    pub apu: xma::Apu,
 }
 
 impl Default for AudioSystem {
@@ -122,6 +54,7 @@ impl AudioSystem {
             xma_allocated: Mutex::new([false; MAX_XMA_CONTEXTS]),
             driver_tic: Mutex::new(0),
             speaker_config: 0x0001_0001, // Stereo
+            apu: xma::Apu::default(),
         }
     }
 
@@ -145,6 +78,12 @@ impl AudioSystem {
             frames_submitted: 0,
         });
         id
+    }
+
+    /// `(callback, r3 argument)` of each registered client, for the audio thread to call.
+    pub fn clients(&self) -> Vec<(u32, u32)> {
+        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.iter().map(|c| (c.callback_guest_addr, c.callback_arg)).collect()
     }
 
     /// Unregisters a client (`XAudioUnregisterRenderDriverClient`).
@@ -279,30 +218,6 @@ impl AudioSystem {
             *slot = false;
         }
     }
-
-    /// Advances one XMA2 context cleanly so audio playback loops do not stall:
-    /// consumes pending input buffers and marks the output ring buffer written.
-    pub fn process_xma_context(ctx: &mut XmaContextData) -> bool {
-        if !ctx.output_buffer_valid {
-            return false;
-        }
-        let mut progressed = false;
-        if ctx.input_buffer_0_valid {
-            ctx.input_buffer_0_valid = false;
-            progressed = true;
-        } else if ctx.input_buffer_1_valid {
-            ctx.input_buffer_1_valid = false;
-            progressed = true;
-        }
-        if progressed && ctx.output_buffer_block_count > 0 {
-            ctx.output_buffer_write_offset =
-                (ctx.output_buffer_write_offset + 1) % ctx.output_buffer_block_count;
-            if ctx.output_buffer_write_offset == ctx.output_buffer_read_offset {
-                ctx.output_buffer_valid = false;
-            }
-        }
-        progressed
-    }
 }
 
 /// Detected song video container formats used in Xbox 360 titles (Just Dance 2015 uses Bink/WMV).
@@ -382,24 +297,12 @@ mod tests {
     }
 
     #[test]
-    fn xma_context_allocation_and_progress() {
+    fn xma_context_allocation_reuses_freed_slots() {
         let audio = AudioSystem::new();
         let idx = audio.alloc_xma_context().expect("alloc slot 0");
         assert_eq!(idx, 0);
-        let mut ctx = XmaContextData {
-            input_buffer_0_valid: true,
-            output_buffer_valid: true,
-            output_buffer_block_count: 4,
-            output_buffer_write_offset: 0,
-            output_buffer_read_offset: 3,
-            sample_rate_idx: 3,
-            ..XmaContextData::default()
-        };
-        assert_eq!(ctx.sample_rate_hz(), 48_000);
-        assert!(AudioSystem::process_xma_context(&mut ctx));
-        assert!(!ctx.input_buffer_0_valid);
-        assert_eq!(ctx.output_buffer_write_offset, 1);
         audio.free_xma_context(idx);
+        assert_eq!(audio.alloc_xma_context(), Some(0));
     }
 
     #[test]

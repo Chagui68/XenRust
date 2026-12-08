@@ -29,7 +29,10 @@ mod tests {
 
     unsafe extern "C" fn test_call_indirect(_ctx: *mut CpuContext, _target: u32) {}
     unsafe extern "C" fn test_call_import(_ctx: *mut CpuContext, _lib: u32, _ord: u32) {}
-    unsafe extern "C" fn test_call_hook(_ctx: *mut CpuContext, _hook: u32) {}
+    static LAST_HOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "C" fn test_call_hook(_ctx: *mut CpuContext, hook: u32) {
+        LAST_HOOK.store(hook, std::sync::atomic::Ordering::SeqCst);
+    }
     unsafe extern "C" fn test_mmio_read32(_ctx: *mut CpuContext, _addr: u32) -> u32 {
         0x1234_5678
     }
@@ -112,6 +115,7 @@ mod tests {
                 &code_bytes,
                 &known,
                 helpers,
+                false,
             );
             builder.finalize(module.target_config());
         }
@@ -366,6 +370,7 @@ mod tests {
                 &insn_a.to_be_bytes(),
                 &known,
                 helpers,
+                false,
             );
             b.finalize(module.target_config());
         }
@@ -378,7 +383,7 @@ mod tests {
             let mut code_b = Vec::new();
             code_b.extend_from_slice(&insn_b0.to_be_bytes());
             code_b.extend_from_slice(&insn_b1.to_be_bytes());
-            translate_function(&mut module, &mut b, &info_b, &code_b, &known, helpers);
+            translate_function(&mut module, &mut b, &info_b, &code_b, &known, helpers, false);
             b.finalize(module.target_config());
         }
         module.define_function(fid_b, &mut ctx_ir).unwrap();
@@ -391,6 +396,56 @@ mod tests {
         cpu.r[3] = 5;
         unsafe { fn_ptr(&mut cpu) };
         assert_eq!(cpu.r[3], 35);
+    }
+
+    #[test]
+    fn probed_function_reports_its_address_to_the_hook_on_entry() {
+        let addr = 0x8200_2000u32;
+        let words = [0x3863_0001_u32, 0x4E80_0020]; // addi r3, r3, 1; blr
+        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
+        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
+        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
+        jb.symbol("xenrust_call_import", test_call_import as *const u8);
+        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
+        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
+        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
+        jb.symbol("xenrust_timebase", test_timebase as *const u8);
+        let mut module = JITModule::new(jb);
+        let call_conv = module.isa().default_call_conv();
+        let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let fid = module.declare_function("sub_82002000", Linkage::Export, &sig).unwrap();
+        let known = BTreeMap::from([(addr, fid)]);
+        let info = FunctionInfo {
+            start: addr,
+            end: addr + 8,
+            from_pdata: true,
+            is_import_thunk: false,
+            direct_calls: vec![],
+            switch_tables: vec![],
+        };
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut cctx = Context::new();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        cctx.func.signature = sig;
+        {
+            let mut b = FunctionBuilder::new(&mut cctx.func, &mut fb_ctx);
+            translate_function(&mut module, &mut b, &info, &code, &known, helpers, true);
+            b.finalize(module.target_config());
+        }
+        module.define_function(fid, &mut cctx).unwrap();
+        module.finalize_definitions().unwrap();
+        // SAFETY: compiled by Cranelift with `extern "C" fn(*mut CpuContext)`.
+        let f: unsafe extern "C" fn(*mut CpuContext) =
+            unsafe { std::mem::transmute(module.get_finalized_function(fid)) };
+        let mem = GuestMemory::new().unwrap();
+        let mut cpu = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        cpu.r[3] = 41;
+        // SAFETY: `cpu` matches the compiled signature.
+        unsafe { f(&mut cpu) };
+        assert_eq!(LAST_HOOK.load(std::sync::atomic::Ordering::SeqCst), addr);
+        assert_eq!(cpu.r[3], 42);
     }
 
     fn jd2015_xex_path() -> Option<PathBuf> {
@@ -418,6 +473,7 @@ mod tests {
             opt_level: "none",
             max_functions: Some(250),
             hook_overrides: BTreeMap::new(),
+            ..Default::default()
         };
         let (bytes, report) =
             compile_to_object_bytes(&xex, &analysis, &opts).expect("compile COFF object");

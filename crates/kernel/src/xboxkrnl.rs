@@ -889,21 +889,28 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             } else {
                 (0, 0)
             };
-            let id = rt.audio.register_client(cb, arg);
-            if a1 != 0 {
-                mem.write_be_u32(a1, id);
+            // The callback gets a pointer to a word holding its context, not the context itself.
+            if let Ok(wrapped) = mem.alloc_system(4, 4) {
+                mem.write_be_u32(wrapped, arg);
+                let id = rt.audio.register_client(cb, wrapped);
+                if a1 != 0 {
+                    mem.write_be_u32(a1, 0x4155_0000 | (id & 0xFFFF));
+                }
+                rt.start_audio_thread();
+                u64::from(status::SUCCESS)
+            } else {
+                u64::from(status::NO_MEMORY)
             }
-            u64::from(status::SUCCESS)
         }
         0x01F4 => {
-            let _ = rt.audio.unregister_client(a0);
+            let _ = rt.audio.unregister_client(a0 & 0xFFFF);
             u64::from(status::SUCCESS)
         }
         0x01F5 => {
             // XAudioSubmitRenderDriverFrame(client_id, frame_ptr)
             if a1 != 0 {
                 let bytes = mem.read_bytes(a1, xenrust_audio::XAUDIO_FRAME_BYTES);
-                rt.audio.submit_render_frame(a0, &bytes);
+                rt.audio.submit_render_frame(a0 & 0xFFFF, &bytes);
             }
             u64::from(status::SUCCESS)
         }

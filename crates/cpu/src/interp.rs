@@ -1,8 +1,28 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
 use xenrust_ppc::{Instruction, Opcode, decode};
 
 use crate::context::CpuContext;
 use crate::memory::{GuestMemory, MMIO_END, MMIO_START};
 use crate::vmx::exec_vector;
+
+/// When set, `xenrust_exec_fallback` counts executions per instruction kind (`fallback_hits`).
+pub static FALLBACK_PROFILE: AtomicBool = AtomicBool::new(false);
+const FALLBACK_KINDS: usize = 1 << 17;
+static FALLBACK_HITS: [AtomicU64; FALLBACK_KINDS] = [const { AtomicU64::new(0) }; FALLBACK_KINDS];
+static FALLBACK_SAMPLE: [AtomicU32; FALLBACK_KINDS] = [const { AtomicU32::new(0) }; FALLBACK_KINDS];
+
+/// `(a raw instruction of the kind, executions)` per profiled fallback kind, most executed first.
+pub fn fallback_hits() -> Vec<(u32, u64)> {
+    let mut v: Vec<(u32, u64)> = FALLBACK_HITS
+        .iter()
+        .zip(&FALLBACK_SAMPLE)
+        .map(|(n, raw)| (raw.load(Ordering::Relaxed), n.load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    v
+}
 
 /// Result of stepping a single PowerPC instruction in the reference interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1306,6 +1326,11 @@ pub fn run_until(
 /// 4 GiB guest memory reservation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xenrust_exec_fallback(ctx: *mut CpuContext, raw: u32, cia: u32) {
+    if FALLBACK_PROFILE.load(Ordering::Relaxed) {
+        let key = ((raw >> 26) << 11 | (raw & 0x7FF)) as usize;
+        FALLBACK_HITS[key].fetch_add(1, Ordering::Relaxed);
+        FALLBACK_SAMPLE[key].store(raw, Ordering::Relaxed);
+    }
     // SAFETY: Caller passes the active thread's `CpuContext` with valid `mem_base`.
     let ctx_ref = unsafe { &mut *ctx };
     let borrowed_mem = std::mem::ManuallyDrop::new(crate::memory::GuestMemory::from_borrowed_base(
@@ -1318,6 +1343,20 @@ pub unsafe extern "C" fn xenrust_exec_fallback(ctx: *mut CpuContext, raw: u32, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_profile_counts_executions_per_instruction_kind() {
+        let mem = GuestMemory::new().unwrap();
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        let vaddfp = 0x1000_000A_u32; // vaddfp v0, v0, v0
+        FALLBACK_PROFILE.store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..3 {
+            // SAFETY: `ctx` has valid guest memory.
+            unsafe { xenrust_exec_fallback(&mut ctx, vaddfp, 0x8200_0000) };
+        }
+        let hit = fallback_hits().into_iter().find(|&(raw, _)| raw == vaddfp);
+        assert!(matches!(hit, Some((_, n)) if n >= 3), "{hit:?}");
+    }
 
     #[test]
     fn bdnz_tests_only_the_low_32_bits_of_ctr() {

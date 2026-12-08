@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -50,6 +50,8 @@ pub struct RecompileOptions {
     pub max_functions: Option<usize>,
     /// Native hook overrides: `guest_func_addr -> hook_id` (e.g., XDK NUI skeleton replacement).
     pub hook_overrides: BTreeMap<u32, u32>,
+    /// Functions that report each entry to the runtime (`xenrust_call_hook` with their address).
+    pub probes: BTreeSet<u32>,
 }
 
 impl Default for RecompileOptions {
@@ -58,6 +60,7 @@ impl Default for RecompileOptions {
             opt_level: "speed",
             max_functions: None,
             hook_overrides: BTreeMap::new(),
+            probes: BTreeSet::new(),
         }
     }
 }
@@ -250,6 +253,7 @@ pub fn compile_to_object_bytes(
                     code,
                     &known_funcs,
                     helpers,
+                    opts.probes.contains(&addr),
                 );
                 total_stats.total_insns += st.total_insns;
                 total_stats.native_insns += st.native_insns;
