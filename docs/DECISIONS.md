@@ -208,3 +208,23 @@ salida en silencio. Etapa B: decodificar XMA2 a PCM en Rust, sin FFmpeg ni códi
 misma contabilidad de frames.
 Consequences: La música avanza al ritmo real aunque, en la etapa A, sin sonido. Con eso deberían
 avanzar la letra y el video del bailarín. La etapa B es necesaria para jugar de verdad.
+
+## ADR-018: Los resolves se quedan en la GPU
+Status: accepted (2026-12-08)
+Context: En la canción el juego corre a ~5 swaps/s. El hilo del GPU está saturado: en 400 s de
+corrida pasó 228 s en resolves (68 s esperando a la GPU y 123 s escribiendo texels con tiling en la
+memoria invitada) y 101 s en draws. Cada frame hace ~7 resolves (el frame y la cadena de bloom), y
+cada uno espera a la GPU, copia el render target a la CPU y lo vuelve a subir como textura. Xenia,
+por defecto (`readback_resolve = false`), tampoco deja los resolves visibles para la CPU, y JD2015
+funciona así.
+Decision: Un resolve 1x de formato k_8_8_8_8, sin exp_bias y con origen (0, 0) se copia en la GPU a
+una textura propia, indexada por su dirección física de destino, y no se escribe en la memoria
+invitada. Un fetch de textura k_8_8_8_8 2D con esa base, el mismo ancho, alto y pitch usa esa textura
+directamente: un blit aplica la misma permutación de canales que daría el camino por memoria
+(`order_8888` del resolve, endian y swizzle del fetch). Cualquier otro fetch que toque el rango de un
+resolve pendiente lo escribe antes en la memoria (camino viejo), y después decodifica como siempre.
+El swap lee de vuelta solo el frame que muestra. Los demás resolves (MSAA, otros formatos, otros
+orígenes) siguen el camino viejo. `XENRUST_READBACK_RESOLVE=1` vuelve a escribir cada resolve en la
+memoria invitada.
+Consequences: El código del juego que lea un resolve con la CPU ve datos viejos, como en Xenia. Si un
+juego lo necesita, la variable de entorno lo arregla a costa de velocidad.
