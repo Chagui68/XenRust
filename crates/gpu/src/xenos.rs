@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use wgpu::util::DeviceExt;
 use xenrust_cpu::GuestMemory;
@@ -190,6 +191,29 @@ pub struct RenderStats {
     pub draws: u64,
     pub resolves: u64,
     pub skipped: BTreeMap<&'static str, u64>,
+    /// Texture fetches that sampled the white placeholder, per `(format, dimension)`.
+    pub fallback_textures: BTreeMap<(u32, u32), u64>,
+    /// Texture uploads per format.
+    pub uploads: BTreeMap<u32, u64>,
+    pub vertex_bytes: u64,
+    pub time: BTreeMap<&'static str, Duration>,
+    /// Draws of primitive types not drawn yet: `(prim, vs hash, ps hash, RB_SURFACE_INFO,
+    /// RB_COLOR_MASK)` to `(draws, most indices)`.
+    pub unsupported: BTreeMap<UnsupportedKey, (u64, u32)>,
+    /// Render targets kept for `XENOS_DUMP_DRAWS`: name, width, height, RGBA8.
+    pub snapshots: Vec<(String, u32, u32, Vec<u8>)>,
+}
+
+/// Samples per pixel across and down for the `RB_SURFACE_INFO` MSAA mode. EDRAM stores a
+/// multisampled surface like a single-sampled one of 2x height (and 2x width at 4x), so host
+/// targets are kept in samples and aliased surfaces share them.
+// shortcut: MSAA is supersampling here; sample order within a pixel is not Xenos's.
+fn msaa_scale(regs: &[u32]) -> (u32, u32) {
+    match (regs[RB_SURFACE_INFO] >> 16) & 3 {
+        0 => (1, 1),
+        1 => (1, 2),
+        _ => (2, 2),
+    }
 }
 
 /// The bind group layout of one vertex/pixel shader pair.
@@ -305,8 +329,16 @@ impl XenosRenderer {
     }
 
     fn draw_primitives(&mut self, regs: &[u32], mem: &GuestMemory, call: &DrawCall, vs: &[u32], ps: &[u32]) {
+        let start = Instant::now();
+        self.draw_inner(regs, mem, call, vs, ps);
+        *self.stats.time.entry("draw").or_default() += start.elapsed();
+    }
+
+    fn draw_inner(&mut self, regs: &[u32], mem: &GuestMemory, call: &DrawCall, vs: &[u32], ps: &[u32]) {
         let pitch = regs[RB_SURFACE_INFO] & 0x3FFF;
-        if pitch == 0 || pitch > 8192 {
+        let (sx, sy) = msaa_scale(regs);
+        let width = pitch * sx;
+        if pitch == 0 || width > 8192 {
             return self.skip("surface pitch");
         }
         let faces = regs[PA_SU_SC_MODE_CNTL];
@@ -323,6 +355,10 @@ impl XenosRenderer {
         let reset = ((faces >> 21) & 1 != 0)
             .then(|| regs[VGT_MULTI_PRIM_IB_RESET_INDX] & if wide { 0xFF_FFFF } else { 0xFFFF });
         let Some(mut vlist) = assemble(call.prim, &indices, reset) else {
+            let (vh, ph) = (hash_bytes(&words_to_bytes(vs)), hash_bytes(&words_to_bytes(ps)));
+            let key = (call.prim, vh, ph, regs[RB_SURFACE_INFO], regs[RB_COLOR_MASK]);
+            let e = self.stats.unsupported.entry(key).or_default();
+            *e = (e.0 + 1, e.1.max(call.count));
             return self.skip("primitive type");
         };
         if vlist.is_empty() {
@@ -346,8 +382,8 @@ impl XenosRenderer {
         };
         let color_info = regs[RB_COLOR_INFO[0]];
         let format = (color_info >> 16) & 0xF;
-        let target = self.target(color_info & 0xFFF, pitch, format);
-        let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, pitch);
+        let target = self.target(color_info & 0xFFF, width, format);
+        let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
         let mask = if regs[RB_MODECONTROL] & 7 == 5 { 0 } else { regs[RB_COLOR_MASK] & 0xF };
         let key = PipelineKey {
             vs: vs_hash,
@@ -362,8 +398,9 @@ impl XenosRenderer {
             return self.skip("pipeline");
         };
         let s = scissor(regs);
-        let clamp = |v: i32, max: u32| (v.max(0) as u32).min(max);
-        let (x0, y0, x1, y1) = (clamp(s[0], pitch), clamp(s[1], RT_HEIGHT), clamp(s[2], pitch), clamp(s[3], RT_HEIGHT));
+        let clamp = |v: i32, scale: u32, max: u32| (v.max(0) as u32 * scale).min(max);
+        let (x0, y0) = (clamp(s[0], sx, width), clamp(s[1], sy, RT_HEIGHT));
+        let (x1, y1) = (clamp(s[2], sx, width), clamp(s[3], sy, RT_HEIGHT));
         if x1 <= x0 || y1 <= y0 {
             return self.skip("empty scissor");
         }
@@ -385,8 +422,11 @@ impl XenosRenderer {
             texture::swap_endian(&mut bytes, d1 & 3);
             vdata.extend_from_slice(&bytes);
         }
+        self.stats.vertex_bytes += vdata.len() as u64;
         vdata.resize(vdata.len().max(16), 0);
-        let (scale, offset) = ndc_transform(regs, pitch, RT_HEIGHT);
+        let vdata_head = vdata[..16].to_vec();
+        // Guest pixels cover the whole target; each one is sx x sy samples.
+        let (scale, offset) = ndc_transform(regs, pitch, RT_HEIGHT / sy);
         for i in 0..4 {
             d[136 + i] = scale[i].to_bits();
             d[140 + i] = offset[i].to_bits();
@@ -405,9 +445,11 @@ impl XenosRenderer {
         let vdata = buffer("xenos vdata", &vdata, wgpu::BufferUsages::STORAGE);
         let vlist_buf = buffer("xenos vlist", &words_to_bytes(&vlist), wgpu::BufferUsages::STORAGE);
         let mut bound = Vec::new();
+        let mut bound_fetch = Vec::new();
         for &(k, dim) in &program.textures {
             let f: [u32; 6] = std::array::from_fn(|i| regs[FETCH_CONSTS + 6 * k as usize + i]);
             bound.push((k, self.texture_view(mem, f, dim), self.sampler(f)));
+            bound_fetch.push(f);
         }
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: consts.as_entire_binding() },
@@ -424,6 +466,26 @@ impl XenosRenderer {
             layout: &program.bgl,
             entries: &entries,
         });
+        if let Some(range) = std::env::var("XENOS_TRACE_DRAWS").ok().and_then(|v| {
+            let (a, b) = v.split_once('-')?;
+            Some(a.parse::<u64>().ok()?..b.parse::<u64>().ok()?)
+        }) && range.contains(&self.stats.draws)
+        {
+            let pos = |i: usize| f32::from_bits(u32::from_le_bytes(vdata_head[4 * i..4 * i + 4].try_into().unwrap_or([0; 4])));
+            let tex: Vec<String> = bound_fetch
+                .iter()
+                .map(|f| {
+                    let t = TextureFetch::decode(*f);
+                    format!("t(fmt {} {}x{} swz {:03X} base {:08X})", t.format, t.width, t.height, t.swizzle, t.base)
+                })
+                .collect();
+            eprintln!(
+                "[xenos] draw {} prim {} n {} surf {:08X} mode {} mask {:X} blend {:08X} depth {:08X} colorctl {:08X} vte {:08X} vs {vs_hash:016x} ps {ps_hash:016x} v0 [{} {} {} {}] {tex:?}",
+                self.stats.draws, call.prim, call.count, regs[RB_SURFACE_INFO], regs[RB_MODECONTROL], mask,
+                regs[RB_BLENDCONTROL0], regs[RB_DEPTHCONTROL], regs[RB_COLORCONTROL], regs[PA_CL_VTE_CNTL],
+                pos(0), pos(1), pos(2), pos(3)
+            );
+        }
         let blend = |i: usize| f64::from(f32::from_bits(regs[RB_BLEND_RED + i]));
         let device = &self.device;
         let encoder = self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()));
@@ -447,7 +509,7 @@ impl XenosRenderer {
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.set_viewport(0.0, 0.0, pitch as f32, RT_HEIGHT as f32, 0.0, 1.0);
+            pass.set_viewport(0.0, 0.0, width as f32, RT_HEIGHT as f32, 0.0, 1.0);
             pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
             pass.set_blend_constant(wgpu::Color { r: blend(0), g: blend(1), b: blend(2), a: blend(3) });
             pass.draw(0..vlist.len() as u32, 0..1);
@@ -456,6 +518,18 @@ impl XenosRenderer {
         self.passes += 1;
         if self.passes >= 256 {
             self.flush();
+        }
+        // Debugging aid: XENOS_DUMP_DRAWS=a-b keeps the render target after draws a..b.
+        if let Some(range) = std::env::var("XENOS_DUMP_DRAWS").ok().and_then(|v| {
+            let (a, b) = v.split_once('-')?;
+            Some(a.parse::<u64>().ok()?..b.parse::<u64>().ok()?)
+        }) && range.contains(&(self.stats.draws - 1))
+        {
+            let h = (720 * sy).min(RT_HEIGHT);
+            let px = self.read_back(&target, [0, 0, width, h]);
+            let rgba = px.iter().flat_map(|c| [c[0], c[1], c[2], 1.0].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)).collect();
+            let name = format!("draw_{:05}_p{}_vs{vs_hash:016x}_ps{ps_hash:016x}", self.stats.draws - 1, call.prim);
+            self.stats.snapshots.push((name, width, h, rgba));
         }
     }
 
@@ -621,21 +695,24 @@ impl XenosRenderer {
     /// A guest texture as a host view: uploaded again only when its bytes changed.
     // shortcut: base level of 2D textures only; 3D and cube fetches sample a white placeholder.
     fn texture_view(&mut self, mem: &GuestMemory, f: [u32; 6], dim: u32) -> wgpu::TextureView {
-        let fallback = self.placeholders[dim.saturating_sub(1).min(2) as usize].clone();
-        if dim > 1 {
-            return fallback;
-        }
         if let Some(c) = self.textures.get(&f)
             && c.epoch == self.epoch
         {
             return c.view.clone();
         }
         let t = TextureFetch::decode(f);
+        let fallback = |s: &mut Self| {
+            *s.stats.fallback_textures.entry((t.format, dim)).or_default() += 1;
+            s.placeholders[dim.saturating_sub(1).min(2) as usize].clone()
+        };
+        if dim > 1 {
+            return fallback(self);
+        }
         let Some(len) = t.guest_extent() else {
-            return fallback;
+            return fallback(self);
         };
         if t.width == 0 || t.height == 0 || t.width > 8192 || t.height > 8192 {
-            return fallback;
+            return fallback(self);
         }
         let bytes = mem.read_bytes(mem.physical_to_virtual(t.base), len);
         let hash = hash_bytes(&bytes);
@@ -645,9 +722,12 @@ impl XenosRenderer {
             c.epoch = self.epoch;
             return c.view.clone();
         }
+        let start = Instant::now();
         let Some(rgba) = texture::to_rgba8(&bytes, &t).filter(|p| p.len() == (t.width * t.height * 4) as usize) else {
-            return fallback;
+            return fallback(self);
         };
+        *self.stats.uploads.entry(t.format).or_default() += 1;
+        *self.stats.time.entry("texture decode").or_default() += start.elapsed();
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let tex = make_texture(&self.device, t.width, t.height, wgpu::TextureFormat::Rgba8Unorm, usage);
         self.queue.write_texture(
@@ -687,6 +767,12 @@ impl XenosRenderer {
 
     /// `RB_MODECONTROL` copy: the render target rectangle to guest memory, then the clears.
     fn resolve(&mut self, regs: &[u32], mem: &GuestMemory) {
+        let start = Instant::now();
+        self.resolve_inner(regs, mem);
+        *self.stats.time.entry("resolve").or_default() += start.elapsed();
+    }
+
+    fn resolve_inner(&mut self, regs: &[u32], mem: &GuestMemory) {
         let (f0, f1) = (regs[FETCH_CONSTS], regs[FETCH_CONSTS + 1]);
         let verts = (f0 & 3 == 3 && (f1 >> 2) & 0xFF_FFFF == 6).then(|| {
             let mut b = mem.read_bytes(mem.physical_to_virtual(f0 & 0x1FFF_FFFC), 24);
@@ -697,19 +783,22 @@ impl XenosRenderer {
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             return self.skip("empty resolve");
         }
-        if rect[3] > RT_HEIGHT {
+        let (sx, sy) = msaa_scale(regs);
+        // The rectangle in host samples.
+        let hr = [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy];
+        if hr[3] > RT_HEIGHT {
             return self.skip("resolve below the render target");
         }
-        let pitch = regs[RB_SURFACE_INFO] & 0x3FFF;
+        let width = (regs[RB_SURFACE_INFO] & 0x3FFF) * sx;
         let cc = regs[RB_COPY_CONTROL];
         let src = (cc & 7) as usize;
         let color = (src < 4).then(|| {
             let info = regs[RB_COLOR_INFO[src]];
-            self.target(info & 0xFFF, pitch, (info >> 16) & 0xF)
+            self.target(info & 0xFFF, width, (info >> 16) & 0xF)
         });
         match &color {
             Some(target) if (cc >> 20) & 3 <= 1 => {
-                let texels = self.read_back(target, rect);
+                let texels = downsample(&self.read_back(target, hr), hr[2] - hr[0], sx, sy);
                 if !write_resolve(mem, regs, rect, &texels) {
                     self.skip("resolve format");
                 }
@@ -722,7 +811,7 @@ impl XenosRenderer {
             && let Some(target) = &color
         {
             self.flush();
-            let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+            let (w, h) = (hr[2] - hr[0], hr[3] - hr[1]);
             let bpp = target.tex.format().block_copy_size(None).unwrap_or(4);
             let value = if bpp == 4 { regs[RB_COLOR_CLEAR].to_le_bytes() } else { [0; 4] };
             let fill: Vec<u8> = value.iter().copied().cycle().take((w * h * bpp) as usize).collect();
@@ -730,7 +819,7 @@ impl XenosRenderer {
                 wgpu::TexelCopyTextureInfo {
                     texture: &target.tex,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: rect[0], y: rect[1], z: 0 },
+                    origin: wgpu::Origin3d { x: hr[0], y: hr[1], z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
                 &fill,
@@ -740,7 +829,7 @@ impl XenosRenderer {
         }
         if cc & 1 << 9 != 0 {
             // shortcut: clears the whole depth surface, not only the resolve rectangle.
-            let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, pitch);
+            let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
             let clear = regs[RB_DEPTH_CLEAR];
             let device = &self.device;
             let encoder = self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()));
@@ -810,6 +899,27 @@ impl XenosRenderer {
         out.resize((w * h) as usize, [0.0; 4]);
         out
     }
+}
+
+/// Averages each `sx` x `sy` block of samples (rows of `w` samples) into one pixel.
+fn downsample(samples: &[[f32; 4]], w: u32, sx: u32, sy: u32) -> Vec<[f32; 4]> {
+    if sx * sy == 1 {
+        return samples.to_vec();
+    }
+    let (w, sx, sy) = (w as usize, sx as usize, sy as usize);
+    let h = samples.len() / w;
+    let n = (sx * sy) as f32;
+    let mut out = Vec::with_capacity(samples.len() / (sx * sy));
+    for y in (0..h).step_by(sy) {
+        for x in (0..w).step_by(sx) {
+            let mut c = [0.0; 4];
+            for s in (0..sy).flat_map(|j| (0..sx).map(move |i| samples[(y + j) * w + x + i])) {
+                (0..4).for_each(|k| c[k] += s[k] / n);
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// EDRAM color formats (`RB_COLOR_INFO` bits 16-19) on the host.
@@ -1063,18 +1173,20 @@ fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: &[[f32; 4
     true
 }
 
+/// `(prim, vs hash, ps hash, RB_SURFACE_INFO, RB_COLOR_MASK)`.
+pub type UnsupportedKey = (u32, u64, u64, u32, u32);
+
 fn words_to_bytes(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 fn hash_bytes(b: &[u8]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64 ^ b.len() as u64;
-    let mut chunks = b.chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        h = (h ^ v).wrapping_mul(0x100_0000_01B3).rotate_left(23);
+    let (chunks, rest) = b.as_chunks::<8>();
+    for c in chunks {
+        h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x100_0000_01B3).rotate_left(23);
     }
-    for &x in chunks.remainder() {
+    for &x in rest {
         h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01B3);
     }
     h
@@ -1182,15 +1294,37 @@ mod tests {
 
     #[test]
     fn a_triangle_draws_and_resolves_into_guest_memory() {
+        let Some(at) = draw_and_resolve(64, 16.0) else {
+            return;
+        };
+        assert_eq!(at(4, 4), [255, 0, 0, 255], "inside the triangle");
+        assert_eq!(at(20, 20), [0, 0, 0, 0], "outside the triangle, inside the resolve");
+    }
+
+    #[test]
+    fn a_4x_msaa_surface_shares_edram_with_a_1x_surface_of_twice_its_size() {
+        // Pitch 32 at 4x MSAA is 64x(2 * rows) samples: the same EDRAM as the 1x pitch-64 surface.
+        let Some(at) = draw_and_resolve(32 | 2 << 16, 8.0) else {
+            return;
+        };
+        assert_eq!(at(4, 4), [255, 0, 0, 255], "sample of pixel (2, 2)");
+        assert_eq!(at(14, 0), [255, 0, 0, 255], "sample of pixel (7, 0)");
+        assert_eq!(at(20, 20), [0, 0, 0, 0], "outside");
+    }
+
+    /// Draws a red triangle (0, 0) (s, 0) (0, s) in pixels on `surface` (`RB_SURFACE_INFO`), EDRAM
+    /// base 0, then resolves 32x32 pixels of the 1x pitch-64 surface at base 0 to a tiled 8888
+    /// texture. Returns its texel reader; `None` without a GPU.
+    fn draw_and_resolve(surface: u32, s: f32) -> Option<impl Fn(u32, u32) -> Vec<u8>> {
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
-            return;
+            return None;
         };
         let mem = GuestMemory::new().expect("guest memory");
         let phys = |va: u32| GuestMemory::virtual_to_physical(va);
         // Vertex: position (pixels) then color.
         let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
-        let tri = [[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]];
+        let tri = [[0.0, 0.0], [s, 0.0], [0.0, s]];
         for (i, p) in tri.iter().enumerate() {
             let v = [p[0], p[1], 0.0, 1.0, 1.0, 0.0, 0.0, 1.0f32];
             for (j, f) in v.iter().enumerate() {
@@ -1204,7 +1338,7 @@ mod tests {
         let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
 
         let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
-        r[0x2000] = 64; // RB_SURFACE_INFO: pitch 64, 1x
+        r[0x2000] = surface; // RB_SURFACE_INFO
         r[0x2001] = 0; // RB_COLOR_INFO: base 0, k_8_8_8_8
         r[0x2104] = 0xF; // RB_COLOR_MASK
         r[0x2201] = 1 | 1 << 16; // RB_BLENDCONTROL0: one/zero, add
@@ -1221,6 +1355,7 @@ mod tests {
         gpu.draw(&r, &mem, &DrawCall { prim: 4, count: 3, index: IndexSource::Auto }, &vs, &ps);
 
         r[0x2208] = 6; // copy
+        r[0x2000] = 64; // RB_SURFACE_INFO: pitch 64, 1x
         r[0x4800] = phys(rect) | 3;
         r[0x4801] = 2 | 6 << 2;
         r[0x2318] = 1 << 20; // RB_COPY_CONTROL: convert from RT0
@@ -1229,11 +1364,6 @@ mod tests {
         r[0x231B] = 6 << 7; // RB_COPY_DEST_INFO: k_8_8_8_8, no swap, no endian
         gpu.draw(&r, &mem, &DrawCall { prim: 8, count: 3, index: IndexSource::Auto }, &vs, &ps);
 
-        let at = |x: u32, y: u32| {
-            let o = crate::texture::tiled_2d(x, y, 64, 2);
-            mem.read_bytes(dest + o, 4)
-        };
-        assert_eq!(at(4, 4), [255, 0, 0, 255], "inside the triangle");
-        assert_eq!(at(20, 20), [0, 0, 0, 0], "outside the triangle, inside the resolve");
+        Some(move |x: u32, y: u32| mem.read_bytes(dest + crate::texture::tiled_2d(x, y, 64, 2), 4))
     }
 }

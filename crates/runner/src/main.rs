@@ -544,6 +544,22 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
         if let Some(r) = &g.renderer {
             let s = &r.stats;
             println!("Rendered: {} draws, {} resolves; skipped: {:?}", s.draws, s.resolves, s.skipped);
+            println!("  placeholder textures (format, dim): {:?}", s.fallback_textures);
+            println!("  texture uploads by format: {:?}", s.uploads);
+            println!("  vertex bytes: {} MiB; time: {:?}", s.vertex_bytes >> 20, s.time);
+            for ((prim, vs, ps, surface, mask), (n, most)) in &s.unsupported {
+                println!("  unsupported prim {prim} vs {vs:016x} ps {ps:016x} surface {surface:08X} mask {mask:X}: {n} draws, up to {most} indices");
+            }
+            if !s.snapshots.is_empty() {
+                let dir = Path::new("generated/draws");
+                let _ = std::fs::create_dir_all(dir);
+                for (name, w, h, rgba) in &s.snapshots {
+                    if let Some(img) = image::RgbaImage::from_raw(*w, *h, rgba.clone()) {
+                        let _ = img.save(dir.join(format!("{name}.png")));
+                    }
+                }
+                println!("  {} draw snapshots in {}", s.snapshots.len(), dir.display());
+            }
         }
     }
     if !missing.is_empty() {

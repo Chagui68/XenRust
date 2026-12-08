@@ -321,7 +321,9 @@ impl Gen<'_> {
     /// Operand `i` of an ALU instruction as a swizzled, negated, absolute vec4 expression.
     fn alu_src(&self, alu: &Alu, i: usize) -> String {
         let s: AluSrc = alu.src[i];
-        let (base, abs) = if s.is_temp {
+        // Constant-and-register scalar ops (42..=47) reuse src3_sel as a temp index bit: src3 is a constant.
+        let const_reg = i == 2 && (42..=47).contains(&alu.scalar_op);
+        let (base, abs) = if s.is_temp && !const_reg {
             (Self::temp(s.reg & 0x3F, s.reg & 0x40 != 0), s.reg & 0x80 != 0)
         } else {
             // The first constant operand uses const_rel[0], a second one const_rel[1].
@@ -932,6 +934,17 @@ mod tests {
             instrs.iter().for_each(|i| dw.extend_from_slice(i));
             validate(&translate(stage, &dw));
         }
+    }
+
+    #[test]
+    fn a_constant_and_register_scalar_op_reads_src3_as_a_constant_even_with_its_temp_bit_set() {
+        // subsc0 r1.x = c5.w - r2.x: src3_sel (bit 29) is bit 1 of the temp index here, not "src3 is a temp".
+        let d0 = 1 << 8 | 0b0001 << 20 | 46 << 26;
+        let d2 = 5 | 2 << 24 | 1 << 29;
+        let t = translate(ShaderStage::Pixel, &shader(1, 0, &[[d0, 0, d2]]));
+        validate(&t);
+        assert!(t.wgsl.contains("let sa = consts.c[261u]"), "{}", t.wgsl);
+        assert!(t.wgsl.contains("let sb = r[2].x;"), "{}", t.wgsl);
     }
 
     #[test]
