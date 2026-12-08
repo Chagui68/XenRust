@@ -3,8 +3,13 @@ use std::fmt;
 use std::sync::Mutex;
 
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile, VirtualAlloc, VirtualAlloc2,
+    VirtualFree,
 };
 
 /// Total guest 32-bit virtual address space size (4 GiB).
@@ -63,6 +68,8 @@ struct MemoryBookkeeping {
 /// Big-endian loads/stores from recompiled code access `base.add(guest_addr as usize)` directly.
 pub struct GuestMemory {
     base: *mut u8,
+    /// The physical RAM section mapped at every `PHYSICAL_VIEWS` address (0 when borrowed).
+    section: usize,
     book: Mutex<MemoryBookkeeping>,
 }
 
@@ -74,10 +81,11 @@ unsafe impl Sync for GuestMemory {}
 impl GuestMemory {
     /// Reserves a contiguous 4 GiB guest virtual address space (`PAGE_NOACCESS`, 0 physical RAM until committed).
     pub fn new() -> Result<Self, MemoryError> {
-        let base = reserve_4gib()?;
+        let (base, section) = reserve_4gib()?;
         let granules = GUEST_SPACE_SIZE / (COMMIT_GRANULE as usize);
         Ok(Self {
             base,
+            section,
             book: Mutex::new(MemoryBookkeeping {
                 committed_granules: vec![false; granules],
                 phys_to_va: vec![0; 0x2_0000],
@@ -95,6 +103,7 @@ impl GuestMemory {
     pub(crate) fn from_borrowed_base(base: *mut u8) -> Self {
         Self {
             base,
+            section: 0,
             book: Mutex::new(MemoryBookkeeping {
                 committed_granules: Vec::new(),
                 phys_to_va: Vec::new(),
@@ -521,7 +530,7 @@ impl GuestMemory {
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
-        release_4gib(self.base);
+        release_4gib(self.base, self.section);
     }
 }
 
@@ -530,21 +539,80 @@ const fn align_up(val: u32, align: u32) -> u32 {
     (val + align - 1) & !(align - 1)
 }
 
+/// Xbox 360 physical RAM. Every guest view of it (`PHYSICAL_VIEWS`) shares the same bytes, as on
+/// the console: D3D allocates textures through 0xA0000000 and `LockRect` returns 0xC0000000 pointers.
+const PHYSICAL_SIZE: usize = 0x2000_0000;
+// shortcut: 0xE0000000 (4 KiB pages) stays unaliased; the console maps it 0x1000 bytes off, which a
+// 64 KiB-granular Windows view cannot express. Alias it once a title reads physical memory there.
+const PHYSICAL_VIEWS: [usize; 2] = [0xA000_0000, 0xC000_0000];
+/// Ordinary reserved ranges around the physical views, committed on demand.
+const PLAIN_RANGES: [(usize, usize); 2] = [(0, 0xA000_0000), (0xE000_0000, 0x2000_0000)];
+
 #[cfg(windows)]
-fn reserve_4gib() -> Result<*mut u8, MemoryError> {
-    // SAFETY: Reserving 4 GiB of virtual address space with PAGE_NOACCESS commits zero RAM.
-    let ptr = unsafe {
-        VirtualAlloc(
+fn reserve_4gib() -> Result<(*mut u8, usize), MemoryError> {
+    let process: HANDLE = INVALID_HANDLE_VALUE; // GetCurrentProcess() pseudo handle
+    // SAFETY: a 4 GiB placeholder reservation commits no RAM; it is split and each part replaced by
+    // either a view of the physical section or an ordinary reservation, all inside the placeholder.
+    unsafe {
+        let base = VirtualAlloc2(
+            std::ptr::null_mut(),
             std::ptr::null(),
             GUEST_SPACE_SIZE,
-            MEM_RESERVE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
             PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
         )
-    };
-    if ptr.is_null() {
-        Err(MemoryError::ReserveFailed)
-    } else {
-        Ok(ptr.cast::<u8>())
+        .cast::<u8>();
+        if base.is_null() {
+            return Err(MemoryError::ReserveFailed);
+        }
+        // SEC_RESERVE: pages are committed on demand like the rest; a commit through one view
+        // commits the section page for every view.
+        let section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            0,
+            PHYSICAL_SIZE as u32,
+            std::ptr::null(),
+        );
+        if section.is_null() {
+            return Err(MemoryError::ReserveFailed);
+        }
+        for va in PHYSICAL_VIEWS {
+            let at = base.add(va).cast();
+            let split = VirtualFree(at, PHYSICAL_SIZE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                process,
+                at,
+                0,
+                PHYSICAL_SIZE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            if split == 0 || view.Value.is_null() {
+                return Err(MemoryError::ReserveFailed);
+            }
+        }
+        for (start, len) in PLAIN_RANGES {
+            let r = VirtualAlloc2(
+                std::ptr::null_mut(),
+                base.add(start).cast(),
+                len,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            );
+            if r.is_null() {
+                return Err(MemoryError::ReserveFailed);
+            }
+        }
+        Ok((base, section as usize))
     }
 }
 
@@ -563,11 +631,41 @@ fn commit_range(base: *mut u8, offset: usize, len: usize) -> Result<(), MemoryEr
 }
 
 #[cfg(windows)]
-fn release_4gib(base: *mut u8) {
+fn release_4gib(base: *mut u8, section: usize) {
     if !base.is_null() {
-        // SAFETY: `base` was returned by `VirtualAlloc(MEM_RESERVE)`.
+        // SAFETY: `base` and `section` come from `reserve_4gib`, which mapped these views and ranges.
         unsafe {
-            VirtualFree(base.cast(), 0, MEM_RELEASE);
+            for va in PHYSICAL_VIEWS {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: base.add(va).cast(),
+                });
+            }
+            for (start, _) in PLAIN_RANGES {
+                VirtualFree(base.add(start).cast(), 0, MEM_RELEASE);
+            }
+            CloseHandle(section as HANDLE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_memory_reads_the_same_through_its_a_and_c_views() {
+        // D3D's LockRect hands titles 0xC0000000-view pointers to textures allocated in 0xA0000000.
+        let mem = GuestMemory::new().unwrap();
+        let a = mem.alloc_physical(0x2000, 0x1000).unwrap();
+        assert!((0xA000_0000..0xC000_0000).contains(&a));
+        let c = a + 0x2000_0000;
+        mem.write_be_u32(a + 4, 0x1234_5678);
+        assert_eq!(mem.read_be_u32(c + 4), 0x1234_5678);
+        mem.write_be_u32(c + 0x1000, 0xCAFE_F00D);
+        assert_eq!(mem.read_be_u32(a + 0x1000), 0xCAFE_F00D);
+        // Ordinary virtual memory still commits on demand.
+        let v = mem.alloc_virtual(0, 0x1_0000, true).unwrap();
+        mem.write_be_u32(v, 7);
+        assert_eq!(mem.read_be_u32(v), 7);
     }
 }
