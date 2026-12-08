@@ -270,6 +270,8 @@ pub struct XenosRenderer {
     placeholders: [wgpu::TextureView; 3],
     /// Bumped at every resolve: guest textures are hashed again before their next use.
     epoch: u64,
+    /// The last whole-surface 1x resolve as opaque RGBA8: `(RB_COPY_DEST_BASE, width, height, rgba)`.
+    last_frame: Option<(u32, u32, u32, Vec<u8>)>,
     pub stats: RenderStats,
 }
 
@@ -303,6 +305,7 @@ impl XenosRenderer {
             samplers: HashMap::new(),
             placeholders,
             epoch: 0,
+            last_frame: None,
             stats: RenderStats::default(),
         })
     }
@@ -313,6 +316,18 @@ impl XenosRenderer {
             4 | 5 => self.draw_primitives(regs, mem, call, vs, ps),
             6 => self.resolve(regs, mem),
             _ => self.skip("edram mode"),
+        }
+    }
+
+    /// The last resolved frame when it went to `phys`, the frontbuffer a swap shows: what the guest
+    /// texture holds, without untiling it again.
+    pub fn take_frame(&mut self, phys: u32) -> Option<(u32, u32, Vec<u8>)> {
+        match self.last_frame.take() {
+            Some((base, w, h, rgba)) if base == phys => Some((w, h, rgba)),
+            other => {
+                self.last_frame = other;
+                None
+            }
         }
     }
 
@@ -798,8 +813,22 @@ impl XenosRenderer {
         });
         match &color {
             Some(target) if (cc >> 20) & 3 <= 1 => {
-                let texels = downsample(&self.read_back(target, hr), hr[2] - hr[0], sx, sy);
-                if !write_resolve(mem, regs, rect, &texels) {
+                let (bytes, format) = self.read_back_raw(target, hr);
+                let write = Instant::now();
+                let ok = if format == wgpu::TextureFormat::Rgba8Unorm && sx * sy == 1 {
+                    let ok = write_resolve(mem, regs, rect, Texels::Rgba8(&bytes));
+                    if rect[0] == 0 && rect[1] == 0 {
+                        let mut rgba = bytes;
+                        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
+                        self.last_frame = Some((regs[RB_COPY_DEST_BASE], rect[2], rect[3], rgba));
+                    }
+                    ok
+                } else {
+                    let texels = downsample(&decode_texels(&bytes, format), hr[2] - hr[0], sx, sy);
+                    write_resolve(mem, regs, rect, Texels::Float(&texels))
+                };
+                *self.stats.time.entry("resolve write").or_default() += write.elapsed();
+                if !ok {
                     self.skip("resolve format");
                 }
                 self.epoch += 1;
@@ -854,6 +883,12 @@ impl XenosRenderer {
 
     /// Waits for the GPU and reads a render target rectangle as linear RGBA floats.
     fn read_back(&mut self, target: &Target, r: [u32; 4]) -> Vec<[f32; 4]> {
+        let (bytes, format) = self.read_back_raw(target, r);
+        decode_texels(&bytes, format)
+    }
+
+    /// Waits for the GPU and reads a render target rectangle: tightly packed texels and their format.
+    fn read_back_raw(&mut self, target: &Target, r: [u32; 4]) -> (Vec<u8>, wgpu::TextureFormat) {
         let (w, h) = (r[2] - r[0], r[3] - r[1]);
         let format = target.tex.format();
         let bpp = format.block_copy_size(None).unwrap_or(4);
@@ -885,19 +920,20 @@ impl XenosRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
+        let wait = Instant::now();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let mut out = Vec::with_capacity((w * h) as usize);
+        *self.stats.time.entry("gpu wait").or_default() += wait.elapsed();
+        let mut out = Vec::with_capacity((w * h * bpp) as usize);
         if let Ok(Ok(())) = rx.recv()
             && let Ok(mapped) = slice.get_mapped_range()
         {
             for y in 0..h {
-                let line = &mapped[(y * row) as usize..][..(w * bpp) as usize];
-                out.extend(line.chunks_exact(bpp as usize).map(|t| decode_texel(format, t)));
+                out.extend_from_slice(&mapped[(y * row) as usize..][..(w * bpp) as usize]);
             }
         }
         buf.unmap();
-        out.resize((w * h) as usize, [0.0; 4]);
-        out
+        out.resize((w * h * bpp) as usize, 0);
+        (out, format)
     }
 }
 
@@ -1054,6 +1090,11 @@ fn read_indices(mem: &GuestMemory, call: &DrawCall) -> Option<Vec<u32>> {
     }
 }
 
+fn decode_texels(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<[f32; 4]> {
+    let bpp = format.block_copy_size(None).unwrap_or(4) as usize;
+    bytes.chunks_exact(bpp).map(|t| decode_texel(format, t)).collect()
+}
+
 fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
     match format {
         wgpu::TextureFormat::Rgba16Float => {
@@ -1129,9 +1170,48 @@ fn encode_pixel(format: u32, c: [f32; 4]) -> [u8; 16] {
     out
 }
 
+/// Resolved pixels: linear floats, or RGBA8 bytes straight from a 1x render target.
+enum Texels<'a> {
+    Float(&'a [[f32; 4]]),
+    Rgba8(&'a [u8]),
+}
+
+/// Byte-swaps one destination pixel of `bpp` bytes for `endian` (`xenos::Endian128`).
+fn swap_pixel(px: &mut [u8; 16], endian: u32, bpp: usize) {
+    match endian {
+        1..=3 => texture::swap_endian(&mut px[..bpp], endian),
+        4 => px[..bpp.max(8)].as_chunks_mut::<8>().0.iter_mut().for_each(|q| q.reverse()),
+        5 => px.reverse(),
+        _ => {}
+    }
+}
+
+/// One resolved pixel in the destination format.
+fn dest_pixel(format: u32, t: [f32; 4], scale: f32, swap: bool, endian: u32, bpp: usize) -> [u8; 16] {
+    let mut c = t.map(|v| v * scale);
+    if swap {
+        c.swap(0, 2);
+    }
+    let mut px = encode_pixel(format, c);
+    swap_pixel(&mut px, endian, bpp);
+    px
+}
+
+/// Byte order of an RGBA8 sample written as k_8_8_8_8 with no exponent bias, for endian 0..=3.
+fn order_8888(swap: bool, endian: u32) -> [usize; 4] {
+    let c = if swap { [2, 1, 0, 3] } else { [0, 1, 2, 3] };
+    let e = match endian {
+        1 => [1, 0, 3, 2],
+        2 => [3, 2, 1, 0],
+        3 => [2, 3, 0, 1],
+        _ => [0, 1, 2, 3],
+    };
+    e.map(|k| c[k])
+}
+
 /// Writes resolved texels into the tiled destination texture (`RB_COPY_DEST_*`).
 /// Returns false for destination formats not handled yet.
-fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: &[[f32; 4]]) -> bool {
+fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: Texels) -> bool {
     let info = regs[RB_COPY_DEST_INFO];
     let (endian, format, swap) = (info & 7, (info >> 7) & 0x3F, (info >> 24) & 1 != 0);
     let exp_bias = ((info >> 16) as i32) << 26 >> 26;
@@ -1146,28 +1226,69 @@ fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: &[[f32; 4
     let phase = (base & 0xFFF) >> tile_log2;
     let dest_base = base - (phase << tile_log2);
     let (w, dx0) = (r[2] - r[0], r[0] + (phase << 5));
-    let offsets: Vec<usize> = (0..texels.len() as u32)
-        .map(|i| texture::tiled_2d(dx0 + i % w, r[1] + i / w, pitch, bpp_log2) as usize)
-        .collect();
-    let (Some(&lo), Some(&hi)) = (offsets.iter().min(), offsets.iter().max()) else {
+    let n = match texels {
+        Texels::Float(t) => t.len(),
+        Texels::Rgba8(b) => b.len() / 4,
+    } as u32;
+    let rows = n / w.max(1);
+    if let Texels::Rgba8(b) = texels
+        && format == 6
+        && exp_bias == 0
+        && endian <= 3
+        && dx0 + w <= pitch
+        && rows > 0
+    {
+        // 32 rows of 32x32 macro tiles are one contiguous run of memory: write the bands in parallel.
+        let band = (pitch as usize >> 5) << 12;
+        let (b0, b1) = ((r[1] >> 5) as usize, ((r[1] + rows - 1) >> 5) as usize + 1);
+        let va = mem.physical_to_virtual(dest_base + (b0 * band) as u32);
+        let mut buf = mem.read_bytes(va, (b1 - b0) * band);
+        let order = order_8888(swap, endian);
+        let per = (b1 - b0).div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        std::thread::scope(|scope| {
+            for (k, chunk) in buf.chunks_mut(per * band).enumerate() {
+                scope.spawn(move || {
+                    let first = ((b0 + k * per) * 32) as u32;
+                    let start = (b0 + k * per) * band;
+                    for y in first.max(r[1])..(first + per as u32 * 32).min(r[1] + rows) {
+                        let src = &b[((y - r[1]) * w * 4) as usize..][..(w * 4) as usize];
+                        for (x, s) in (dx0..dx0 + w).zip(src.as_chunks::<4>().0) {
+                            let o = texture::tiled_2d(x, y, pitch, 2) as usize - start;
+                            chunk[o..o + 4].copy_from_slice(&order.map(|k| s[k]));
+                        }
+                    }
+                });
+            }
+        });
+        let _ = mem.write_bytes(va, &buf);
         return true;
-    };
+    }
+    let mut offsets = Vec::with_capacity(n as usize);
+    let (mut lo, mut hi) = (u32::MAX, 0);
+    for y in r[1]..r[1] + rows {
+        for x in dx0..dx0 + w {
+            let o = texture::tiled_2d(x, y, pitch, bpp_log2);
+            (lo, hi) = (lo.min(o), hi.max(o));
+            offsets.push(o);
+        }
+    }
+    if offsets.is_empty() {
+        return true;
+    }
+    let (lo, hi) = (lo as usize, hi as usize);
     let va = mem.physical_to_virtual(dest_base + lo as u32);
     let mut buf = mem.read_bytes(va, hi + bpp - lo);
     let scale = 2f32.powi(exp_bias);
-    for (&o, &t) in offsets.iter().zip(texels) {
-        let mut c = t.map(|v| v * scale);
-        if swap {
-            c.swap(0, 2);
-        }
-        let mut px = encode_pixel(format, c);
-        match endian {
-            1..=3 => texture::swap_endian(&mut px[..bpp], endian),
-            4 => px[..bpp.max(8)].as_chunks_mut::<8>().0.iter_mut().for_each(|q| q.reverse()),
-            5 => px.reverse(),
-            _ => {}
-        }
-        buf[o - lo..o - lo + bpp].copy_from_slice(&px[..bpp]);
+    for i in 0..offsets.len() as u32 {
+        let px = match texels {
+            Texels::Rgba8(b) => {
+                let t = std::array::from_fn(|k| f32::from(b[4 * i as usize + k]) / 255.0);
+                dest_pixel(format, t, scale, swap, endian, bpp)
+            }
+            Texels::Float(t) => dest_pixel(format, t[i as usize], scale, swap, endian, bpp),
+        };
+        let o = offsets[i as usize] as usize - lo;
+        buf[o..o + bpp].copy_from_slice(&px[..bpp]);
     }
     let _ = mem.write_bytes(va, &buf);
     true
@@ -1294,7 +1415,7 @@ mod tests {
 
     #[test]
     fn a_triangle_draws_and_resolves_into_guest_memory() {
-        let Some(at) = draw_and_resolve(64, 16.0) else {
+        let Some((at, _, _)) = draw_and_resolve(64, 16.0) else {
             return;
         };
         assert_eq!(at(4, 4), [255, 0, 0, 255], "inside the triangle");
@@ -1304,7 +1425,7 @@ mod tests {
     #[test]
     fn a_4x_msaa_surface_shares_edram_with_a_1x_surface_of_twice_its_size() {
         // Pitch 32 at 4x MSAA is 64x(2 * rows) samples: the same EDRAM as the 1x pitch-64 surface.
-        let Some(at) = draw_and_resolve(32 | 2 << 16, 8.0) else {
+        let Some((at, _, _)) = draw_and_resolve(32 | 2 << 16, 8.0) else {
             return;
         };
         assert_eq!(at(4, 4), [255, 0, 0, 255], "sample of pixel (2, 2)");
@@ -1312,10 +1433,59 @@ mod tests {
         assert_eq!(at(20, 20), [0, 0, 0, 0], "outside");
     }
 
+    #[test]
+    fn a_full_frame_resolve_is_kept_for_the_swap_of_its_destination() {
+        let Some((_, mut gpu, dest)) = draw_and_resolve(64, 16.0) else {
+            return;
+        };
+        assert!(gpu.take_frame(dest + 0x1000).is_none(), "another frontbuffer");
+        let (w, h, rgba) = gpu.take_frame(dest).expect("the resolved frame");
+        assert_eq!((w, h), (32, 32));
+        assert_eq!(rgba[(4 * 32 + 4) * 4..][..4], [255, 0, 0, 255]);
+        assert_eq!(rgba[(20 * 32 + 20) * 4..][..4], [0, 0, 0, 255], "opaque for display");
+    }
+
+    #[test]
+    fn an_rgba8_resolve_over_several_tile_bands_lands_where_the_reference_encoder_puts_it() {
+        let mem = GuestMemory::new().expect("guest memory");
+        let dest = mem.alloc_physical(0x10_0000, 0x1000).expect("dest");
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_COPY_DEST_BASE] = GuestMemory::virtual_to_physical(dest);
+        r[RB_COPY_DEST_PITCH] = 128 | 128 << 16;
+        r[RB_COPY_DEST_INFO] = 6 << 7 | 1 << 24 | 2; // k_8_8_8_8, swap, 8in32
+        let rect = [0, 8, 96, 80];
+        let (w, h) = (96u32, 72u32);
+        let bytes: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        assert!(write_resolve(&mem, &r, rect, Texels::Rgba8(&bytes)));
+        for (i, s) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % w, rect[1] + i as u32 / w);
+            let want = dest_pixel(6, s.map(|v| f32::from(v) / 255.0), 1.0, true, 2, 4);
+            let got = mem.read_bytes(dest + crate::texture::tiled_2d(x, y, 128, 2), 4);
+            assert_eq!(got, want[..4], "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn the_8888_resolve_fast_path_gives_the_float_path_bytes() {
+        for s in [[0u8, 0, 0, 0], [255, 128, 7, 200], [1, 2, 3, 4]] {
+            for swap in [false, true] {
+                for endian in 0..=3 {
+                    let t = s.map(|v| f32::from(v) / 255.0);
+                    assert_eq!(
+                        order_8888(swap, endian).map(|k| s[k]),
+                        dest_pixel(6, t, 1.0, swap, endian, 4)[..4],
+                        "{s:?} swap {swap} endian {endian}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Draws a red triangle (0, 0) (s, 0) (0, s) in pixels on `surface` (`RB_SURFACE_INFO`), EDRAM
     /// base 0, then resolves 32x32 pixels of the 1x pitch-64 surface at base 0 to a tiled 8888
-    /// texture. Returns its texel reader; `None` without a GPU.
-    fn draw_and_resolve(surface: u32, s: f32) -> Option<impl Fn(u32, u32) -> Vec<u8>> {
+    /// texture. Returns its texel reader, the renderer and the texture's physical address; `None`
+    /// without a GPU.
+    fn draw_and_resolve(surface: u32, s: f32) -> Option<(impl Fn(u32, u32) -> Vec<u8>, XenosRenderer, u32)> {
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
             return None;
@@ -1364,6 +1534,7 @@ mod tests {
         r[0x231B] = 6 << 7; // RB_COPY_DEST_INFO: k_8_8_8_8, no swap, no endian
         gpu.draw(&r, &mem, &DrawCall { prim: 8, count: 3, index: IndexSource::Auto }, &vs, &ps);
 
-        Some(move |x: u32, y: u32| mem.read_bytes(dest + crate::texture::tiled_2d(x, y, 64, 2), 4))
+        let dest_phys = phys(dest);
+        Some((move |x: u32, y: u32| mem.read_bytes(dest + crate::texture::tiled_2d(x, y, 64, 2), 4), gpu, dest_phys))
     }
 }

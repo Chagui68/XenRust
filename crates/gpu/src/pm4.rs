@@ -95,6 +95,8 @@ pub enum GpuCommand {
         width: u32,
         height: u32,
         frame_index: u64,
+        /// The renderer's last resolve into the frontbuffer as `(width, height, RGBA8)`, if any.
+        frame: Option<(u32, u32, Vec<u8>)>,
     },
 }
 
@@ -610,12 +612,14 @@ impl CommandProcessor {
                     r.flush();
                 }
                 let f = reg::SHADER_CONSTANT_FETCH_BASE;
+                let frontbuffer_phys = payload[1] & 0x1FFF_FFFF;
                 self.pending_commands.push(GpuCommand::Swap {
                     fetch: std::array::from_fn(|i| self.regs[f + i]),
-                    frontbuffer_phys: payload[1] & 0x1FFF_FFFF,
+                    frontbuffer_phys,
                     width: payload[2],
                     height: payload[3],
                     frame_index: self.frame_counter,
+                    frame: self.renderer.as_mut().and_then(|r| r.take_frame(frontbuffer_phys)),
                 });
             }
             _ => {}

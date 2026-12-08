@@ -163,7 +163,8 @@ fn unit(f: f32) -> u8 {
 
 /// Texels of one block as `[x, y, z, w]`; single texels unless the format is compressed.
 /// Missing components repeat the last one, like Xenos does before the swizzle.
-fn decode_block(format: u32, b: &[u8]) -> Vec<[u8; 4]> {
+/// Texels of one block, row by row; formats with 1x1 blocks fill only the first.
+fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
     let u16_at = |i: usize| u32::from(u16::from_le_bytes([b[i], b[i + 1]]));
     let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let half = |i: usize| unit(half_to_f32(u16_at(i) as u16));
@@ -208,13 +209,13 @@ fn decode_block(format: u32, b: &[u8]) -> Vec<[u8; 4]> {
         36 => [float(0); 4],
         37 => [float(0), float(4), float(4), float(4)],
         38 => [float(0), float(4), float(8), float(12)],
-        18 => return bc1(&b[0..8], true).to_vec(),
+        18 => return bc1(&b[0..8], true),
         19 => {
             let mut px = bc1(&b[8..16], false);
             for (i, p) in px.iter_mut().enumerate() {
                 p[3] = expand(u32::from(b[i / 2] >> (4 * (i % 2))) & 15, 4);
             }
-            return px.to_vec();
+            return px;
         }
         20 => {
             let mut px = bc1(&b[8..16], false);
@@ -222,11 +223,13 @@ fn decode_block(format: u32, b: &[u8]) -> Vec<[u8; 4]> {
             for (p, a) in px.iter_mut().zip(a) {
                 p[3] = a;
             }
-            return px.to_vec();
+            return px;
         }
         _ => [0; 4],
     };
-    vec![px]
+    let mut out = [[0; 4]; 16];
+    out[0] = px;
+    out
 }
 
 fn rgb565(v: u16) -> [u32; 3] {

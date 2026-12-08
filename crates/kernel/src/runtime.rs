@@ -784,11 +784,14 @@ impl XenRuntime {
                 width,
                 height,
                 frame_index,
+                frame,
             } = cmd
             {
                 let tex = xenrust_gpu::texture::TextureFetch::decode(fetch);
-                let (w, h, rgba) = match xenrust_gpu::texture::read_rgba8(&self.memory, &tex) {
-                    Some(rgba) => (tex.width, tex.height, rgba),
+                let (w, h, rgba) = match frame.or_else(|| {
+                    xenrust_gpu::texture::read_rgba8(&self.memory, &tex).map(|rgba| (tex.width, tex.height, rgba))
+                }) {
+                    Some(f) => f,
                     None => {
                         let (w, h) = (width.clamp(16, 1920), height.clamp(16, 1080));
                         (w, h, self.capture_frontbuffer_rgba(frontbuffer_phys, w, h))
