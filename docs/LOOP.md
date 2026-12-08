@@ -37,9 +37,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamInputGetState` x1886, `XamUser*`, `XamContent*`, `XMsgInProcessCall(0xFE)` y `XamNui*` conectados a `crates/kinect`) |
 | 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
-| 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan point sprites y memexport) |
+| 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan memexport: ~70 draws de un punto por frame con máscara de color 0) |
 | 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM y resolves a memoria invitada funcionan; faltan mips, 3D/cube, MSAA y resolves de depth) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; las pantallas de arranque se ven; faltan listas de puntos y velocidad: 6.5 swaps/s) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; de la intro a la pantalla Welcome igual que Xenia, ~31 swaps/s; falta un hilo de CP asíncrono) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
 | 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
@@ -54,6 +54,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   decir "cadera a ~2.0 m".
 - Paso 10: probar `.\generated\jd2015_native.exe run --window --webcam` (o regenerarlo con
   `xenrust recompile` + `xenrust link`) para abrir la ventana nativa `wgpu` 1280x720 con el Kinect por webcam.
+  En la pantalla Welcome: Enter = A, Esc = B, Espacio = Start, flechas = cruceta. Decir hasta dónde llega.
 
 ## Registro
 
@@ -80,3 +81,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   Ubisoft, vídeo de intro). En 20 s: 580 draws dibujados, 141 resolves, 9,504 draws de puntos sin
   dibujar, 131 swaps (antes 44/s sin dibujar: la lectura de vuelta por resolve y los buffers por draw
   frenan). Siguiente: listas de puntos y velocidad.
+- 2026-12-08: arreglado el traductor: las ops escalares 42-47 (constante y registro) leían src3 como
+  temporal; el shader del fondo descartaba todos los píxeles (textos encimados, barras blancas).
+  Resolves 8888 por bandas de tiles en paralelo y frame del resolve entregado al swap sin releer:
+  de 6.4 a ~31 swaps/s. Implementado `InterlockedPopEntrySList` (antes devolvía 0 y la cola de trabajos
+  nunca avanzaba: el juego se paraba en el aviso de autoguardado). `XMACreateContext` devolvía el índice
+  y no un puntero invitado: fallo en "Identifying". Ahora llega a la pantalla Welcome (90 s, 4,387
+  swaps, sin fallos). Siguiente: memexport y entrada para pasar de Welcome.
