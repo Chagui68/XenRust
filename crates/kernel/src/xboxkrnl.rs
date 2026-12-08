@@ -7,8 +7,8 @@ use xenrust_gpu::{
 };
 
 use crate::objects::{
-    KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore, init_thread_context,
-    setup_guest_thread, status,
+    KernelEvent, KernelFile, KernelMutant, KernelObject, KernelSemaphore, setup_guest_thread,
+    status,
 };
 use crate::runtime::XenRuntime;
 
@@ -67,7 +67,15 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x00BA => {
             // MmAllocatePhysicalMemoryEx(flags, size, protect, min, max, align)
             let align = a5.max(0x1000);
-            u64::from(mem.alloc_physical(a1, align).unwrap_or(0))
+            match mem.alloc_physical(a1, align) {
+                Ok(addr) => u64::from(addr),
+                Err(_) => {
+                    eprintln!(
+                        "[OOM] MmAllocatePhysicalMemoryEx(size=0x{a1:X}, align=0x{align:X}) failed!"
+                    );
+                    0
+                }
+            }
         }
         0x00BD => 0, // MmFreePhysicalMemory
         0x00BE => u64::from(GuestMemory::virtual_to_physical(a0)), // MmGetPhysicalAddress
@@ -85,22 +93,55 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x00CC => {
             // NtAllocateVirtualMemory(base_ptr_ptr, size_ptr, alloc_type, protect, region_type)
             let req = if a0 != 0 { mem.read_be_u32(a0) } else { 0 };
-            let size = if a1 != 0 { mem.read_be_u32(a1) } else { 0x1000 };
+            let raw_size = if a1 != 0 { mem.read_be_u32(a1) } else { 0x1000 };
             let large = (a2 & 0x2000_0000) != 0;
-            match mem.alloc_virtual(req, size, large) {
+            let aligned_size = if large {
+                (raw_size.max(0x1000) + 0xFFFF) & !0xFFFF
+            } else {
+                (raw_size.max(0x1000) + 0xFFF) & !0xFFF
+            };
+            match mem.alloc_virtual(req, aligned_size, large) {
                 Ok(addr) => {
                     if a0 != 0 {
                         mem.write_be_u32(a0, addr);
                     }
                     if a1 != 0 {
-                        mem.write_be_u32(a1, size.max(0x1000));
+                        mem.write_be_u32(a1, aligned_size);
                     }
                     u64::from(status::SUCCESS)
                 }
-                Err(_) => u64::from(status::NO_MEMORY),
+                Err(_) => {
+                    eprintln!(
+                        "[OOM] NtAllocateVirtualMemory(req=0x{req:X}, size=0x{raw_size:X}, type=0x{a2:X}) failed!"
+                    );
+                    u64::from(status::NO_MEMORY)
+                }
             }
         }
-        0x00DC => u64::from(status::SUCCESS), // NtFreeVirtualMemory
+        0x00DC => {
+            // NtFreeVirtualMemory(base_ptr_ptr, size_ptr, free_type)
+            let base = if a0 != 0 { mem.read_be_u32(a0) } else { 0 };
+            let size = if a1 != 0 { mem.read_be_u32(a1) } else { 0 };
+            if rt.is_tracing() {
+                eprintln!(
+                    "[VM] NtFreeVirtualMemory(base=0x{base:08X}, size=0x{size:X}, type=0x{a2:X}) LR=0x{:08X}",
+                    ctx.lr as u32
+                );
+            }
+            if base != 0 && size > 0 && size <= 0x1000_0000 && mem.is_committed(base) {
+                // Zero freed/decommitted pages so subsequent MEM_COMMIT without MEM_NOZERO sees clean zeros.
+                let chunk = [0u8; 4096];
+                let mut rem = size;
+                let mut cur = base;
+                while rem > 0 {
+                    let n = rem.min(4096);
+                    let _ = mem.write_bytes(cur, &chunk[..n as usize]);
+                    cur = cur.wrapping_add(n);
+                    rem -= n;
+                }
+            }
+            u64::from(status::SUCCESS)
+        }
         0x00EE => {
             // NtQueryVirtualMemory(base_addr, info_ptr)
             if a1 != 0 {
@@ -123,20 +164,20 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let suspended = (flags & 1) != 0;
             let tid = rt.alloc_thread_id();
             let tls_info = rt.tls_info();
-            match setup_guest_thread(mem, tid, a1, tls_info, a4, a5, suspended) {
+            match setup_guest_thread(mem, tid, a1, tls_info, a3, a4, a5, suspended) {
                 Ok(thread) => {
-                    let h = rt
-                        .insert_object(KernelObject::Thread(Arc::new(Mutex::new(thread.clone()))));
+                    let thread_arc = Arc::new(Mutex::new(thread));
+                    rt.register_thread_by_tid(tid, Arc::clone(&thread_arc));
+                    let h = rt.insert_object(KernelObject::Thread(Arc::clone(&thread_arc)));
                     if a0 != 0 {
                         mem.write_be_u32(a0, h);
                     }
                     if a2 != 0 {
                         mem.write_be_u32(a2, tid);
                     }
+                    rt.record_spawned_thread(tid, a4, a5);
                     if !suspended {
-                        let mut child_ctx = CpuContext::new(mem.base_ptr(), ctx.runtime);
-                        init_thread_context(&mut child_ctx, &thread);
-                        rt.record_spawned_thread(tid, a4, a5);
+                        rt.maybe_spawn_guest_thread(&thread_arc);
                     }
                     u64::from(status::SUCCESS)
                 }
@@ -145,6 +186,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x0019 => {
             // ExTerminateThread(exit_code)
+            let tid = current_tid(mem, ctx);
+            rt.mark_thread_terminated(tid);
             ctx.halted = 1;
             u64::from(status::SUCCESS)
         }
@@ -212,6 +255,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let prev = if a0 != 0 {
                 let p = mem.read_be_u32(a0 + 4);
                 mem.write_be_u32(a0 + 4, 1);
+                rt.notify_dispatcher();
                 p
             } else {
                 0
@@ -224,6 +268,28 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 let p = mem.read_be_u32(a0 + 4);
                 mem.write_be_u32(a0 + 4, 0);
                 p
+            } else {
+                0
+            };
+            u64::from(prev)
+        }
+        0x0074 => {
+            // KeInitializeSemaphore(sem_ptr, count, limit)
+            if a0 != 0 {
+                mem.write_u8(a0, 5); // SemaphoreObject
+                mem.write_be_u32(a0 + 4, a1);
+                mem.write_be_u32(a0 + 16, a2);
+            }
+            0
+        }
+        0x0088 => {
+            // KeReleaseSemaphore(sem_ptr, inc, adjustment, wait)
+            let prev = if a0 != 0 {
+                let p = mem.read_be_u32(a0 + 4) as i32;
+                let next = p.saturating_add(a2 as i32);
+                mem.write_be_u32(a0 + 4, next as u32);
+                rt.notify_dispatcher();
+                p as u32
             } else {
                 0
             };
@@ -291,13 +357,31 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 u64::from(status::SUCCESS)
             }
         }
-        0x00B0 | 0x00AF => u64::from(status::SUCCESS), // KeWaitForSingleObject / KeWaitForMultipleObjects
+        0x00B0 => {
+            // KeWaitForSingleObject(obj_ptr, reason, mode, alertable, timeout_ptr)
+            let timeout = parse_nt_timeout(mem, a4);
+            u64::from(rt.wait_guest_dispatcher(a0, timeout))
+        }
+        0x00AF => {
+            // KeWaitForMultipleObjects(count, objs_ptr, wait_type, reason, mode, alertable, timeout_ptr, wait_blocks)
+            let timeout = parse_nt_timeout(mem, ctx.r[9] as u32);
+            if a0 > 0 && a1 != 0 {
+                let first_obj = mem.read_be_u32(a1);
+                u64::from(rt.wait_guest_dispatcher(first_obj, timeout))
+            } else {
+                u64::from(status::SUCCESS)
+            }
+        }
         0x00F5 | 0x0092 => {
             // NtResumeThread / KeResumeThread
             if let Some(t) = rt.get_thread(a0) {
-                let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = u32::from(g.suspended);
-                g.suspended = false;
+                let prev = {
+                    let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = u32::from(g.suspended);
+                    g.suspended = false;
+                    prev
+                };
+                rt.maybe_spawn_guest_thread(&t);
                 if ordinal == 0x00F5 && a1 != 0 {
                     mem.write_be_u32(a1, prev);
                 }
@@ -327,6 +411,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // RtlEnterCriticalSection
             if a0 != 0 {
                 let tid = current_tid(mem, ctx);
+                let cs = rt.critical_section(a0);
+                let _ = cs.acquire(tid, None);
                 let rec = mem.read_be_u32(a0 + 0x14);
                 mem.write_be_u32(a0 + 0x14, rec.wrapping_add(1));
                 mem.write_be_u32(a0 + 0x18, tid);
@@ -334,14 +420,21 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x0141 => {
-            // RtlTryEnterCriticalSection -> 1 (acquired)
+            // RtlTryEnterCriticalSection -> 1 if acquired, 0 if contended
             if a0 != 0 {
                 let tid = current_tid(mem, ctx);
-                let rec = mem.read_be_u32(a0 + 0x14);
-                mem.write_be_u32(a0 + 0x14, rec.wrapping_add(1));
-                mem.write_be_u32(a0 + 0x18, tid);
+                let cs = rt.critical_section(a0);
+                if cs.acquire(tid, Some(Duration::ZERO)) == status::SUCCESS {
+                    let rec = mem.read_be_u32(a0 + 0x14);
+                    mem.write_be_u32(a0 + 0x14, rec.wrapping_add(1));
+                    mem.write_be_u32(a0 + 0x18, tid);
+                    1
+                } else {
+                    0
+                }
+            } else {
+                1
             }
-            1
         }
         0x0130 => {
             // RtlLeaveCriticalSection
@@ -351,6 +444,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 if rec == 0 {
                     mem.write_be_u32(a0 + 0x18, 0);
                 }
+                let cs = rt.critical_section(a0);
+                let _ = cs.release();
             }
             0
         }
@@ -376,9 +471,9 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         // Remaining sync/DPC/APC/spinlock/priority stubs that cleanly succeed
-        0x004D | 0x0054 | 0x005D | 0x005F | 0x006B | 0x006C | 0x006D | 0x006F | 0x0072 | 0x0074
-        | 0x0075 | 0x007A | 0x007B | 0x007D | 0x0087 | 0x0088 | 0x0089 | 0x0090 | 0x0095
-        | 0x0097 | 0x0099 | 0x009A | 0x00A6 | 0x00B1 | 0x00B4 | 0x01DF => 0,
+        0x004D | 0x0054 | 0x005D | 0x005F | 0x006B | 0x006C | 0x006D | 0x006F | 0x0072 | 0x0075
+        | 0x007A | 0x007B | 0x007D | 0x0087 | 0x0089 | 0x0090 | 0x0095 | 0x0097 | 0x0099
+        | 0x009A | 0x00A6 | 0x00B1 | 0x00B4 | 0x01DF => 0,
 
         // =========================================================================
         // File I/O & Object Manager (37)
@@ -392,6 +487,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // NtCreateFile / NtOpenFile(handle_ptr, access, obj_attr_ptr, io_status_ptr, ...)
             let path = read_object_attr_path(mem, a2);
             if let Some((disc_path, is_dir, size)) = rt.vfs.stat(&path) {
+                rt.record_file_open(path.clone(), true);
                 let dir_entries = if is_dir {
                     rt.vfs.list_dir(&path)
                 } else {
@@ -416,6 +512,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 }
                 u64::from(status::SUCCESS)
             } else {
+                rt.record_file_open(path, false);
                 u64::from(status::OBJECT_NAME_NOT_FOUND)
             }
         }
@@ -428,10 +525,21 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             if let Some(f_mtx) = rt.get_file(a0) {
                 let mut f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let offset = if off_ptr != 0 {
-                    mem.read_be_u64(off_ptr)
+                    let raw_off = mem.read_be_u64(off_ptr) as i64;
+                    if raw_off < 0 {
+                        f.cursor
+                    } else {
+                        raw_off as u64
+                    }
                 } else {
                     f.cursor
                 };
+                if rt.is_tracing() {
+                    eprintln!(
+                        "[VFS] READ `{}` off=0x{offset:X} len=0x{len:X} -> buf=0x{buf_addr:08X} (file_size=0x{:X})",
+                        f.guest_path, f.size
+                    );
+                }
                 if offset >= f.size {
                     if io_status != 0 {
                         mem.write_be_u32(io_status, status::END_OF_FILE);
@@ -463,16 +571,19 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         0x00E7 => {
-            // NtQueryFullAttributesFile(obj_attr_ptr, info_ptr)
+            // NtQueryFullAttributesFile(obj_attr_ptr, info_ptr) -> FILE_NETWORK_OPEN_INFORMATION (0x38 bytes)
             let path = read_object_attr_path(mem, a0);
             if let Some((_, is_dir, size)) = rt.vfs.stat(&path) {
+                rt.record_file_open(format!("stat:{path}"), true);
                 if a1 != 0 {
-                    mem.write_be_u64(a1 + 32, size); // allocation_size
-                    mem.write_be_u64(a1 + 40, size); // end_of_file
-                    mem.write_be_u32(a1 + 48, if is_dir { 0x10 } else { 0x01 });
+                    let _ = mem.write_bytes(a1, &[0u8; 0x38]);
+                    mem.write_be_u64(a1 + 0x20, size); // AllocationSize
+                    mem.write_be_u64(a1 + 0x28, size); // EndOfFile
+                    mem.write_be_u32(a1 + 0x30, if is_dir { 0x10 } else { 0x80 }); // FileAttributes
                 }
                 u64::from(status::SUCCESS)
             } else {
+                rt.record_file_open(format!("stat:{path}"), false);
                 u64::from(status::OBJECT_NAME_NOT_FOUND)
             }
         }
@@ -480,21 +591,52 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // NtQueryInformationFile(handle, io_status, info_ptr, length, info_class)
             if let Some(f_mtx) = rt.get_file(a0) {
                 let f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if a2 != 0 {
+                let mut written = 0u32;
+                if a2 != 0 && a3 > 0 {
+                    let clear_len = (a3 as usize).min(4096);
+                    let _ = mem.write_bytes(a2, &vec![0u8; clear_len]);
                     match a4 {
+                        4 => {
+                            // FileBasicInformation (0x28 bytes)
+                            if a3 >= 0x28 {
+                                mem.write_be_u32(a2 + 0x20, if f.is_dir { 0x10 } else { 0x80 });
+                                written = 0x28;
+                            }
+                        }
                         5 => {
-                            // FileStandardInformation
-                            mem.write_be_u64(a2, f.size);
-                            mem.write_be_u64(a2 + 8, f.size);
-                            mem.write_be_u32(a2 + 16, 1);
-                            mem.write_u8(a2 + 21, u8::from(f.is_dir));
+                            // FileStandardInformation (0x18 bytes)
+                            if a3 >= 0x18 {
+                                mem.write_be_u64(a2, f.size);
+                                mem.write_be_u64(a2 + 8, f.size);
+                                mem.write_be_u32(a2 + 16, 1);
+                                mem.write_u8(a2 + 21, u8::from(f.is_dir));
+                                written = 0x18;
+                            }
                         }
                         14 => {
-                            // FilePositionInformation
-                            mem.write_be_u64(a2, f.cursor);
+                            // FilePositionInformation (8 bytes)
+                            if a3 >= 8 {
+                                mem.write_be_u64(a2, f.cursor);
+                                written = 8;
+                            }
                         }
-                        _ => {}
+                        34 => {
+                            // FileNetworkOpenInformation (0x38 bytes)
+                            if a3 >= 0x38 {
+                                mem.write_be_u64(a2 + 0x20, f.size);
+                                mem.write_be_u64(a2 + 0x28, f.size);
+                                mem.write_be_u32(a2 + 0x30, if f.is_dir { 0x10 } else { 0x80 });
+                                written = 0x38;
+                            }
+                        }
+                        _ => {
+                            written = a3.min(0x38);
+                        }
                     }
+                }
+                if a1 != 0 {
+                    mem.write_be_u32(a1, status::SUCCESS);
+                    mem.write_be_u32(a1 + 4, written);
                 }
                 u64::from(status::SUCCESS)
             } else {
@@ -707,8 +849,13 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x01B1 | 0x01B4 | 0x01B9 | 0x01BA | 0x01C2 | 0x01C5 | 0x01C7 | 0x01D3 | 0x01D4 | 0x01D5
-        | 0x01D9 | 0x01DC | 0x0269 | 0x026A => 0,
+        0x01D3 => {
+            // VdSetGraphicsInterruptCallback(callback_addr, user_data)
+            rt.set_gfx_interrupt_callback(a0, a1);
+            0
+        }
+        0x01B1 | 0x01B4 | 0x01B9 | 0x01BA | 0x01C2 | 0x01C5 | 0x01C7 | 0x01D4 | 0x01D5 | 0x01D9
+        | 0x01DC | 0x0269 | 0x026A => 0,
 
         // =========================================================================
         // Audio / XMA2 (11)

@@ -196,6 +196,9 @@ pub fn translate_function<M: Module>(
     }
 
     if !terminated {
+        if emitter.known_funcs.contains_key(&func.end) {
+            emitter.emit_call_target(func.end);
+        }
         emitter.builder.ins().return_(&[]);
     }
 
@@ -375,9 +378,12 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         self.store_cr(updated);
     }
 
+    /// Updates CR0 using Xbox 360 32-bit computation mode (`MSR.SF = 0`):
+    /// truncates `res` to `i32` and compares signed against `0`.
     fn update_cr0(&mut self, res: Value) {
-        let zero = self.builder.ins().iconst(types::I64, 0);
-        self.emit_cr_compare_signed(0, res, zero);
+        let res32 = self.builder.ins().ireduce(types::I32, res);
+        let zero32 = self.builder.ins().iconst(types::I32, 0);
+        self.emit_cr_compare_signed(0, res32, zero32);
     }
 
     fn emit_cr_compare_signed(&mut self, crfd: u8, a: Value, b: Value) {
@@ -643,6 +649,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     self.builder.ins().return_(&[]);
                     if fall_blk.is_none() {
                         self.builder.switch_to_block(cont_blk);
+                        if self.known_funcs.contains_key(&next_pc) {
+                            self.emit_call_target(next_pc);
+                        }
                         self.builder.ins().return_(&[]);
                     }
                     true
@@ -690,6 +699,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.builder.ins().return_(&[]);
                 if !self.pc_to_block.contains_key(&next_pc) {
                     self.builder.switch_to_block(fall_blk);
+                    if self.known_funcs.contains_key(&next_pc) {
+                        self.emit_call_target(next_pc);
+                    }
                     self.builder.ins().return_(&[]);
                 }
                 true
@@ -783,6 +795,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.builder.ins().return_(&[]);
                 if !self.pc_to_block.contains_key(&next_pc) {
                     self.builder.switch_to_block(fall_blk);
+                    if self.known_funcs.contains_key(&next_pc) {
+                        self.emit_call_target(next_pc);
+                    }
                     self.builder.ins().return_(&[]);
                 }
                 true
@@ -811,11 +826,11 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             Opcode::Addic | Opcode::AddicDot => {
                 self.stats.native_insns += 1;
                 let a = self.load_gpr(insn.ra());
-                let b = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, i64::from(insn.simm()));
-                let (res, carry) = self.builder.ins().uadd_overflow(a, b);
+                let imm = i64::from(insn.simm());
+                let res = self.builder.ins().iadd_imm_s(a, imm);
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().iconst(types::I32, imm);
+                let (_, carry) = self.builder.ins().uadd_overflow(a32, b32);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);
                 if insn.opcode == Opcode::AddicDot {
@@ -826,14 +841,15 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             Opcode::Subfic => {
                 self.stats.native_insns += 1;
                 let a = self.load_gpr(insn.ra());
-                let na = self.builder.ins().bnot(a);
-                let b = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, i64::from(insn.simm()));
-                let one = self.builder.ins().iconst(types::I64, 1);
-                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
-                let (res, c2) = self.builder.ins().uadd_overflow(s1, one);
+                let imm = i64::from(insn.simm());
+                let b = self.builder.ins().iconst(types::I64, imm);
+                let res = self.builder.ins().isub(b, a);
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let na32 = self.builder.ins().bnot(a32);
+                let b32 = self.builder.ins().iconst(types::I32, imm);
+                let one32 = self.builder.ins().iconst(types::I32, 1);
+                let (s1, c1) = self.builder.ins().uadd_overflow(na32, b32);
+                let (_, c2) = self.builder.ins().uadd_overflow(s1, one32);
                 let carry = self.builder.ins().bor(c1, c2);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);
@@ -982,7 +998,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.stats.native_insns += 1;
                 let a = self.load_gpr(insn.ra());
                 let b = self.load_gpr(insn.rb());
-                let (res, carry) = self.builder.ins().uadd_overflow(a, b);
+                let res = self.builder.ins().iadd(a, b);
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let (_, carry) = self.builder.ins().uadd_overflow(a32, b32);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);
                 if insn.rc() {
@@ -999,8 +1018,13 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     _ => self.builder.ins().iconst(types::I64, -1),
                 };
                 let c = self.xer_ca_u64();
-                let (s1, c1) = self.builder.ins().uadd_overflow(a, b);
-                let (res, c2) = self.builder.ins().uadd_overflow(s1, c);
+                let s64 = self.builder.ins().iadd(a, b);
+                let res = self.builder.ins().iadd(s64, c);
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let c32 = self.builder.ins().ireduce(types::I32, c);
+                let (s1, c1) = self.builder.ins().uadd_overflow(a32, b32);
+                let (_, c2) = self.builder.ins().uadd_overflow(s1, c32);
                 let carry = self.builder.ins().bor(c1, c2);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);
@@ -1023,11 +1047,14 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             Opcode::Subfc if !insn.oe() => {
                 self.stats.native_insns += 1;
                 let a = self.load_gpr(insn.ra());
-                let na = self.builder.ins().bnot(a);
                 let b = self.load_gpr(insn.rb());
-                let one = self.builder.ins().iconst(types::I64, 1);
-                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
-                let (res, c2) = self.builder.ins().uadd_overflow(s1, one);
+                let res = self.builder.ins().isub(b, a);
+                let a32 = self.builder.ins().ireduce(types::I32, a);
+                let na32 = self.builder.ins().bnot(a32);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let one32 = self.builder.ins().iconst(types::I32, 1);
+                let (s1, c1) = self.builder.ins().uadd_overflow(na32, b32);
+                let (_, c2) = self.builder.ins().uadd_overflow(s1, one32);
                 let carry = self.builder.ins().bor(c1, c2);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);
@@ -1046,8 +1073,13 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     _ => self.builder.ins().iconst(types::I64, -1),
                 };
                 let c = self.xer_ca_u64();
-                let (s1, c1) = self.builder.ins().uadd_overflow(na, b);
-                let (res, c2) = self.builder.ins().uadd_overflow(s1, c);
+                let s64 = self.builder.ins().iadd(na, b);
+                let res = self.builder.ins().iadd(s64, c);
+                let na32 = self.builder.ins().ireduce(types::I32, na);
+                let b32 = self.builder.ins().ireduce(types::I32, b);
+                let c32 = self.builder.ins().ireduce(types::I32, c);
+                let (s1, c1) = self.builder.ins().uadd_overflow(na32, b32);
+                let (_, c2) = self.builder.ins().uadd_overflow(s1, c32);
                 let carry = self.builder.ins().bor(c1, c2);
                 self.store_gpr(insn.rt(), res);
                 self.set_xer_ca(carry);

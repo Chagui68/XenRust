@@ -185,17 +185,29 @@ impl KernelMutant {
         if timeout == Some(Duration::ZERO) {
             return status::TIMEOUT;
         }
-        let dur = timeout.unwrap_or(Duration::from_millis(50));
-        let (mut guard, _) = self
-            .cv
-            .wait_timeout_while(s, dur, |st| st.1 > 0 && st.0 != tid)
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.1 == 0 || guard.0 == tid {
-            guard.0 = tid;
-            guard.1 += 1;
-            status::SUCCESS
-        } else {
-            status::TIMEOUT
+        match timeout {
+            Some(dur) => {
+                let (mut guard, _) = self
+                    .cv
+                    .wait_timeout_while(s, dur, |st| st.1 > 0 && st.0 != tid)
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.1 == 0 || guard.0 == tid {
+                    guard.0 = tid;
+                    guard.1 += 1;
+                    status::SUCCESS
+                } else {
+                    status::TIMEOUT
+                }
+            }
+            None => {
+                let mut guard = self
+                    .cv
+                    .wait_while(s, |st| st.1 > 0 && st.0 != tid)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.0 = tid;
+                guard.1 += 1;
+                status::SUCCESS
+            }
         }
     }
 
@@ -214,7 +226,7 @@ impl KernelMutant {
 }
 
 /// Metadata for a guest thread (`X_KPCR` + `X_KTHREAD` + stack + TLS).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KernelThread {
     pub thread_id: u32,
     pub pcr_addr: u32,
@@ -223,12 +235,28 @@ pub struct KernelThread {
     pub stack_base: u32,
     pub tls_static_addr: u32,
     pub tls_dynamic_addr: u32,
+    pub xapi_startup: u32,
     pub start_addr: u32,
     pub start_param: u32,
     pub suspended: bool,
+    pub started: bool,
     pub terminated: bool,
     pub priority: i32,
     pub affinity: u32,
+    pub exit_event: Arc<KernelEvent>,
+}
+
+impl std::fmt::Debug for KernelThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelThread")
+            .field("thread_id", &self.thread_id)
+            .field("start_addr", &format_args!("0x{:08X}", self.start_addr))
+            .field("xapi_startup", &format_args!("0x{:08X}", self.xapi_startup))
+            .field("suspended", &self.suspended)
+            .field("started", &self.started)
+            .field("terminated", &self.terminated)
+            .finish()
+    }
 }
 
 /// Open file handle backed by VFS/ISO or virtual directory listing.
@@ -300,11 +328,13 @@ impl HandleTable {
 
 /// Allocates and initializes `X_KPCR` (`r13`), `X_KPRCB`, `X_KTHREAD`, static/dynamic TLS,
 /// and guest stack matching Xenia's exact field offsets.
+#[allow(clippy::too_many_arguments)]
 pub fn setup_guest_thread(
     mem: &GuestMemory,
     thread_id: u32,
     stack_size: u32,
     tls_info: Option<TlsInfo>,
+    xapi_startup: u32,
     start_addr: u32,
     start_param: u32,
     suspended: bool,
@@ -359,20 +389,30 @@ pub fn setup_guest_thread(
         stack_base,
         tls_static_addr,
         tls_dynamic_addr,
+        xapi_startup,
         start_addr,
         start_param,
         suspended,
+        started: false,
         terminated: false,
         priority: 0,
         affinity: 0x3F,
+        exit_event: Arc::new(KernelEvent::new(true, false)),
     })
 }
 
-/// Initializes a `CpuContext` for running `thread` starting at `thread.start_addr`.
+/// Initializes a `CpuContext` for running `thread` starting at `xapi_startup` (if non-zero)
+/// or directly at `thread.start_addr`.
 pub fn init_thread_context(ctx: &mut CpuContext, thread: &KernelThread) {
     ctx.r[1] = u64::from(thread.stack_base - 0x100);
-    ctx.r[3] = u64::from(thread.start_param);
+    if thread.xapi_startup != 0 {
+        ctx.r[3] = u64::from(thread.start_addr);
+        ctx.r[4] = u64::from(thread.start_param);
+        ctx.pc = thread.xapi_startup;
+    } else {
+        ctx.r[3] = u64::from(thread.start_param);
+        ctx.pc = thread.start_addr;
+    }
     ctx.r[13] = u64::from(thread.pcr_addr);
-    ctx.pc = thread.start_addr;
     ctx.lr = 0xFFFF_FFF0;
 }

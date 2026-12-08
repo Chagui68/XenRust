@@ -21,11 +21,11 @@ en lugar del sensor Kinect.
 | `crates/ppc` | Decodificador completo Xenon PowerPC (enteros, FPU, AltiVec, VMX128), análisis `.pdata`/switch y localizador NUI/ST |
 | `crates/cpu` | `CpuContext` C-ABI, espacio reservado de 4 GiB big-endian (`VirtualAlloc`) e intérprete de referencia |
 | `crates/recomp` | Recompilador estático PowerPC -> x86-64 COFF `.obj` con Cranelift y tabla `XENRUST_FUNC_TABLE` |
-| `crates/gpu` | Procesador de comandos PM4, traductor de microcódigo Xenos -> WGSL, EDRAM 10 MiB y backend `wgpu` |
+| `crates/gpu` | Procesador de comandos PM4, traductor de microcódigo Xenos -> WGSL, EDRAM 10 MiB, backend `wgpu` y `SurfacePresenter` |
 | `crates/audio` | Driver XAudio2 sobre `cpal` (WASAPI), gestor de contextos XMA2 y pipeline de video Bink/WMV -> RGBA8 |
 | `crates/input` | XInput nativo de Windows + respaldo de teclado serializado big-endian |
-| `crates/kernel` | Kernel (`xboxkrnl.exe`, 207 ordinals), XAM (`xam.xex`, 181 ordinals), PCR/TLS, VFS sobre ISO/IPK y puente Kinect |
-| `crates/runner` | Binario `xenrust`: `analyze`, `recompile` y `boot` |
+| `crates/kernel` | Kernel (`xboxkrnl.exe`, 207 ordinals), XAM (`xam.xex`, 181 ordinals), hilos nativos OS, PCR/TLS, VFS ISO/IPK y puente Kinect |
+| `crates/runner` | Binario `xenrust`: `analyze`, `recompile`, `link`, `run [--window] [--webcam]`, `boot` y `disasm` |
 
 ## Uso
 
@@ -38,8 +38,14 @@ cargo run --release -p xenrust-runner -- analyze
 # Recompilar todas las funciones PowerPC a un archivo objeto x86-64 en generated/ (fuera de git)
 cargo run --release -p xenrust-runner -- recompile --fast --out generated/jd2015.obj
 
-# Arrancar el juego en el runtime nativo con VFS ISO, wgpu y Kinect nativo
-cargo run --release -p xenrust-runner -- boot --steps 1000000 --webcam
+# Enlazar el objeto recompilado con el runtime Rust a un ejecutable nativo Windows x64
+cargo run --release -p xenrust-runner -- link generated/jd2015.obj --out generated/jd2015_native.exe
+
+# Ejecutar el ejecutable nativo x86-64 en ventana wgpu 1280x720 con Kinect nativo por webcam
+.\generated\jd2015_native.exe run --window --webcam
+
+# O ejecutar una verificación headless cronometrada con resumen de kernel/VFS/GPU/hilos
+.\generated\jd2015_native.exe run --timeout-secs 12
 
 # Probar el Kinect nativo con visor en vivo
 cargo run --release -p xenrust-kinect --bin kinect-view

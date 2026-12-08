@@ -275,7 +275,8 @@ pub fn step_instruction(
         Opcode::Addic | Opcode::AddicDot => {
             let a = ctx.r[usize::from(insn.ra())];
             let b = insn.simm() as i64 as u64;
-            let (res, carry) = a.overflowing_add(b);
+            let res = a.wrapping_add(b);
+            let (_, carry) = (a as u32).overflowing_add(b as u32);
             ctx.r[usize::from(insn.rt())] = res;
             ctx.set_xer_ca(carry);
             if insn.opcode == Opcode::AddicDot {
@@ -285,10 +286,11 @@ pub fn step_instruction(
         Opcode::Subfic => {
             let a = ctx.r[usize::from(insn.ra())];
             let b = insn.simm() as i64 as u64;
-            let (res, carry) = (!a).overflowing_add(b);
-            let (res, carry2) = res.overflowing_add(1);
+            let res = (!a).wrapping_add(b).wrapping_add(1);
+            let (s1, c1) = (!(a as u32)).overflowing_add(b as u32);
+            let (_, c2) = s1.overflowing_add(1);
             ctx.r[usize::from(insn.rt())] = res;
-            ctx.set_xer_ca(carry || carry2);
+            ctx.set_xer_ca(c1 || c2);
         }
         Opcode::Mulli => {
             let a = ctx.r[usize::from(insn.ra())] as i64;
@@ -372,11 +374,12 @@ pub fn step_instruction(
         Opcode::Addc => {
             let a = ctx.r[usize::from(insn.ra())];
             let b = ctx.r[usize::from(insn.rb())];
-            let (res, carry) = a.overflowing_add(b);
+            let res = a.wrapping_add(b);
+            let (_, carry) = (a as u32).overflowing_add(b as u32);
             ctx.r[usize::from(insn.rt())] = res;
             ctx.set_xer_ca(carry);
             if insn.oe() {
-                ctx.set_xer_ov((a as i64).overflowing_add(b as i64).1);
+                ctx.set_xer_ov((a as i32).overflowing_add(b as i32).1);
             }
             if insn.rc() {
                 ctx.update_cr0(res);
@@ -390,8 +393,9 @@ pub fn step_instruction(
                 _ => u64::MAX,
             };
             let c = u64::from(ctx.xer_ca());
-            let (s1, c1) = a.overflowing_add(b);
-            let (res, c2) = s1.overflowing_add(c);
+            let res = a.wrapping_add(b).wrapping_add(c);
+            let (s1, c1) = (a as u32).overflowing_add(b as u32);
+            let (_, c2) = s1.overflowing_add(c as u32);
             ctx.r[usize::from(insn.rt())] = res;
             ctx.set_xer_ca(c1 || c2);
             if insn.rc() {
@@ -413,8 +417,9 @@ pub fn step_instruction(
         Opcode::Subfc => {
             let a = ctx.r[usize::from(insn.ra())];
             let b = ctx.r[usize::from(insn.rb())];
-            let (s1, c1) = (!a).overflowing_add(b);
-            let (res, c2) = s1.overflowing_add(1);
+            let res = (!a).wrapping_add(b).wrapping_add(1);
+            let (s1, c1) = (!(a as u32)).overflowing_add(b as u32);
+            let (_, c2) = s1.overflowing_add(1);
             ctx.r[usize::from(insn.rt())] = res;
             ctx.set_xer_ca(c1 || c2);
             if insn.rc() {
@@ -429,8 +434,9 @@ pub fn step_instruction(
                 _ => u64::MAX,
             };
             let c = u64::from(ctx.xer_ca());
-            let (s1, c1) = a.overflowing_add(b);
-            let (res, c2) = s1.overflowing_add(c);
+            let res = a.wrapping_add(b).wrapping_add(c);
+            let (s1, c1) = (a as u32).overflowing_add(b as u32);
+            let (_, c2) = s1.overflowing_add(c as u32);
             ctx.r[usize::from(insn.rt())] = res;
             ctx.set_xer_ca(c1 || c2);
             if insn.rc() {
@@ -858,16 +864,16 @@ pub fn step_instruction(
             ctx.r[usize::from(insn.rt())] = mem.read_le_u64(ea);
         }
         Opcode::Lwarx => {
-            let ea = ea_x(ctx, insn);
-            let v = u64::from(mem.read_be_u32(ea));
+            let ea = ea_x(ctx, insn) & !3;
+            let v = u64::from(mem.atomic_load_be_u32(ea));
             ctx.r[usize::from(insn.rt())] = v;
             ctx.reserve_addr = u64::from(ea);
             ctx.reserve_val = v;
             ctx.reserve_valid = 1;
         }
         Opcode::Ldarx => {
-            let ea = ea_x(ctx, insn);
-            let v = mem.read_be_u64(ea);
+            let ea = ea_x(ctx, insn) & !7;
+            let v = mem.atomic_load_be_u64(ea);
             ctx.r[usize::from(insn.rt())] = v;
             ctx.reserve_addr = u64::from(ea);
             ctx.reserve_val = v;
@@ -947,13 +953,14 @@ pub fn step_instruction(
             mem.write_le_u64(ea, ctx.r[usize::from(insn.rt())]);
         }
         Opcode::StwcxDot => {
-            let ea = ea_x(ctx, insn);
+            let ea = ea_x(ctx, insn) & !3;
             let success = ctx.reserve_valid != 0
                 && ctx.reserve_addr == u64::from(ea)
-                && u64::from(mem.read_be_u32(ea)) == ctx.reserve_val;
-            if success {
-                mem.write_be_u32(ea, ctx.r[usize::from(insn.rt())] as u32);
-            }
+                && mem.atomic_cas_be_u32(
+                    ea,
+                    ctx.reserve_val as u32,
+                    ctx.r[usize::from(insn.rt())] as u32,
+                );
             ctx.reserve_valid = 0;
             let mut cr0 = if success { 0b0010 } else { 0 };
             if ctx.xer_so() {
@@ -962,13 +969,10 @@ pub fn step_instruction(
             ctx.set_cr_field(0, cr0);
         }
         Opcode::StdcxDot => {
-            let ea = ea_x(ctx, insn);
+            let ea = ea_x(ctx, insn) & !7;
             let success = ctx.reserve_valid != 0
                 && ctx.reserve_addr == u64::from(ea)
-                && mem.read_be_u64(ea) == ctx.reserve_val;
-            if success {
-                mem.write_be_u64(ea, ctx.r[usize::from(insn.rt())]);
-            }
+                && mem.atomic_cas_be_u64(ea, ctx.reserve_val, ctx.r[usize::from(insn.rt())]);
             ctx.reserve_valid = 0;
             let mut cr0 = if success { 0b0010 } else { 0 };
             if ctx.xer_so() {

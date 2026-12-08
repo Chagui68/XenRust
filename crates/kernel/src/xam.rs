@@ -233,17 +233,22 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x024E | 0x0231 | 0x025C | 0x025D | 0x02EE => {
+        0x0231 | 0x024E | 0x025C | 0x025D | 0x02EE => {
             // Create enumerator handle -> returns valid handle; XamEnumerate yields 0 items
             let h = rt.insert_object(KernelObject::Enumerator(Arc::new(Mutex::new(0))));
-            // Handle out-ptr varies by call; write when non-zero in last arg
-            let out_ptr = if ordinal == 0x024E {
-                ctx.r[8] as u32
-            } else {
-                ctx.r[7] as u32
+            let (buf_size_ptr, handle_ptr) = match ordinal {
+                0x0231 => (ctx.r[7] as u32, ctx.r[8] as u32), // XamProfileCreateEnumerator
+                0x024E => (0u32, ctx.r[10] as u32),           // XamCreateEnumeratorHandle
+                0x025C => (ctx.r[8] as u32, ctx.r[9] as u32), // XamContentCreateEnumerator
+                0x025D => (ctx.r[6] as u32, ctx.r[7] as u32), // XamContentCreateDeviceEnumerator
+                0x02EE => (ctx.r[9] as u32, ctx.r[10] as u32), // XamUserCreateAchievementEnumerator
+                _ => (0, 0),
             };
-            if out_ptr != 0 {
-                mem.write_be_u32(out_ptr, h);
+            if buf_size_ptr >= 0x1000 && mem.is_committed(buf_size_ptr) {
+                mem.write_be_u32(buf_size_ptr, 0x1000);
+            }
+            if handle_ptr >= 0x1000 && mem.is_committed(handle_ptr) {
+                mem.write_be_u32(handle_ptr, h);
             }
             0
         }

@@ -227,6 +227,156 @@ mod tests {
         });
     }
 
+    #[test]
+    fn xbox360_strlen_nor_dot_uses_32bit_cr0() {
+        // Exact Xbox 360 XDK CRT `strlen` machine code (`0x82C8A640..0x82C8A6B8`).
+        // Relies on Xbox 360 32-bit CR0 (`MSR.SF = 0`) so `nor. r8, r8, r8` on `0x0000_0000_FFFF_FFFF`
+        // produces `0xFFFF_FFFF_0000_0000` with CR0.EQ = 1 (low 32 bits == 0).
+        let strlen_words: &[u32] = &[
+            0x8883_0000, // lbz r4, 0(r3)
+            0x38E3_0001, // addi r7, r3, 1
+            0x2C84_0000, // cmpwi cr1, r4, 0
+            0x70E8_0003, // andi. r8, r7, 3
+            0x3860_0000, // li r3, 0
+            0x4D86_0020, // beqlr cr1
+            0x4182_0020, // beq +0x20 (aligned word loop)
+            0x8887_0000, // lbz r4, 0(r7)
+            0x38E7_0001, // addi r7, r7, 1
+            0x2C84_0000, // cmpwi cr1, r4, 0
+            0x70E8_0003, // andi. r8, r7, 3
+            0x3863_0001, // addi r3, r3, 1
+            0x4D86_0020, // beqlr cr1
+            0x4082_FFE8, // bne -0x18
+            0x8087_0000, // lwz r4, 0(r7)
+            0x3CC0_7F7F, // lis r6, 0x7F7F
+            0x60C6_7F7F, // ori r6, r6, 0x7F7F
+            0x3863_0001, // addi r3, r3, 1
+            0x7C88_3038, // and r8, r4, r6
+            0x7C84_3378, // or r4, r4, r6
+            0x7D08_3214, // add r8, r8, r6
+            0x7D08_2378, // or r8, r8, r4
+            0x7D08_40F9, // nor. r8, r8, r8
+            0x4082_0010, // bne +0x10 (found zero byte)
+            0x8487_0004, // lwzu r4, 4(r7)
+            0x3863_0004, // addi r3, r3, 4
+            0x4BFF_FFE0, // b -0x20
+            0x7D04_0034, // cntlzw r4, r8
+            0x5484_E8FE, // srwi r4, r4, 3
+            0x7C63_2214, // add r3, r3, r4
+            0x4E80_0020, // blr
+        ];
+        assert_matches_interpreter(strlen_words, |ctx, mem| {
+            let s_addr = 0x8201_0004u32;
+            mem.write_bytes(s_addr, b"Warning Event\0").unwrap();
+            ctx.r[3] = u64::from(s_addr);
+        });
+        // Also assert exact return value == 13 in interpreter directly.
+        let mem = GuestMemory::new().unwrap();
+        let code_addr = 0x8200_0000u32;
+        let mut bytes = Vec::new();
+        for &w in strlen_words {
+            bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        mem.write_bytes(code_addr, &bytes).unwrap();
+        mem.write_bytes(0x8201_0004, b"Warning Event\0").unwrap();
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        ctx.r[3] = 0x8201_0004;
+        ctx.lr = 0xFFFF_FFF0;
+        let mut hooks = NoopHooks::default();
+        let _ = run_until(&mut ctx, &mem, &mut hooks, code_addr, 0xFFFF_FFF0, 1000);
+        assert_eq!(ctx.r[3], 13);
+    }
+
+    #[test]
+    fn fallthrough_between_adjacent_helper_functions_matches_interpreter() {
+        // Simulates adjacent __savegprlr_30 (0x8200_1000) falling through into __savegprlr_31 (0x8200_1004).
+        let fn_a_addr = 0x8200_1000u32;
+        let fn_b_addr = 0x8200_1004u32;
+        let insn_a = 0x3863_000A_u32; // addi r3, r3, 10 (no terminator -> falls through to fn_b)
+        let insn_b0 = 0x3863_0014_u32; // addi r3, r3, 20
+        let insn_b1 = 0x4E80_0020_u32; // blr
+
+        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
+        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
+        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
+        jb.symbol("xenrust_call_import", test_call_import as *const u8);
+        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
+        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
+        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
+        jb.symbol("xenrust_timebase", test_timebase as *const u8);
+        let mut module = JITModule::new(jb);
+        let call_conv = module.isa().default_call_conv();
+        let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
+
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let fid_a = module
+            .declare_function("sub_82001000", Linkage::Export, &sig)
+            .unwrap();
+        let fid_b = module
+            .declare_function("sub_82001004", Linkage::Export, &sig)
+            .unwrap();
+        let mut known = BTreeMap::new();
+        known.insert(fn_a_addr, fid_a);
+        known.insert(fn_b_addr, fid_b);
+
+        let info_a = FunctionInfo {
+            start: fn_a_addr,
+            end: fn_b_addr,
+            from_pdata: false,
+            is_import_thunk: false,
+            direct_calls: vec![],
+            switch_tables: vec![],
+        };
+        let info_b = FunctionInfo {
+            start: fn_b_addr,
+            end: fn_b_addr + 8,
+            from_pdata: false,
+            is_import_thunk: false,
+            direct_calls: vec![],
+            switch_tables: vec![],
+        };
+
+        let mut ctx_ir = Context::new();
+        let mut fb_ctx = FunctionBuilderContext::new();
+
+        ctx_ir.func.signature = sig.clone();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx_ir.func, &mut fb_ctx);
+            translate_function(
+                &mut module,
+                &mut b,
+                &info_a,
+                &insn_a.to_be_bytes(),
+                &known,
+                helpers,
+            );
+            b.finalize(module.target_config());
+        }
+        module.define_function(fid_a, &mut ctx_ir).unwrap();
+
+        ctx_ir.clear();
+        ctx_ir.func.signature = sig;
+        {
+            let mut b = FunctionBuilder::new(&mut ctx_ir.func, &mut fb_ctx);
+            let mut code_b = Vec::new();
+            code_b.extend_from_slice(&insn_b0.to_be_bytes());
+            code_b.extend_from_slice(&insn_b1.to_be_bytes());
+            translate_function(&mut module, &mut b, &info_b, &code_b, &known, helpers);
+            b.finalize(module.target_config());
+        }
+        module.define_function(fid_b, &mut ctx_ir).unwrap();
+        module.finalize_definitions().unwrap();
+
+        let fn_ptr: unsafe extern "C" fn(*mut CpuContext) =
+            unsafe { std::mem::transmute(module.get_finalized_function(fid_a)) };
+        let mem = GuestMemory::new().unwrap();
+        let mut cpu = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        cpu.r[3] = 5;
+        unsafe { fn_ptr(&mut cpu) };
+        assert_eq!(cpu.r[3], 35);
+    }
+
     fn jd2015_xex_path() -> Option<PathBuf> {
         if let Ok(p) = std::env::var("XENRUST_XEX") {
             let pb = PathBuf::from(p);

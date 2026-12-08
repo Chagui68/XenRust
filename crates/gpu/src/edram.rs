@@ -93,6 +93,30 @@ impl Edram {
         }
     }
 
+    /// Resolves a rectangular RGBA8 region from circular EDRAM tiles directly into host RGBA8 bytes.
+    pub fn resolve_rgba8(&self, tile_base: usize, width: u32, height: u32) -> Vec<u8> {
+        let w = width as usize;
+        let h = height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let pitch_tiles = w.div_ceil(EDRAM_TILE_WIDTH).max(1);
+        for y in 0..h {
+            let ty = y / EDRAM_TILE_HEIGHT;
+            let py = y % EDRAM_TILE_HEIGHT;
+            for x in 0..w {
+                let tx = x / EDRAM_TILE_WIDTH;
+                let px = x % EDRAM_TILE_WIDTH;
+                let tile_idx = (tile_base + ty * pitch_tiles + tx) % EDRAM_TILE_COUNT;
+                let src = tile_idx * EDRAM_TILE_BYTES + (py * EDRAM_TILE_WIDTH + px) * 4;
+                let dst = (y * w + x) * 4;
+                rgba[dst] = self.memory[src + 1];
+                rgba[dst + 1] = self.memory[src + 2];
+                rgba[dst + 2] = self.memory[src + 3];
+                rgba[dst + 3] = 0xFF;
+            }
+        }
+        rgba
+    }
+
     /// Reads a linear or tiled `A8R8G8B8` frontbuffer from guest RAM into RGBA8 bytes for `wgpu`.
     pub fn read_frontbuffer_rgba8(
         mem: &GuestMemory,

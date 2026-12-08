@@ -1,23 +1,177 @@
 //! XenRust native Xbox 360 static port toolchain and runtime launcher.
 //!
 //! Commands:
-//! - `xenrust analyze <xex-or-iso>`: inspects XEX2, ISO, PPC decode rate, and NUI/ST hooks.
-//! - `xenrust recompile <xex-or-iso>`: recompiles all PPC functions into `/generated/*.obj`.
-//! - `xenrust boot <xex-or-iso>`: loads the game into the 4 GiB runtime with ISO VFS, wgpu GPU,
-//!   XAudio2/XMA2, XInput, and native Kinect, and boots the guest entry point.
+//! - `xenrust analyze [xex-or-iso]`: inspects XEX2, ISO, PPC decode rate, and NUI/ST hooks.
+//! - `xenrust recompile [xex-or-iso] [--fast] [--out generated/jd2015.obj]`: recompiles all PPC
+//!   functions into a Windows x64 COFF `.obj`.
+//! - `xenrust link [obj-path] [--out generated/jd2015_native.exe]`: links the recompiled `.obj`
+//!   against the pure-Rust runtime to produce a standalone native Windows x64 game executable.
+//! - `xenrust run [xex-or-iso] [--window] [--webcam] [--trace] [--timeout-secs N]`: executes the
+//!   linked native x86-64 game (with optional live `winit`/`wgpu` 1280x720 window and webcam Kinect).
+//! - `xenrust boot [xex-or-iso] [--steps N] [--webcam] [--trace]`: runs the reference interpreter
+//!   boot verifier for step-by-step diagnostics.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use xenrust_cpu::{StepOutcome, step_instruction};
-use xenrust_gpu::WgpuBackend;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+use xenrust_cpu::{CpuContext, StepOutcome, step_instruction, xenrust_exec_fallback};
+use xenrust_gpu::{SurfacePresenter, WgpuBackend};
 use xenrust_iso::Xdvdfs;
-use xenrust_kernel::{RuntimeInterpreterHooks, XenRuntime, nui_hook};
+use xenrust_kernel::{
+    RuntimeInterpreterHooks, XenRuntime, init_thread_context, nui_hook, xenrust_call_hook,
+    xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32,
+    xenrust_timebase,
+};
 use xenrust_ppc::{analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
 use xenrust_xex::XexImage;
+
+/// Ensures the linker retains every C-ABI runtime symbol referenced by a statically linked `.obj`.
+#[inline(never)]
+fn anchor_runtime_symbols() {
+    let syms: [*const (); 7] = [
+        xenrust_exec_fallback as *const (),
+        xenrust_call_import as *const (),
+        xenrust_call_indirect as *const (),
+        xenrust_call_hook as *const (),
+        xenrust_mmio_read32 as *const (),
+        xenrust_mmio_write32 as *const (),
+        xenrust_timebase as *const (),
+    ];
+    let _ = std::hint::black_box(syms);
+}
+
+#[cfg(windows)]
+static GUEST_MEM_BASE_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static HOST_RIP_TABLE: std::sync::OnceLock<Vec<(usize, u32)>> = std::sync::OnceLock::new();
+#[cfg(windows)]
+thread_local! {
+    static THREAD_CPU_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn guest_fault_veh(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+    if !info.is_null() {
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.ExceptionCode as u32 == 0xC000_0005 && rec.NumberParameters >= 2 {
+            let is_write = rec.ExceptionInformation[0];
+            let fault_addr = rec.ExceptionInformation[1];
+            let rip = rec.ExceptionAddress as usize;
+            let fn_desc = HOST_RIP_TABLE
+                .get()
+                .and_then(|t| {
+                    let idx = t.partition_point(|&(addr, _)| addr <= rip);
+                    idx.checked_sub(1).map(|i| {
+                        let (base_rip, gaddr) = t[i];
+                        format!("sub_{gaddr:08X}+0x{:X}", rip.saturating_sub(base_rip))
+                    })
+                })
+                .unwrap_or_else(|| "unknown".into());
+            let base = GUEST_MEM_BASE_DIAG.load(Ordering::Relaxed);
+            let tname = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            if base != 0 && fault_addr >= base && fault_addr < base.saturating_add(0x1_0000_0000) {
+                let guest_va = (fault_addr - base) as u32;
+                eprintln!(
+                    "[GUEST FAULT] thread={tname} 0xC0000005 {} guest_va=0x{guest_va:08X} in {fn_desc} (host_rip=0x{rip:X})",
+                    if is_write != 0 { "WRITE" } else { "READ" },
+                );
+                let cptr = THREAD_CPU_CTX.with(|c| c.get());
+                if !cptr.is_null() {
+                    let c = unsafe { &*cptr };
+                    eprintln!(
+                        "  LR=0x{:08X} CTR=0x{:08X} SP=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} r7=0x{:X} r8=0x{:X} r9=0x{:X} r10=0x{:X} r11=0x{:X} r28=0x{:X} r29=0x{:X} r30=0x{:X} r31=0x{:X}",
+                        c.lr as u32,
+                        c.ctr as u32,
+                        c.r[1] as u32,
+                        c.r[3],
+                        c.r[4],
+                        c.r[5],
+                        c.r[6],
+                        c.r[7],
+                        c.r[8],
+                        c.r[9],
+                        c.r[10],
+                        c.r[11],
+                        c.r[28],
+                        c.r[29],
+                        c.r[30],
+                        c.r[31]
+                    );
+                }
+            } else {
+                eprintln!(
+                    "[HOST FAULT] thread={tname} 0xC0000005 {} host_addr=0x{fault_addr:X} in {fn_desc} (host_rip=0x{rip:X})",
+                    if is_write != 0 { "WRITE" } else { "READ" },
+                );
+            }
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+#[cfg(windows)]
+fn install_fault_diagnostics(mem_base: *mut u8) {
+    GUEST_MEM_BASE_DIAG.store(mem_base as usize, Ordering::Relaxed);
+    #[cfg(xenrust_linked_game)]
+    {
+        // SAFETY: `XENRUST_FUNC_TABLE` is emitted statically by `xenrust-recomp`.
+        unsafe {
+            let count = std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_FUNC_COUNT)) as usize;
+            let ptr = std::ptr::addr_of!(XENRUST_FUNC_TABLE);
+            let slice = std::slice::from_raw_parts(ptr, count);
+            let mut by_rip: Vec<(usize, u32)> = slice
+                .iter()
+                .map(|e| (e.host_fn as usize, e.guest_addr))
+                .collect();
+            by_rip.sort_unstable_by_key(|&(rip, _)| rip);
+            let _ = HOST_RIP_TABLE.set(by_rip);
+        }
+    }
+    // SAFETY: `guest_fault_veh` only reads exception records and prints diagnostics.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
+            1,
+            Some(guest_fault_veh),
+        );
+    }
+}
+
+#[cfg(xenrust_linked_game)]
+unsafe extern "C" {
+    static XENRUST_FUNC_TABLE: xenrust_kernel::FuncTableEntry;
+    static XENRUST_FUNC_COUNT: u64;
+    static XENRUST_ENTRY_POINT: u32;
+}
+
+#[cfg(xenrust_linked_game)]
+fn register_linked_game_table(rt: &XenRuntime) -> (usize, u32) {
+    // SAFETY: Emitted by `xenrust-recomp` with exact `XENRUST_FUNC_COUNT` entries.
+    unsafe {
+        let count = std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_FUNC_COUNT)) as usize;
+        let entry = std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_ENTRY_POINT));
+        let ptr = std::ptr::addr_of!(XENRUST_FUNC_TABLE);
+        let slice = std::slice::from_raw_parts(ptr, count);
+        rt.register_function_table(slice);
+        (count, entry)
+    }
+}
 
 fn load_xex_from_arg(
     path: &Path,
@@ -49,6 +203,27 @@ fn default_game_path() -> PathBuf {
         return PathBuf::from(p);
     }
     PathBuf::from("../Native-port/Just Dance 2015/out/extracted/default.xex")
+}
+
+fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
+    if !enable_webcam {
+        return;
+    }
+    let models_dir = PathBuf::from("models");
+    let rt_cam = Arc::clone(rt);
+    match xenrust_kinect::Kinect::open(0, &models_dir) {
+        Ok(mut kinect) => {
+            println!("Native webcam Kinect active (ADR-003/ADR-007)");
+            std::thread::spawn(move || {
+                while let Ok(frame) = kinect.next_frame() {
+                    rt_cam.update_skeleton(frame.skeletons);
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("Webcam Kinect unavailable ({e}); continuing with empty skeleton frames");
+        }
+    }
 }
 
 fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -145,6 +320,345 @@ fn cmd_recompile(
     Ok(())
 }
 
+fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    if !obj_path.exists() {
+        return Err(format!("object file not found: {}", obj_path.display()).into());
+    }
+    let abs_obj = std::fs::canonicalize(obj_path)?;
+    let abs_str = abs_obj.to_string_lossy();
+    let clean_obj = abs_str.strip_prefix(r"\\?\").unwrap_or(&abs_str);
+
+    println!(
+        "Linking native Windows x64 executable from {} -> {} ...",
+        clean_obj,
+        out_exe.display()
+    );
+
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "xenrust-runner",
+            "--target-dir",
+            "target/linked",
+        ])
+        .env("XENRUST_LINK_OBJ", clean_obj)
+        .status()?;
+
+    if !status.success() {
+        return Err(format!("cargo link failed with exit status {status}").into());
+    }
+
+    let built = PathBuf::from("target/linked/release/xenrust.exe");
+    if let Some(parent) = out_exe.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&built, out_exe)?;
+    let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);
+    println!(
+        "Linked native executable {} ({:.2} MiB) in {:.2}s",
+        out_exe.display(),
+        size_mib,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Renders a dark neon-cyan diagnostic standby frame + live Kinect skeleton overlay before
+/// the first `PM4_XE_SWAP` arrives from the Xbox 360 title.
+fn render_standby_frame(rt: &XenRuntime, width: u32, height: u32, tick: u64) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let grad = ((y * 36) / h.max(1)) as u8;
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            rgba[off] = 10 + (grad / 3);
+            rgba[off + 1] = 14 + (grad / 2);
+            rgba[off + 2] = 28 + grad;
+            rgba[off + 3] = 255;
+        }
+    }
+    // Animated progress scan bar showing live guest runtime activity.
+    let bar_x = ((tick * 12) as usize) % w.max(1);
+    let bar_y0 = h.saturating_sub(24);
+    for y in bar_y0..h.saturating_sub(14) {
+        for dx in 0..140usize {
+            let x = (bar_x + dx) % w.max(1);
+            let off = (y * w + x) * 4;
+            rgba[off] = 0;
+            rgba[off + 1] = 220;
+            rgba[off + 2] = 255;
+            rgba[off + 3] = 255;
+        }
+    }
+    // Draw live tracked Kinect skeleton joints if the webcam is active.
+    let skel_frame = rt.latest_skeleton();
+    for skel in &skel_frame.skeletons {
+        if skel.state == 0 {
+            continue;
+        }
+        for joint in &skel.joints {
+            if joint[2] <= 0.1 {
+                continue;
+            }
+            let px = ((0.5 + (joint[0] / joint[2]) * 0.65) * w as f32) as isize;
+            let py = ((0.5 - (joint[1] / joint[2]) * 0.65) * h as f32) as isize;
+            for dy in -5..=5isize {
+                for dx in -5..=5isize {
+                    let x = px + dx;
+                    let y = py + dy;
+                    if x >= 0 && x < w as isize && y >= 0 && y < h as isize {
+                        let off = ((y as usize) * w + (x as usize)) * 4;
+                        rgba[off] = 0;
+                        rgba[off + 1] = 255;
+                        rgba[off + 2] = 190;
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    rgba
+}
+
+struct WindowApp {
+    title: String,
+    rt: Arc<XenRuntime>,
+    window: Option<Arc<Window>>,
+    presenter: Option<SurfacePresenter>,
+    tick: u64,
+}
+
+impl ApplicationHandler for WindowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(1280u32, 720u32));
+        let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let size = win.inner_size();
+        match SurfacePresenter::new(Arc::clone(&win), size.width, size.height) {
+            Ok(p) => {
+                println!("Windowed wgpu presenter active on GPU: {}", p.adapter_name);
+                self.presenter = Some(p);
+            }
+            Err(e) => {
+                eprintln!("Failed to initialize windowed wgpu presenter: {e}");
+            }
+        }
+        self.window = Some(win);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                if let Some(p) = &mut self.presenter {
+                    p.resize(new_size.width, new_size.height);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.tick = self.tick.wrapping_add(1);
+                if let Some(p) = &mut self.presenter {
+                    let _ = if let Some(frame) = self.rt.latest_frame() {
+                        p.present_rgba(frame.width, frame.height, &frame.rgba)
+                    } else {
+                        let standby = render_standby_frame(&self.rt, 640, 360, self.tick);
+                        p.present_rgba(640, 360, &standby)
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(16),
+        ));
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
+
+fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
+    let hist = rt.import_histogram();
+    let threads = rt.spawned_threads();
+    let files = rt.opened_files();
+    let missing = rt.missing_targets();
+    let logs = rt.debug_log_snapshot();
+    let (packets, swaps) = {
+        let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        (g.packets_processed, rt.swap_count())
+    };
+    println!(
+        "=== Native Execution Summary ({:.2}s) ===",
+        elapsed.as_secs_f64()
+    );
+    println!("Compiled funcs:  {}", rt.compiled_function_count());
+    println!(
+        "Kernel/XAM calls: {} total ({} distinct ordinals)",
+        rt.import_call_count(),
+        hist.len()
+    );
+    for ((lib_id, ord), count) in &hist {
+        let lib = if *lib_id == 0 {
+            "xboxkrnl.exe"
+        } else {
+            "xam.xex"
+        };
+        println!("  {lib} ordinal 0x{ord:04X} x {count}");
+    }
+    println!("Guest threads:   {} spawned", threads.len());
+    for (tid, start, param) in threads.iter().take(20) {
+        println!("  tid={tid} start=0x{start:08X} param=0x{param:08X}");
+    }
+    println!("VFS file opens:  {} attempts", files.len());
+    for (p, ok) in files.iter().take(30) {
+        println!("  [{}] {p}", if *ok { "OK" } else { "MISS" });
+    }
+    println!("GPU PM4 packets: {packets}, frame swaps: {swaps}");
+    if !missing.is_empty() {
+        println!(
+            "Unseeded indirect targets ({}): {:?}",
+            missing.len(),
+            missing
+                .iter()
+                .take(16)
+                .map(|a| format!("0x{a:08X}"))
+                .collect::<Vec<_>>()
+        );
+    }
+    if !logs.is_empty() {
+        println!("DbgPrint ({} messages):", logs.len());
+        for line in logs.iter().take(20) {
+            println!("  {line}");
+        }
+    }
+}
+
+fn cmd_run(
+    path: &Path,
+    windowed: bool,
+    enable_webcam: bool,
+    trace: bool,
+    timeout_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    anchor_runtime_symbols();
+    let (xex, iso_path) = load_xex_from_arg(path)?;
+
+    let mut rt = XenRuntime::new()?;
+    if let Some(iso) = &iso_path {
+        rt.vfs.mount_iso(iso)?;
+        println!("Mounted ISO VFS: {}", iso.display());
+    }
+    rt.set_trace_imports(trace);
+
+    #[cfg(xenrust_linked_game)]
+    let (linked_count, linked_entry) = {
+        let (c, e) = register_linked_game_table(&rt);
+        println!("Linked native x86-64 game table: {c} functions, entry 0x{e:08X}");
+        (c, e)
+    };
+    #[cfg(not(xenrust_linked_game))]
+    let (linked_count, linked_entry) = {
+        eprintln!(
+            "Note: this `xenrust` binary has no statically linked game `.obj`. Run `xenrust recompile` + `xenrust link` to build `generated/jd2015_native.exe`."
+        );
+        (0usize, xex.entry_point())
+    };
+
+    if !windowed && let Ok(gpu) = WgpuBackend::new_headless() {
+        println!(
+            "Initialized headless wgpu backend on GPU: {}",
+            gpu.adapter_name
+        );
+    }
+    let _audio_stream = rt.audio.start_host_output();
+
+    let rt = Arc::new(rt);
+    #[cfg(windows)]
+    install_fault_diagnostics(rt.memory.base_ptr());
+    rt.enable_native_threads();
+    maybe_start_webcam(&rt, enable_webcam);
+
+    let (main_thread, _) = rt.load_xex(&xex)?;
+    let entry = if linked_count > 0 {
+        linked_entry
+    } else {
+        main_thread.start_addr
+    };
+    println!(
+        "Launching Title 0x{:08X} at entry 0x{:08X} (stack 0x{:08X}, PCR 0x{:08X}, mode={})...",
+        rt.title_id(),
+        entry,
+        main_thread.stack_base,
+        main_thread.pcr_addr,
+        if linked_count > 0 {
+            "NATIVE x86-64"
+        } else {
+            "INTERPRETER"
+        }
+    );
+
+    let t0 = Instant::now();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let rt_bg = Arc::clone(&rt);
+
+    let _guest_main = std::thread::Builder::new()
+        .name("xenrust-guest-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut ctx = CpuContext::new(
+                rt_bg.memory.base_ptr(),
+                Arc::as_ptr(&rt_bg).cast_mut().cast(),
+            );
+            init_thread_context(&mut ctx, &main_thread);
+            #[cfg(windows)]
+            THREAD_CPU_CTX.with(|c| c.set(&ctx as *const CpuContext));
+            rt_bg.execute_guest_entry(&mut ctx, entry);
+            done_bg.store(true, Ordering::Release);
+            println!(
+                "Guest main thread exited cleanly (PC=0x{:08X}, LR=0x{:08X}, r3=0x{:X}, halted={})",
+                ctx.pc, ctx.lr, ctx.r[3], ctx.halted
+            );
+        })?;
+
+    if windowed {
+        let title = format!("XenRust Native Port — Title 0x{:08X}", rt.title_id());
+        let event_loop = EventLoop::new()?;
+        let mut app = WindowApp {
+            title,
+            rt: Arc::clone(&rt),
+            window: None,
+            presenter: None,
+            tick: 0,
+        };
+        event_loop.run_app(&mut app)?;
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    print_runtime_summary(&rt, t0.elapsed());
+    Ok(())
+}
+
 fn cmd_boot(
     path: &Path,
     max_steps: usize,
@@ -165,25 +679,10 @@ fn cmd_boot(
     }
 
     let rt = Arc::new(rt);
-    if enable_webcam {
-        let models_dir = PathBuf::from("models");
-        let rt_cam = Arc::clone(&rt);
-        match xenrust_kinect::Kinect::open(0, &models_dir) {
-            Ok(mut kinect) => {
-                println!("Native webcam Kinect active (ADR-003/ADR-007)");
-                std::thread::spawn(move || {
-                    while let Ok(frame) = kinect.next_frame() {
-                        rt_cam.update_skeleton(frame.skeletons);
-                    }
-                });
-            }
-            Err(e) => {
-                eprintln!("Webcam Kinect unavailable ({e}); continuing with empty skeleton frames");
-            }
-        }
-    }
+    maybe_start_webcam(&rt, enable_webcam);
 
     let (main_thread, mut ctx) = rt.load_xex(&xex)?;
+    ctx.runtime = Arc::as_ptr(&rt).cast_mut().cast();
     println!(
         "Booting Title 0x{:08X} at entry 0x{:08X} (stack 0x{:08X}, PCR 0x{:08X})...",
         rt.title_id(),
@@ -271,7 +770,12 @@ fn cmd_boot(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("analyze");
+    let default_cmd = if cfg!(xenrust_linked_game) {
+        "run"
+    } else {
+        "analyze"
+    };
+    let cmd = args.first().map(String::as_str).unwrap_or(default_cmd);
     let path = args
         .get(1)
         .filter(|a| !a.starts_with("--"))
@@ -286,12 +790,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--out")
                 .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(|| PathBuf::from("generated/game.obj"));
+                .unwrap_or_else(|| PathBuf::from("generated/jd2015.obj"));
             let max_funcs = args
                 .windows(2)
                 .find(|w| w[0] == "--max-funcs")
                 .and_then(|w| w[1].parse::<usize>().ok());
             cmd_recompile(&path, &out_obj, fast, max_funcs)
+        }
+        "link" => {
+            let obj_path = args
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("generated/jd2015.obj"));
+            let out_exe = args
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| PathBuf::from("generated/jd2015_native.exe"));
+            cmd_link(&obj_path, &out_exe)
+        }
+        "run" => {
+            let windowed = args.iter().any(|a| a == "--window");
+            let webcam = args.iter().any(|a| a == "--webcam");
+            let trace = args.iter().any(|a| a == "--trace");
+            let timeout_secs = args
+                .windows(2)
+                .find(|w| w[0] == "--timeout-secs")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(5);
+            cmd_run(&path, windowed, webcam, trace, timeout_secs)
         }
         "boot" => {
             let max_steps = args
@@ -303,8 +831,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let trace = args.iter().any(|a| a == "--trace");
             cmd_boot(&path, max_steps, webcam, trace)
         }
+        "disasm" => {
+            let addr = args
+                .get(1)
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x82B8_0768);
+            let count = args
+                .get(2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(64);
+            let (xex, _) = load_xex_from_arg(&default_game_path())?;
+            for i in 0..count {
+                let pc = addr + i * 4;
+                if let Some(s) = xex.guest_slice(pc, 4) {
+                    let raw = u32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+                    println!("0x{pc:08X}: {raw:08X}  {}", decode(raw));
+                }
+            }
+            Ok(())
+        }
         other => {
-            eprintln!("Unknown command `{other}`. Use: analyze | recompile | boot");
+            eprintln!("Unknown command `{other}`. Use: analyze | recompile | link | run | boot");
             std::process::exit(1);
         }
     }

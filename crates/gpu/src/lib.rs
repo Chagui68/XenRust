@@ -13,7 +13,7 @@ pub use pm4::{
     CommandProcessor, GpuCommand, REGISTER_FILE_SIZE, SWAP_SIGNATURE, ShaderStage,
     make_packet_type0, make_packet_type2, make_packet_type3, pm4_op, reg,
 };
-pub use renderer::{GpuError, WgpuBackend};
+pub use renderer::{GpuError, PRESENT_WGSL, SurfacePresenter, WgpuBackend};
 pub use shader::{
     AluInstruction, CfInstruction, FetchInstruction, TranslatedShader, decode_alu, decode_cf,
     decode_fetch, translate_xenos_to_wgsl,
@@ -107,8 +107,14 @@ mod tests {
         assert_eq!(fs.alu_count, 1);
         assert!(fs.wgsl.contains("oC0 ="));
 
-        // Validate both generated WGSL shaders on the live wgpu device and render a frame!
+        // Validate both generated WGSL shaders + presenter WGSL on the live wgpu device!
         if let Ok(gpu) = WgpuBackend::new_headless() {
+            let _present_mod = gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("test_present_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(PRESENT_WGSL.into()),
+                });
             let pixels = gpu.render_test_frame(&vs, &fs, 64, 64);
             assert_eq!(pixels.len(), 64 * 64 * 4);
             // Clear color (0.1, 0.2, 0.4, 1.0) -> ~(26, 51, 102, 255)

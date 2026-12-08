@@ -24,39 +24,42 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 2.2 | XEX: descifrado AES y compresión básica a imagen PE, igual a `out/default_pe.bin` | done (18,153,472 B idéntico byte a byte a `default_pe.bin`) |
 | 2.3 | XEX: secciones PE e imports (bibliotecas, ordinales, direcciones de thunks) | done (207 `xboxkrnl.exe` + 181 `xam.xex` = 388 imports) |
 | 8.1 | Disco: leer archivos del ISO (XDVDFS) | done (`crates/iso`, 227 entradas y `default.xex` idéntico al disco XGD3) |
-| 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | done (`crates/ppc`: 3,051,735 instrucciones decodificadas, 0 desconocidas, 100.00%, 29,969 VMX128) |
-| 3.2 | Funciones: límites desde `.pdata` y saltos, tablas de switch | done (41,023 `.pdata`, 47,586 funciones, 145 tablas de switch) |
+| 3.1 | Decodificador de instrucciones PowerPC de Xenon (enteros, FPU, VMX128) | done (`crates/ppc`: 3,052,859 instrucciones decodificadas, 0 desconocidas, 100.00%, 30,199 VMX128) |
+| 3.2 | Funciones: límites desde `.pdata`, tail-calls `b`/`bl` y tablas de switch | done (41,023 `.pdata`, 47,601 funciones, 145 tablas de switch) |
 | 3.3 | Ubicar las funciones de NUI/ST del XDK y la que entrega el esqueleto | done (`XMsgInProcessCall` `0x82FE0940`, `PsCamDeviceRequest` `0x82FE0570`, submit `0x82B7E420`, shutdown `0x82B7E450`, consumers `0x823D2F70`/`0x823D8A10`/`0x82CD5DC8`) |
-| 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | done (`crates/cpu`: `CpuContext`, 4 GiB `VirtualAlloc`, intérprete completo PPC+FPU+VMX128) |
-| 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | done (`crates/recomp`: verificado bit a bit contra intérprete de referencia) |
+| 4.1 | Modelo de CPU invitada: registros, memoria big-endian reservada, intérprete de referencia | done (`crates/cpu`: `CpuContext`, 4 GiB `VirtualAlloc`, modo 32-bit `MSR.SF=0` CR0/XER.CA, `lwarx`/`stwcx.` atómico HW) |
+| 4.2 | Traducción a Cranelift: enteros, comparaciones, ramas, loads y stores | done (`crates/recomp`: verificado bit a bit contra intérprete, incluyendo `strlen` CRT con `nor.` 32-bit CR0) |
 | 4.3 | Traducción: punto flotante y VMX128 | done (99.75% IR nativo de Cranelift + 0.25% fallback C-ABI exacto en JD2015) |
-| 4.4 | Traducción: llamadas directas, indirectas, switch e imports | done (`sub_XXXXXXXX`, `Switch` para tablas `bctr`, `xenrust_call_import`, `xenrust_call_hook`) |
-| 4.5 | Objeto del juego entero y enlace con el runtime | done (`generated/jd2015.obj`: 47,586 funciones, 3,051,729 insns, 98.90% IR nativo Cranelift, 113.43 MiB en 159.54 s) |
-| 5.1 | Kernel: memoria, hilos, sincronización, TLS | done (`crates/kernel`: 207/207 ordinals `xboxkrnl.exe`, `X_KPCR`/`X_KTHREAD`/TLS/eventos/semáforos/mutants/CS) |
-| 5.2 | Kernel: archivos sobre el ISO | done (`VirtualFs` montado sobre `crates/iso`, lectura verificada de `default.xex` y paquetes UbiArt IPK v5 como `4x4_X360.ipk`) |
-| 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamNui*` + `XMsgInProcessCall(0xFE, 0x2B002)` + hook `NUI` conectados a `crates/kinect`) |
-| 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (arranque en vivo desde `0x82B7B178` ejecutando 1,000,000 instrucciones y 1,134 llamadas reales de kernel/XAM sin fallos) |
-| 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + Type 0/1/2/3 + `PM4_XE_SWAP`) |
+| 4.4 | Traducción: llamadas directas, indirectas, switch e imports | done (`sub_XXXXXXXX`, fallthrough entre helpers adyacentes, `Switch` `bctr`, tabla lock-free + trampolín híbrido) |
+| 4.5 | Objeto del juego entero y enlace con el runtime | done (`generated/jd2015.obj` 113.06 MiB en 55.3 s -> enlazado en 12.5 s a `generated/jd2015_native.exe` de 139.25 MiB con 47,601 funciones nativas x86-64) |
+| 5.1 | Kernel: memoria, hilos, sincronización, TLS | done (`crates/kernel`: 207/207 ordinals `xboxkrnl.exe`, hilos reales OS Windows, `RtlCriticalSection` mutex real, `KeWaitForSingleObject`/`KeSetEvent` bloqueantes) |
+| 5.2 | Kernel: archivos sobre el ISO | done (`VirtualFs` montado sobre `crates/iso`, JD2015 nativo abre y lee `secure_fat.gf`, `bundle_x360.ipk` y 58+ `.ipk` de canciones en vivo) |
+| 5.3 | XAM: usuario, contenido, UI, y NUI con el Kinect nativo | done (181/181 ordinals `xam.xex`, `XamInputGetState` x1886, `XamUser*`, `XamContent*`, `XMsgInProcessCall(0xFE)` y `XamNui*` conectados a `crates/kinect`) |
+| 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
+| 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
 | 6.2 | GPU: shaders Xenos a WGSL | done (decodificador microcódigo 96-bit CF/ALU/Fetch a WGSL validado por `wgpu`/`naga` en GTX 1650) |
 | 6.3 | GPU: texturas, EDRAM y resolves | done (EDRAM circular 10 MiB de 2048 tiles 80x16, direccionamiento tiled 32x32/8x8 y resolve a RGBA8) |
-| 6.4 | GPU: dibujo con wgpu, primera imagen del juego | done (`WgpuBackend` sobre `wgpu 31.0.1` ejecutando render pass y readback verificado en NVIDIA GeForce GTX 1650) |
-| 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI + 256 contextos XMA2) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | done (`WgpuBackend` + `SurfacePresenter` `winit`/`wgpu 31.0.1` validado en NVIDIA GeForce GTX 1650) |
+| 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
-| 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado serializado big-endian) |
-| 10 | Just Dance 2015 jugable con el Kinect nativo | en curso (`crates/runner` integra los 11 crates: `analyze`, `recompile`, `boot --webcam`; falta prueba de usuario y enlace de presentación en ventana para el gameplay completo) |
+| 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (`generated/jd2015_native.exe` enlaza y ejecuta las 47,601 funciones nativamente con ventana `winit`/`wgpu` y webcam; falta prueba del usuario, primer `VdSwap` visible y decodificación completa de audio XMA2/video Bink en partida) |
 
 ## Necesita al usuario
 
 - Paso 1: con buena luz y de pie a 2 m, correr `target\release\kinect-view.exe` desde la carpeta de
   XenRust. Debe marcar unos 30 esqueletos/s, el punto cian debe seguir la mano izquierda y debe
   decir "cadera a ~2.0 m".
-- Paso 10: probar `cargo run --release -p xenrust-runner -- boot --steps 1000000 --webcam` con la
-  webcam conectada y revisar los trazos de arranque y el objeto recompilado `generated\jd2015.obj`.
+- Paso 10: probar `.\generated\jd2015_native.exe run --window --webcam` (o regenerarlo con
+  `xenrust recompile` + `xenrust link`) para abrir la ventana nativa `wgpu` 1280x720 con el Kinect por webcam.
 
 ## Registro
 
 - 2026-12-07: loop iniciado. Decididos Q7 (ADR-010, Cranelift) y Q8 (ADR-011, wgpu).
-- 2026-12-07: implementados y verificados `crates/xex`, `crates/iso`, `crates/ppc`, `crates/cpu`,
-  `crates/recomp` (ADR-013), `crates/gpu`, `crates/audio`, `crates/input`, `crates/kernel` y
-  `crates/runner`. Recompilado el ejecutable completo de Just Dance 2015 (`47,586` funciones ->
-  `generated/jd2015.obj`, `113.43 MiB`) y verificado arranque en vivo de 1,000,000 de instrucciones.
+- 2026-12-07: implementados y verificados los 11 crates (`xex`, `iso`, `ppc`, `cpu`, `recomp`, `gpu`,
+  `audio`, `input`, `kernel`, `runner` y `kinect`).
+- 2026-12-07: enlazado estático real COFF -> `generated/jd2015_native.exe` (139.25 MiB, 47,601 funciones
+  nativas x86-64). Corregidos en ejecución real: `MSR.SF=0` 32-bit `CR0`/`XER.CA` (detectado en CRT `strlen`),
+  `lwarx`/`stwcx.` atómicos HW, `RtlCriticalSection` y `KeWaitForSingleObject` reales multi-hilo,
+  `FileNetworkOpenInformation` (clase 34) y registros de salida de `Xam*CreateEnumerator`.
+  Ejecución nativa verificada 12 s sin fallos: 634,284 llamadas kernel/XAM, 31 hilos, 63 archivos ISO, 73 paquetes PM4.

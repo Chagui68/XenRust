@@ -11,9 +11,9 @@ pub use objects::{
     KernelThread, NotifyListener, init_thread_context, setup_guest_thread, status,
 };
 pub use runtime::{
-    FuncTableEntry, RecompiledFn, RuntimeInterpreterHooks, XenRuntime, xenrust_call_hook,
-    xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32,
-    xenrust_timebase,
+    FuncTableEntry, PresentedFrame, RecompiledFn, RuntimeInterpreterHooks, XenRuntime,
+    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
+    xenrust_mmio_write32, xenrust_timebase,
 };
 pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
 pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
@@ -42,7 +42,7 @@ mod tests {
     #[test]
     fn kernel_memory_events_tls_and_nui_kinect_injection() {
         let rt = XenRuntime::new().expect("create runtime");
-        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0x8200_0000, 0, false)
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
             .expect("setup thread");
         let mut ctx = CpuContext::new(
             rt.memory.base_ptr(),
@@ -173,5 +173,53 @@ mod tests {
         assert_eq!(ctx.pc, 0x82B7_B178);
         assert_ne!(ctx.r[1], 0);
         assert_ne!(ctx.r[13], 0);
+    }
+
+    #[test]
+    fn native_thread_spawn_and_wait_runs_compiled_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static WORKER_PARAM: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn mock_worker(ctx: *mut CpuContext) {
+            let c = unsafe { &mut *ctx };
+            WORKER_PARAM.store(c.r[3] as u32, Ordering::SeqCst);
+        }
+
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        rt.register_function_table(&[FuncTableEntry {
+            guest_addr: 0x8200_2000,
+            _pad: 0,
+            host_fn: mock_worker,
+        }]);
+
+        let main_t = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_1000, 0, false)
+            .expect("main thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        init_thread_context(&mut ctx, &main_t);
+
+        let handle_out = rt.memory.alloc_system(16, 16).expect("handle out");
+        ctx.r[3] = u64::from(handle_out);
+        ctx.r[4] = 0x2_0000;
+        ctx.r[5] = 0;
+        ctx.r[6] = 0; // no xapi_startup
+        ctx.r[7] = 0x8200_2000; // start_addr
+        ctx.r[8] = 0xDEAD_BEEF; // start_param
+        ctx.r[9] = 0; // run immediately
+        rt.handle_import(&mut ctx, 0, 0x000D); // ExCreateThread
+        assert_eq!(ctx.r[3], u64::from(status::SUCCESS));
+
+        let th_handle = rt.memory.read_be_u32(handle_out);
+        assert_ne!(th_handle, 0);
+
+        // Wait on thread handle until worker completes!
+        ctx.r[3] = u64::from(th_handle);
+        ctx.r[4] = 0;
+        ctx.r[5] = 0;
+        ctx.r[6] = 0; // infinite wait
+        rt.handle_import(&mut ctx, 0, 0x00FD); // NtWaitForSingleObjectEx
+        assert_eq!(ctx.r[3], u64::from(status::SUCCESS));
+        assert_eq!(WORKER_PARAM.load(Ordering::SeqCst), 0xDEAD_BEEF);
     }
 }

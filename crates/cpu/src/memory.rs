@@ -117,6 +117,9 @@ impl GuestMemory {
     pub fn is_committed(&self, guest_addr: u32) -> bool {
         let g = (guest_addr / COMMIT_GRANULE) as usize;
         let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        if book.committed_granules.is_empty() {
+            return true;
+        }
         book.committed_granules.get(g).copied().unwrap_or(false)
     }
 
@@ -130,6 +133,9 @@ impl GuestMemory {
         let end_g = end_addr.div_ceil(u64::from(COMMIT_GRANULE)).min(0x1_0000) as usize;
 
         let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        if book.committed_granules.is_empty() {
+            return Ok(());
+        }
         let mut g = start_g;
         while g < end_g {
             if !book.committed_granules[g] {
@@ -352,6 +358,74 @@ impl GuestMemory {
         unsafe {
             std::ptr::write_unaligned(self.base.add(addr as usize).cast::<u16>(), val.to_be());
         }
+    }
+
+    /// Hardware-atomic 32-bit big-endian load (for PowerPC `lwarx`).
+    #[inline]
+    pub fn atomic_load_be_u32(&self, aligned_addr: u32) -> u32 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: `aligned_addr` is 4-byte aligned inside the 4 GiB guest reservation.
+        let atom = unsafe {
+            &*(self
+                .base
+                .add((aligned_addr & !3) as usize)
+                .cast::<AtomicU32>())
+        };
+        u32::from_be(atom.load(Ordering::Acquire))
+    }
+
+    /// Hardware-atomic 32-bit big-endian compare-exchange (for PowerPC `stwcx.`).
+    #[inline]
+    pub fn atomic_cas_be_u32(&self, aligned_addr: u32, expected: u32, new_val: u32) -> bool {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: `aligned_addr` is 4-byte aligned inside the 4 GiB guest reservation.
+        let atom = unsafe {
+            &*(self
+                .base
+                .add((aligned_addr & !3) as usize)
+                .cast::<AtomicU32>())
+        };
+        atom.compare_exchange(
+            expected.to_be(),
+            new_val.to_be(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    }
+
+    /// Hardware-atomic 64-bit big-endian load (for PowerPC `ldarx`).
+    #[inline]
+    pub fn atomic_load_be_u64(&self, aligned_addr: u32) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // SAFETY: `aligned_addr` is 8-byte aligned inside the 4 GiB guest reservation.
+        let atom = unsafe {
+            &*(self
+                .base
+                .add((aligned_addr & !7) as usize)
+                .cast::<AtomicU64>())
+        };
+        u64::from_be(atom.load(Ordering::Acquire))
+    }
+
+    /// Hardware-atomic 64-bit big-endian compare-exchange (for PowerPC `stdcx.`).
+    #[inline]
+    pub fn atomic_cas_be_u64(&self, aligned_addr: u32, expected: u64, new_val: u64) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // SAFETY: `aligned_addr` is 8-byte aligned inside the 4 GiB guest reservation.
+        let atom = unsafe {
+            &*(self
+                .base
+                .add((aligned_addr & !7) as usize)
+                .cast::<AtomicU64>())
+        };
+        atom.compare_exchange(
+            expected.to_be(),
+            new_val.to_be(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
     }
 
     #[inline]

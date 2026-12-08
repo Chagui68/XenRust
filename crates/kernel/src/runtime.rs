@@ -1,13 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use xenrust_audio::AudioSystem;
-use xenrust_cpu::{CpuContext, GuestMemory, InterpreterHooks, MemoryError};
-use xenrust_gpu::{CommandProcessor, Edram};
+use xenrust_cpu::{
+    CpuContext, GuestMemory, InterpreterHooks, MemoryError, StepOutcome, step_instruction,
+};
+use xenrust_gpu::{CommandProcessor, Edram, GpuCommand};
 use xenrust_input::InputSystem;
 use xenrust_kinect::frame::SkeletonFrame;
+use xenrust_ppc::{Opcode, decode};
 use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
 use crate::objects::{
@@ -30,6 +33,15 @@ pub struct FuncTableEntry {
     pub host_fn: RecompiledFn,
 }
 
+/// Latest RGBA8 framebuffer produced by `PM4_XE_SWAP` / `VdSwap` for live window presentation.
+#[derive(Debug, Clone)]
+pub struct PresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub frame_index: u64,
+}
+
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
 pub struct XenRuntime {
     pub memory: GuestMemory,
@@ -39,6 +51,10 @@ pub struct XenRuntime {
     pub audio: AudioSystem,
     pub input: Mutex<InputSystem>,
     handles: Mutex<HandleTable>,
+    threads_by_tid: Mutex<BTreeMap<u32, Arc<Mutex<KernelThread>>>>,
+    critical_sections: Mutex<BTreeMap<u32, Arc<KernelMutant>>>,
+    dispatcher_lock: Mutex<()>,
+    dispatcher_cv: Condvar,
     tls_bitmap: Mutex<Vec<bool>>,
     next_tid: AtomicU32,
     start_time: Instant,
@@ -51,11 +67,20 @@ pub struct XenRuntime {
     tls_info: Mutex<Option<TlsInfo>>,
     sections: Mutex<BTreeMap<String, (u32, u32)>>,
     xex_header_fields: Mutex<BTreeMap<u32, u32>>,
+    static_func_table: OnceLock<Vec<FuncTableEntry>>,
     func_table: Mutex<BTreeMap<u32, RecompiledFn>>,
+    self_weak: OnceLock<Weak<XenRuntime>>,
+    native_threads_enabled: AtomicBool,
+    trace_imports: AtomicBool,
+    gfx_interrupt_cb: Mutex<(u32, u32)>,
+    latest_frame: Mutex<Option<PresentedFrame>>,
+    swap_count: AtomicU64,
     debug_log: Mutex<Vec<String>>,
     unhandled_imports: Mutex<Vec<(String, u16)>>,
-    missing_targets: Mutex<Vec<u32>>,
+    missing_targets: Mutex<BTreeSet<u32>>,
     spawned_threads: Mutex<Vec<(u32, u32, u32)>>,
+    opened_files: Mutex<Vec<(String, bool)>>,
+    import_histogram: Mutex<BTreeMap<(u32, u16), u64>>,
     import_call_count: AtomicU64,
 }
 
@@ -70,6 +95,10 @@ impl XenRuntime {
             audio: AudioSystem::new(),
             input: Mutex::new(InputSystem::default()),
             handles: Mutex::new(HandleTable::new()),
+            threads_by_tid: Mutex::new(BTreeMap::new()),
+            critical_sections: Mutex::new(BTreeMap::new()),
+            dispatcher_lock: Mutex::new(()),
+            dispatcher_cv: Condvar::new(),
             tls_bitmap: Mutex::new(vec![false; 256]),
             next_tid: AtomicU32::new(1),
             start_time: Instant::now(),
@@ -82,13 +111,37 @@ impl XenRuntime {
             tls_info: Mutex::new(None),
             sections: Mutex::new(BTreeMap::new()),
             xex_header_fields: Mutex::new(BTreeMap::new()),
+            static_func_table: OnceLock::new(),
             func_table: Mutex::new(BTreeMap::new()),
+            self_weak: OnceLock::new(),
+            native_threads_enabled: AtomicBool::new(false),
+            trace_imports: AtomicBool::new(false),
+            gfx_interrupt_cb: Mutex::new((0, 0)),
+            latest_frame: Mutex::new(None),
+            swap_count: AtomicU64::new(0),
             debug_log: Mutex::new(Vec::new()),
             unhandled_imports: Mutex::new(Vec::new()),
-            missing_targets: Mutex::new(Vec::new()),
+            missing_targets: Mutex::new(BTreeSet::new()),
             spawned_threads: Mutex::new(Vec::new()),
+            opened_files: Mutex::new(Vec::new()),
+            import_histogram: Mutex::new(BTreeMap::new()),
             import_call_count: AtomicU64::new(0),
         })
+    }
+
+    /// Attaches an `Arc<XenRuntime>` self-reference and enables spawning real native OS threads
+    /// for guest `ExCreateThread` / `NtResumeThread` calls.
+    pub fn enable_native_threads(self: &Arc<Self>) {
+        let _ = self.self_weak.set(Arc::downgrade(self));
+        self.native_threads_enabled.store(true, Ordering::Release);
+    }
+
+    pub fn set_trace_imports(&self, enabled: bool) {
+        self.trace_imports.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_tracing(&self) -> bool {
+        self.trace_imports.load(Ordering::Relaxed)
     }
 
     /// Loads a parsed `XexImage` into guest memory, patches all kernel variable slots,
@@ -145,10 +198,13 @@ impl XenRuntime {
             tid,
             stack_size,
             xex.header.tls_info,
+            0,
             xex.entry_point(),
             0,
             false,
         )?;
+        let main_arc = Arc::new(Mutex::new(main_thread.clone()));
+        self.register_thread_by_tid(tid, main_arc);
         let mut ctx = CpuContext::new(
             self.memory.base_ptr(),
             (self as *const XenRuntime).cast_mut().cast(),
@@ -211,18 +267,40 @@ impl XenRuntime {
         Ok(())
     }
 
-    /// Registers a static compiled function pointer table (`XENRUST_FUNC_TABLE`).
+    /// Registers a static compiled function pointer table (`XENRUST_FUNC_TABLE`) for lock-free
+    /// O(log N) binary-search indirect dispatch.
     pub fn register_function_table(&self, entries: &[FuncTableEntry]) {
-        let mut table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
-        for e in entries {
-            table.insert(e.guest_addr, e.host_fn);
-        }
+        let mut sorted = entries.to_vec();
+        sorted.sort_unstable_by_key(|e| e.guest_addr);
+        let _ = self.static_func_table.set(sorted);
     }
 
-    /// Registers a single compiled function pointer for `guest_addr`.
+    /// Registers a single compiled function pointer for `guest_addr` (used by unit tests).
     pub fn register_function(&self, guest_addr: u32, host_fn: RecompiledFn) {
         let mut table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
         table.insert(guest_addr, host_fn);
+    }
+
+    /// Lock-free lookup of a statically compiled guest function pointer.
+    #[inline]
+    pub fn lookup_compiled(&self, guest_addr: u32) -> Option<RecompiledFn> {
+        if let Some(table) = self.static_func_table.get()
+            && let Ok(idx) = table.binary_search_by_key(&guest_addr, |e| e.guest_addr)
+        {
+            return Some(table[idx].host_fn);
+        }
+        let table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
+        table.get(&guest_addr).copied()
+    }
+
+    pub fn compiled_function_count(&self) -> usize {
+        if let Some(t) = self.static_func_table.get() {
+            return t.len();
+        }
+        self.func_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Updates the latest native Kinect `SkeletonFrame` delivered by `crates/kinect`.
@@ -294,6 +372,82 @@ impl XenRuntime {
         }
     }
 
+    /// Returns (or creates) the host recursive mutex backing a guest `RTL_CRITICAL_SECTION` address.
+    pub fn critical_section(&self, cs_addr: u32) -> Arc<KernelMutant> {
+        let mut map = self
+            .critical_sections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(cs_addr)
+                .or_insert_with(|| Arc::new(KernelMutant::new(None))),
+        )
+    }
+
+    /// Signals any threads waiting in `KeWaitForSingleObject` / `KeWaitForMultipleObjects`
+    /// after updating an in-memory guest `DISPATCHER_HEADER` (`KEVENT`, `KSEMAPHORE`, `KMUTANT`).
+    pub fn notify_dispatcher(&self) {
+        let _g = self
+            .dispatcher_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.dispatcher_cv.notify_all();
+    }
+
+    /// Blocks on an in-memory guest `DISPATCHER_HEADER` (`KEVENT` / `KSEMAPHORE` / `KMUTANT`)
+    /// until `signal_state > 0` or `timeout` elapses.
+    pub fn wait_guest_dispatcher(&self, obj_ptr: u32, timeout: Option<Duration>) -> u32 {
+        if obj_ptr == 0 || !self.memory.is_committed(obj_ptr) {
+            return status::SUCCESS;
+        }
+        let consume_if_signaled = || -> bool {
+            let obj_type = self.memory.read_u8(obj_ptr);
+            let sig = self.memory.read_be_u32(obj_ptr + 4) as i32;
+            if sig > 0 {
+                match obj_type {
+                    1 => self.memory.write_be_u32(obj_ptr + 4, 0), // SynchronizationEvent (auto-reset)
+                    5 => self.memory.write_be_u32(obj_ptr + 4, (sig - 1) as u32), // Semaphore
+                    _ => {} // NotificationEvent (manual-reset) or Mutant
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut guard = self
+            .dispatcher_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if consume_if_signaled() {
+            return status::SUCCESS;
+        }
+        if timeout == Some(Duration::ZERO) {
+            return status::TIMEOUT;
+        }
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            let wait_dur = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return status::TIMEOUT;
+                    }
+                    (dl - now).min(Duration::from_millis(5))
+                }
+                None => Duration::from_millis(5),
+            };
+            let (g, _) = self
+                .dispatcher_cv
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if consume_if_signaled() {
+                return status::SUCCESS;
+            }
+        }
+    }
+
     pub fn wait_handle(&self, handle: u32, tid: u32, timeout: Option<Duration>) -> u32 {
         if let Some(ev) = self.get_event(handle) {
             return ev.wait(timeout);
@@ -304,7 +458,88 @@ impl XenRuntime {
         if let Some(m) = self.get_mutant(handle) {
             return m.acquire(tid, timeout);
         }
+        if let Some(t) = self.get_thread(handle) {
+            let exit_ev = {
+                let guard = t.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&guard.exit_event)
+            };
+            return exit_ev.wait(timeout);
+        }
         status::SUCCESS
+    }
+
+    pub fn register_thread_by_tid(&self, tid: u32, thread: Arc<Mutex<KernelThread>>) {
+        self.threads_by_tid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid, thread);
+    }
+
+    pub fn mark_thread_terminated(&self, tid: u32) {
+        let maybe_t = self
+            .threads_by_tid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tid)
+            .cloned();
+        if let Some(t) = maybe_t {
+            let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
+            g.terminated = true;
+            g.exit_event.set();
+        }
+    }
+
+    /// Spawns a real Windows OS thread executing a recompiled guest thread when native execution
+    /// is enabled via `enable_native_threads`.
+    pub fn maybe_spawn_guest_thread(&self, thread_arc: &Arc<Mutex<KernelThread>>) {
+        if !self.native_threads_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rt_arc) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let thread_snap = {
+            let mut g = thread_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.suspended || g.started || g.terminated {
+                return;
+            }
+            g.started = true;
+            g.clone()
+        };
+        let tid = thread_snap.thread_id;
+        let entry = if thread_snap.xapi_startup != 0 {
+            thread_snap.xapi_startup
+        } else {
+            thread_snap.start_addr
+        };
+        let thread_arc = Arc::clone(thread_arc);
+        let _ = std::thread::Builder::new()
+            .name(format!("xenrust-guest-{tid}"))
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut ctx = CpuContext::new(
+                    rt_arc.memory.base_ptr(),
+                    Arc::as_ptr(&rt_arc).cast_mut().cast(),
+                );
+                init_thread_context(&mut ctx, &thread_snap);
+                rt_arc.execute_guest_entry(&mut ctx, entry);
+                let mut g = thread_arc.lock().unwrap_or_else(|e| e.into_inner());
+                g.terminated = true;
+                g.exit_event.set();
+            });
+    }
+
+    /// Executes a guest function entry point using the statically compiled function table,
+    /// transparently falling back to the hybrid interpreter if `entry` is uncompiled.
+    pub fn execute_guest_entry(&self, ctx: &mut CpuContext, entry: u32) {
+        if let Some(f) = self.lookup_compiled(entry) {
+            // SAFETY: `f` was statically compiled by `xenrust-recomp` with matching C ABI.
+            unsafe {
+                f(ctx);
+            }
+        } else {
+            self.handle_indirect(ctx, entry);
+        }
     }
 
     pub fn tls_alloc(&self) -> u32 {
@@ -400,6 +635,69 @@ impl XenRuntime {
             .push((tid, start, param));
     }
 
+    pub fn spawned_threads(&self) -> Vec<(u32, u32, u32)> {
+        self.spawned_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn record_file_open(&self, path: String, found: bool) {
+        if self.trace_imports.load(Ordering::Relaxed) {
+            eprintln!("[VFS] {} `{path}`", if found { "OPEN" } else { "MISS" });
+        }
+        self.opened_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path, found));
+    }
+
+    pub fn opened_files(&self) -> Vec<(String, bool)> {
+        self.opened_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_gfx_interrupt_callback(&self, cb: u32, user_data: u32) {
+        *self
+            .gfx_interrupt_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (cb, user_data);
+    }
+
+    pub fn gfx_interrupt_callback(&self) -> (u32, u32) {
+        *self
+            .gfx_interrupt_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn swap_count(&self) -> u64 {
+        self.swap_count.load(Ordering::Relaxed)
+    }
+
+    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+        self.latest_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn debug_log_snapshot(&self) -> Vec<String> {
+        self.debug_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn import_histogram(&self) -> BTreeMap<(u32, u16), u64> {
+        self.import_histogram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn import_call_count(&self) -> u64 {
         self.import_call_count.load(Ordering::Relaxed)
     }
@@ -408,38 +706,228 @@ impl XenRuntime {
         self.missing_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Drains queued PM4 `GpuCommand`s from `CommandProcessor`, updating the live RGBA8
+    /// framebuffer on `GpuCommand::Swap` for window presentation.
+    pub fn process_gpu_commands(&self) {
+        let cmds = {
+            let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            gpu.take_commands()
+        };
+        for cmd in cmds {
+            if let GpuCommand::Swap {
+                frontbuffer_phys,
+                width,
+                height,
+                frame_index,
+            } = cmd
+            {
+                let w = width.clamp(16, 1920);
+                let h = height.clamp(16, 1080);
+                let rgba = self.capture_frontbuffer_rgba(frontbuffer_phys, w, h);
+                *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(PresentedFrame {
+                        width: w,
+                        height: h,
+                        rgba,
+                        frame_index,
+                    });
+                self.swap_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn capture_frontbuffer_rgba(&self, phys: u32, width: u32, height: u32) -> Vec<u8> {
+        let pixel_count = (width as usize) * (height as usize);
+        let mut rgba = vec![0u8; pixel_count * 4];
+        if phys != 0 {
+            let va = self.memory.physical_to_virtual(phys);
+            if self.memory.is_committed(va) {
+                let raw = self.memory.read_bytes(va, pixel_count * 4);
+                // Xbox 360 frontbuffers are typically big-endian A8R8G8B8 / X8R8G8B8.
+                for (dst, src) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.as_chunks::<4>().0.iter())
+                {
+                    dst[0] = src[1]; // R
+                    dst[1] = src[2]; // G
+                    dst[2] = src[3]; // B
+                    dst[3] = 0xFF; // A
+                }
+                return rgba;
+            }
+        }
+        // Fall back to resolving directly from the 10 MiB EDRAM render target.
+        let edram = self.edram.lock().unwrap_or_else(|e| e.into_inner());
+        edram.resolve_rgba8(0, width, height)
     }
 
     /// Dispatches an import call (`lib_id`: 0 = `xboxkrnl.exe`, 1 = `xam.xex`).
     pub fn handle_import(&self, ctx: &mut CpuContext, lib_id: u32, ordinal: u16) {
-        self.import_call_count.fetch_add(1, Ordering::Relaxed);
+        let n = self.import_call_count.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut hist = self
+                .import_histogram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *hist.entry((lib_id, ordinal)).or_insert(0) += 1;
+        }
+        let trace = self.trace_imports.load(Ordering::Relaxed);
+        let should_log = trace
+            && (lib_id != 0
+                || !matches!(
+                    ordinal,
+                    0x0125 | 0x0130 | 0x0141 | 0x0154 | 0x0155 | 0x00CC | 0x00DC | 0x005A | 0x0101
+                ));
+        if should_log {
+            let lib = if lib_id == 0 { "xboxkrnl" } else { "xam" };
+            eprintln!(
+                "[import #{n}] {lib}!0x{ordinal:04X} (r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X}) LR=0x{:08X}",
+                ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.lr
+            );
+        }
         match lib_id {
             0 => dispatch_xboxkrnl(self, ctx, ordinal),
             1 => dispatch_xam(self, ctx, ordinal),
             _ => self.record_unhandled_import("unknown", ordinal),
         }
+        if should_log {
+            eprintln!("  -> r3=0x{:X}", ctx.r[3]);
+        }
     }
 
-    /// Dispatches an indirect call (`bctrl`/`bctr`) through the static compiled function table.
-    /// Per ADR-010, halts and records the missing address if a target was not recompiled.
+    /// Dispatches an indirect call (`bctrl`/`bctr`) through the lock-free static compiled table,
+    /// seamlessly falling back to a hybrid interpreter trampoline for unseeded mid-function targets.
     pub fn handle_indirect(&self, ctx: &mut CpuContext, target: u32) {
-        let maybe_fn = {
-            let table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
-            table.get(&target).copied()
-        };
-        if let Some(f) = maybe_fn {
+        std::thread_local! {
+            static INDIRECT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let depth = INDIRECT_DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        if depth > 400 {
+            if depth == 401 {
+                eprintln!(
+                    "[GUARD] indirect call recursion depth > 400 at target=0x{target:08X}, LR=0x{:08X}, SP=0x{:08X}",
+                    ctx.lr, ctx.r[1] as u32
+                );
+            }
+            ctx.pc = target;
+            ctx.halted = 1;
+            INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
+            return;
+        }
+        let trace = self.trace_imports.load(Ordering::Relaxed);
+        if trace && depth > 395 {
+            eprintln!(
+                "[indirect depth={depth}] target=0x{target:08X} LR=0x{:08X} SP=0x{:08X}",
+                ctx.lr, ctx.r[1] as u32
+            );
+        }
+        if let Some(f) = self.lookup_compiled(target) {
             // SAFETY: `f` was statically compiled by `xenrust-recomp` with matching C ABI.
             unsafe {
                 f(ctx);
             }
-        } else {
+            INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
+            return;
+        }
+        if target == 0 || target == 0xFFFF_FFF0 || !self.memory.is_committed(target) {
             ctx.pc = target;
             ctx.halted = 1;
             self.missing_targets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(target);
+                .insert(target);
+            INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
+            return;
+        }
+        self.missing_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target);
+        self.execute_interpreted_until_return(ctx, target);
+        INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+
+    /// Hybrid trampoline: executes an unseeded guest target (e.g. a dynamic vtable thunk or
+    /// undetected switch arm) using `xenrust-cpu`'s interpreter until it returns to our caller,
+    /// immediately re-entering native compiled code on any `bl` or tail `b` to a compiled function.
+    fn execute_interpreted_until_return(&self, ctx: &mut CpuContext, start_pc: u32) {
+        let mut hooks = RuntimeInterpreterHooks { runtime: self };
+        let mut pc = start_pc;
+        let mut depth = 0usize;
+        let mut guard = 0usize;
+
+        while guard < 1_000_000 && ctx.halted == 0 && pc != 0xFFFF_FFF0 {
+            guard += 1;
+            if !self.memory.is_committed(pc) {
+                ctx.pc = pc;
+                ctx.halted = 1;
+                break;
+            }
+            let raw = self.memory.read_be_u32(pc);
+            let insn = decode(raw);
+
+            // Fast re-entry into native compiled code on direct calls (`bl`) and tail jumps (`b`).
+            if insn.opcode == Opcode::B
+                && let Some(target) = insn.branch_target(pc)
+                && let Some(compiled) = self.lookup_compiled(target)
+            {
+                if insn.lk() {
+                    ctx.lr = u64::from(pc.wrapping_add(4));
+                    // SAFETY: `compiled` was statically compiled with matching C ABI.
+                    unsafe {
+                        compiled(ctx);
+                    }
+                    pc = pc.wrapping_add(4);
+                    continue;
+                }
+                // Tail call into a compiled function returns straight to our caller if depth == 0.
+                // SAFETY: `compiled` was statically compiled with matching C ABI.
+                unsafe {
+                    compiled(ctx);
+                }
+                if depth == 0 {
+                    return;
+                }
+                depth -= 1;
+                pc = (ctx.lr as u32) & !3;
+                continue;
+            }
+
+            let is_call = matches!(
+                insn.opcode,
+                Opcode::B | Opcode::Bc | Opcode::Bcctr | Opcode::Bclr
+            ) && insn.lk();
+            let is_ret = insn.opcode == Opcode::Bclr && !insn.lk();
+
+            match step_instruction(ctx, &self.memory, &mut hooks, pc, raw) {
+                StepOutcome::Continue(next) => {
+                    if is_ret && next == ((ctx.lr as u32) & !3) {
+                        if depth == 0 {
+                            return;
+                        }
+                        depth -= 1;
+                    } else if is_call && next != pc.wrapping_add(4) {
+                        depth += 1;
+                    }
+                    pc = next;
+                }
+                StepOutcome::Syscall { .. } | StepOutcome::Trap { .. } => {
+                    ctx.pc = pc;
+                    ctx.halted = 1;
+                    break;
+                }
+            }
         }
     }
 }
@@ -456,8 +944,11 @@ impl InterpreterHooks for RuntimeInterpreterHooks<'_> {
     }
 
     fn mmio_write32(&mut self, addr: u32, val: u32) {
-        let mut gpu = self.runtime.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        gpu.mmio_write32(addr, val, &self.runtime.memory);
+        {
+            let mut gpu = self.runtime.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            gpu.mmio_write32(addr, val, &self.runtime.memory);
+        }
+        self.runtime.process_gpu_commands();
     }
 
     fn timebase(&self) -> u64 {
@@ -533,8 +1024,11 @@ pub unsafe extern "C" fn xenrust_mmio_write32(ctx: *mut CpuContext, addr: u32, v
         return;
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
-    let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-    gpu.mmio_write32(addr, val, &rt.memory);
+    {
+        let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        gpu.mmio_write32(addr, val, &rt.memory);
+    }
+    rt.process_gpu_commands();
 }
 
 /// # Safety

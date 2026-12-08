@@ -169,10 +169,11 @@ impl CpuContext {
         }
     }
 
-    /// Updates CR0 for a 64-bit result (signed compare against 0, copying `XER[SO]`).
+    /// Updates CR0 for a result in Xbox 360 32-bit computation mode (`MSR.SF = 0`):
+    /// signed 32-bit compare of the low word against 0, copying `XER[SO]`.
     #[inline]
     pub fn update_cr0(&mut self, result: u64) {
-        let s = result as i64;
+        let s = result as i32;
         let mut bits = if s < 0 {
             0b1000
         } else if s > 0 {

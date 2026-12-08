@@ -118,14 +118,23 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         }
     }
 
-    // Seed function starts from .pdata, entry point, import thunks, and direct `bl` targets.
+    // Seed function starts from .pdata, entry point, import thunks, direct `bl`, and external tail `b`.
     let mut pdata_map: BTreeMap<u32, PdataEntry> = BTreeMap::new();
+    let mut pdata_ranges: Vec<(u32, u32)> = Vec::with_capacity(pdata_entries.len());
     let mut seeds: BTreeSet<u32> = BTreeSet::new();
 
     for &entry in &pdata_entries {
         pdata_map.insert(entry.begin_address, entry);
         seeds.insert(entry.begin_address);
+        if let Some(end) = entry.end_address()
+            && end > entry.begin_address
+            && end <= text_end
+        {
+            pdata_ranges.push((entry.begin_address, end));
+        }
     }
+    pdata_ranges.sort_unstable();
+
     let ep = xex.entry_point();
     if ep >= text_start && ep < text_end {
         seeds.insert(ep);
@@ -136,7 +145,7 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         }
     }
 
-    // Scan `.text` for `bl` (and `b` tail-call candidates into `.pdata`) to catch helper stubs
+    // Scan `.text` for `bl` and external tail-call `b` targets to catch helper stubs
     // omitted from `.pdata` (e.g., `__savegprlr_*`, `__restgprlr_*`, thunks, leaf helpers).
     if let Some(text_bytes) = xex.section_bytes(".text") {
         for (idx, word_bytes) in text_bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -144,18 +153,30 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
             let raw = u32::from_be_bytes(*word_bytes);
             let insn = decode(raw);
             if insn.opcode == Opcode::B
-                && insn.lk()
                 && let Some(target) = insn.branch_target(cia)
                 && target >= text_start
                 && target < text_end
                 && (target & 3) == 0
             {
-                seeds.insert(target);
+                if insn.lk() {
+                    seeds.insert(target);
+                } else {
+                    let caller_range = enclosing_pdata_range(&pdata_ranges, cia);
+                    let is_external_tail = match caller_range {
+                        Some((cs, ce)) => target < cs || target >= ce,
+                        None => enclosing_pdata_range(&pdata_ranges, target).is_some(),
+                    };
+                    if is_external_tail {
+                        seeds.insert(target);
+                    }
+                }
             }
         }
     }
 
-    // Build ordered boundaries so non-.pdata functions stop cleanly at the next known start.
+    // Build ordered boundaries so non-.pdata functions stop cleanly at the next known start,
+    // while mid-function entries inside a `.pdata` range (e.g., `__savegprlr_15..31`) compile
+    // straight through to the enclosing `.pdata` end.
     let ordered_starts: Vec<u32> = seeds.iter().copied().collect();
     let mut functions = BTreeMap::new();
 
@@ -183,13 +204,24 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
             .and_then(PdataEntry::end_address)
             .filter(|&e| e > start && e <= text_end);
 
-        let hard_limit = match pdata_end {
-            Some(pe) => pe.min(next_start.max(pe)),
-            None => next_start,
+        let enclosing_end = enclosing_pdata_range(&pdata_ranges, start)
+            .map(|(_, e)| e)
+            .filter(|&e| e > start && e <= text_end);
+
+        let hard_limit = match (pdata_end, enclosing_end) {
+            (Some(pe), _) => pe,
+            (None, Some(ee)) => ee,
+            (None, None) => next_start,
         };
 
-        let (end, direct_calls, switch_tables) =
-            scan_function_cfg(xex, start, hard_limit, pdata_end, text_start, text_end);
+        let (end, direct_calls, switch_tables) = scan_function_cfg(
+            xex,
+            start,
+            hard_limit,
+            pdata_end.or(enclosing_end),
+            text_start,
+            text_end,
+        );
 
         functions.insert(
             start,
@@ -210,6 +242,20 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         pdata_entries,
         functions,
         import_thunks,
+    }
+}
+
+/// Finds the enclosing `.pdata` `[begin, end)` range containing `addr`, if any.
+fn enclosing_pdata_range(sorted_ranges: &[(u32, u32)], addr: u32) -> Option<(u32, u32)> {
+    let idx = sorted_ranges.partition_point(|&(s, _)| s <= addr);
+    if idx == 0 {
+        return None;
+    }
+    let (s, e) = sorted_ranges[idx - 1];
+    if addr >= s && addr < e {
+        Some((s, e))
+    } else {
+        None
     }
 }
 

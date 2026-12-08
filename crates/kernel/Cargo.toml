@@ -12,4 +12,5 @@ xenrust-gpu = { path = "../gpu" }
 xenrust-input = { path = "../input" }
 xenrust-iso = { path = "../iso" }
 xenrust-kinect = { path = "../kinect" }
+xenrust-ppc = { path = "../ppc" }
 xenrust-xex = { path = "../xex" }
