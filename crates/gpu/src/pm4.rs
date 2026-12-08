@@ -122,6 +122,10 @@ pub struct CommandProcessor {
     pub resolve_states: std::collections::BTreeMap<[u32; 9], u64>,
     /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
     pending_interrupts: Vec<u32>,
+    /// Draws and resolves on the host GPU when set (ADR-014).
+    pub renderer: Option<Box<crate::xenos::XenosRenderer>>,
+    active_vs: Vec<u32>,
+    active_ps: Vec<u32>,
 }
 
 impl Default for CommandProcessor {
@@ -154,6 +158,21 @@ impl CommandProcessor {
             draw_targets: Default::default(),
             resolve_states: Default::default(),
             pending_interrupts: Vec::new(),
+            renderer: None,
+            active_vs: Vec::new(),
+            active_ps: Vec::new(),
+        }
+    }
+
+    fn set_shader(&mut self, stage: ShaderStage, dwords: &[u32]) {
+        let active = if stage == ShaderStage::Vertex { &mut self.active_vs } else { &mut self.active_ps };
+        active.clear();
+        active.extend_from_slice(dwords);
+    }
+
+    fn render(&mut self, mem: &GuestMemory, call: crate::xenos::DrawCall) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.draw(&self.regs, mem, &call, &self.active_vs, &self.active_ps);
         }
     }
 
@@ -458,6 +477,7 @@ impl CommandProcessor {
                 for i in 0..size_dwords {
                     dwords.push(mem.read_be_u32(va.wrapping_add((i as u32) * 4)));
                 }
+                self.set_shader(stage, &dwords);
                 self.pending_commands
                     .push(GpuCommand::LoadShader { stage, dwords });
             }
@@ -469,6 +489,7 @@ impl CommandProcessor {
                 };
                 let size_dwords = (payload[1] & 0xFFFF) as usize;
                 let dwords = payload[2..payload.len().min(2 + size_dwords)].to_vec();
+                self.set_shader(stage, &dwords);
                 self.pending_commands
                     .push(GpuCommand::LoadShader { stage, dwords });
             }
@@ -494,6 +515,19 @@ impl CommandProcessor {
                     index_phys_addr,
                     is_resolve_copy,
                 });
+                let index = match source_select {
+                    0 => Some(crate::xenos::IndexSource::Dma {
+                        phys: index_phys_addr,
+                        wide: index_is_u32,
+                        endian: payload.get(3).map_or(0, |s| s >> 30),
+                    }),
+                    2 => Some(crate::xenos::IndexSource::Auto),
+                    _ => None,
+                };
+                if let Some(index) = index {
+                    let call = crate::xenos::DrawCall { prim: init & 0x3F, count: num_indices, index };
+                    self.render(mem, call);
+                }
             }
             pm4_op::DRAW_INDX_2 if !payload.is_empty() => {
                 self.draws_processed += 1;
@@ -512,6 +546,11 @@ impl CommandProcessor {
                     index_phys_addr: 0,
                     is_resolve_copy,
                 });
+                // shortcut: immediate indices (source select 1) are not drawn yet.
+                if source_select == 2 {
+                    let index = crate::xenos::IndexSource::Auto;
+                    self.render(mem, crate::xenos::DrawCall { prim: init & 0x3F, count: num_indices, index });
+                }
             }
             pm4_op::INDIRECT_BUFFER | pm4_op::INDIRECT_BUFFER_PFD
                 if payload.len() >= 2 && depth < 4 =>
@@ -567,6 +606,9 @@ impl CommandProcessor {
             pm4_op::XE_SWAP if payload.len() >= 4 && payload[0] == SWAP_SIGNATURE => {
                 self.frame_counter += 1;
                 self.vblank_counter = self.vblank_counter.wrapping_add(1);
+                if let Some(r) = self.renderer.as_mut() {
+                    r.flush();
+                }
                 let f = reg::SHADER_CONSTANT_FETCH_BASE;
                 self.pending_commands.push(GpuCommand::Swap {
                     fetch: std::array::from_fn(|i| self.regs[f + i]),
@@ -683,6 +725,46 @@ mod tests {
     use super::*;
 
     const K8IN32: u32 = 2;
+
+    #[test]
+    fn draw_packets_reach_the_renderer_with_the_loaded_shaders() {
+        let Ok(renderer) = crate::xenos::XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("reserve guest memory");
+        let mut cp = CommandProcessor::new();
+        cp.renderer = Some(Box::new(renderer));
+        // `exece` of one ALU `mov` to export `dest` from r0.
+        let shader = |dest: u32| [1 | 1 << 12, 2 << 12, 0, dest | 1 << 15 | 0xF << 16 | 50 << 26, 0, 2 << 24 | 3 << 30];
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        for (r, v) in [
+            (0x2000, 64),                // RB_SURFACE_INFO
+            (0x2104, 0xF),               // RB_COLOR_MASK
+            (0x2201, 1 | 1 << 16),       // RB_BLENDCONTROL0
+            (0x2082, 64 | 64 << 16),     // PA_SC_WINDOW_SCISSOR_BR
+            (0x200F, 8192 | 8192 << 16), // PA_SC_SCREEN_SCISSOR_BR
+            (0x231A, 64 | 64 << 16),     // RB_COPY_DEST_PITCH
+            (0x231B, 6 << 7),            // RB_COPY_DEST_INFO: k_8_8_8_8
+            (0x2318, 1 << 20),           // RB_COPY_CONTROL: convert
+            (0x2319, GuestMemory::virtual_to_physical(dest)),
+        ] {
+            cp.regs[r] = v;
+        }
+        let mut pkts = Vec::new();
+        for (stage, dest) in [(0, 62), (1, 0)] {
+            pkts.extend([make_packet_type3(pm4_op::IM_LOAD_IMMEDIATE, 8), stage, 6]);
+            pkts.extend(shader(dest));
+        }
+        let draw = [make_packet_type3(pm4_op::DRAW_INDX, 2), 0, 4 | 2 << 6 | 3 << 16];
+        pkts.extend([make_packet_type0(reg::RB_MODECONTROL as u16, 1, false), 4]);
+        pkts.extend(draw);
+        pkts.extend([make_packet_type0(reg::RB_MODECONTROL as u16, 1, false), 6]);
+        pkts.extend(draw);
+        cp.execute_slice(&pkts, &mem);
+        let stats = &cp.renderer.as_ref().expect("renderer").stats;
+        assert_eq!((stats.draws, stats.resolves), (1, 1), "{stats:?}");
+    }
 
     #[test]
     fn xe_swap_carries_the_frontbuffer_fetch_constant() {

@@ -541,6 +541,10 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
         for (k, n) in &g.resolve_states {
             println!("  {:08X?} x {n}", k);
         }
+        if let Some(r) = &g.renderer {
+            let s = &r.stats;
+            println!("Rendered: {} draws, {} resolves; skipped: {:?}", s.draws, s.resolves, s.skipped);
+        }
     }
     if !missing.is_empty() {
         println!(
@@ -597,11 +601,12 @@ fn cmd_run(
         (0usize, xex.entry_point())
     };
 
-    if !windowed && let Ok(gpu) = WgpuBackend::new_headless() {
-        println!(
-            "Initialized headless wgpu backend on GPU: {}",
-            gpu.adapter_name
-        );
+    match xenrust_gpu::xenos::XenosRenderer::new() {
+        Ok(r) => {
+            println!("Xenos renderer on GPU: {}", r.adapter_name);
+            rt.gpu.lock().unwrap_or_else(|e| e.into_inner()).renderer = Some(Box::new(r));
+        }
+        Err(e) => eprintln!("No Xenos renderer, draws are not rendered: {e}"),
     }
     let _audio_stream = rt.audio.start_host_output();
 

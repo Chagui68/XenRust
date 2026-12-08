@@ -573,7 +573,8 @@ impl Gen<'_> {
                 "struct PsOut {{\n  @location(0) c0: vec4<f32>,\n  @location(1) c1: vec4<f32>,\n  @location(2) c2: vec4<f32>,\n  @location(3) c3: vec4<f32>,\n{depth}}}\n\n@fragment\nfn main(input: VsOut) -> PsOut {{\n"
             );
         } else {
-            w.push_str("@vertex\nfn main(@builtin(vertex_index) vid: u32) -> VsOut {\n");
+            w.push_str(VS_ENTRY);
+            w.push_str("fn xvs(vid: u32) -> VsRaw {\n");
         }
         w.push_str(LOCALS);
         if pixel {
@@ -596,13 +597,11 @@ impl Gen<'_> {
                 w.push_str("  out.depth = odepth.x;\n");
             }
         } else {
-            w.push_str("  var out: VsOut;\n");
-            w.push_str("  out.pos = vec4<f32>(opos.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * opos.w, opos.w);\n");
-            for i in 0..16 {
-                let _ = writeln!(w, "  out.i{i} = oi[{i}];");
-            }
+            w.push_str("  return VsRaw(opos, oi);\n}\n");
         }
-        w.push_str("  return out;\n}\n");
+        if pixel {
+            w.push_str("  return out;\n}\n");
+        }
         Translated {
             stage: self.stage,
             wgsl: w,
@@ -635,7 +634,8 @@ fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -
     let scaled = |v: String| {
         if exp_adjust == 0 { v } else { format!("({v}) * {:?}", 2f32.powi(exp_adjust)) }
     };
-    let v = match format {
+    
+    match format {
         6 => scaled(format!(
             "vec4<f32>({}, {}, {}, {})",
             int(w(0), 0, 8),
@@ -686,8 +686,7 @@ fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -
         38 => format!("vec4<f32>({}, {}, {}, {})", f(0), f(1), f(2), f(3)),
         57 => format!("vec4<f32>({}, {}, {}, 1.0)", f(0), f(1), f(2)),
         _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)".into(),
-    };
-    v
+    }
 }
 
 const PRELUDE: &str = r"diagnostic(off, derivative_uniformity);
@@ -699,7 +698,8 @@ struct Draw {
   vbase: array<vec4<u32>, 24>,
   ndc_scale: vec4<f32>,
   ndc_offset: vec4<f32>,
-  // x: alpha test function (Xenos CompareFunction), y: reference as f32 bits.
+  // x: alpha test function (Xenos CompareFunction), y: reference as f32 bits,
+  // z: PA_CL_VTE_CNTL bits 8-10.
   alpha: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
@@ -764,6 +764,62 @@ struct VsOut {
 
 ";
 
+/// The vertex entry point: `vlist[vertex_index]` is a guest vertex index, or, with bit 31 set,
+/// corner `(e >> 28) & 3` of the second triangle of the rectangle whose three vertices start at
+/// `vlist[e & 0x0FFFFFFF]`. Then Xenia's `vtx_*_fmt` fixups and the guest-to-host NDC transform.
+const VS_ENTRY: &str = r"struct VsRaw { pos: vec4<f32>, oi: array<vec4<f32>, 16> }
+@group(0) @binding(3) var<storage, read> vlist: array<u32>;
+
+// Xenia's rectangle list geometry shader: the fourth corner mirrors the vertex opposite the
+// longest edge (a, b); the second triangle is (b, a, a + b - c).
+fn rect_vertex(v0: VsRaw, v1: VsRaw, v2: VsRaw, sel: u32) -> VsRaw {
+  let e12 = v2.pos.xy - v1.pos.xy;
+  let e20 = v0.pos.xy - v2.pos.xy;
+  let e01 = v1.pos.xy - v0.pos.xy;
+  let d12 = dot(e12, e12);
+  let d20 = dot(e20, e20);
+  let d01 = dot(e01, e01);
+  var a = v1;
+  var b = v2;
+  var c = v0;
+  if !(d20 < d12 && d01 < d12) {
+    if d01 < d20 { a = v2; b = v0; c = v1; } else { a = v0; b = v1; c = v2; }
+  }
+  if sel == 0u { return b; }
+  if sel == 1u { return a; }
+  var o: VsRaw;
+  o.pos = a.pos + b.pos - c.pos;
+  for (var i = 0; i < 16; i++) { o.oi[i] = a.oi[i] + b.oi[i] - c.oi[i]; }
+  return o;
+}
+
+@vertex
+fn main(@builtin(vertex_index) n: u32) -> VsOut {
+  let e = vlist[n];
+  var v: VsRaw;
+  if (e & 0x80000000u) == 0u {
+    v = xvs(e);
+  } else {
+    let k = e & 0x0FFFFFFFu;
+    v = rect_vertex(xvs(vlist[k]), xvs(vlist[k + 1u]), xvs(vlist[k + 2u]), (e >> 28u) & 3u);
+  }
+  var p = v.pos;
+  // draw.alpha.z: PA_CL_VTE_CNTL bits 8-10 (vtx_xy_fmt, vtx_z_fmt, vtx_w0_fmt).
+  let fl = draw.alpha.z;
+  if (fl & 4u) == 0u { p.w = 1.0 / p.w; }
+  if (fl & 1u) != 0u { p = vec4<f32>(p.xy * p.w, p.zw); }
+  if (fl & 2u) != 0u { p.z = p.z * p.w; }
+  var out: VsOut;
+  out.pos = vec4<f32>(p.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * p.w, p.w);
+  out.i0 = v.oi[0]; out.i1 = v.oi[1]; out.i2 = v.oi[2]; out.i3 = v.oi[3];
+  out.i4 = v.oi[4]; out.i5 = v.oi[5]; out.i6 = v.oi[6]; out.i7 = v.oi[7];
+  out.i8 = v.oi[8]; out.i9 = v.oi[9]; out.i10 = v.oi[10]; out.i11 = v.oi[11];
+  out.i12 = v.oi[12]; out.i13 = v.oi[13]; out.i14 = v.oi[14]; out.i15 = v.oi[15];
+  return out;
+}
+
+";
+
 const LOCALS: &str = "  var r: array<vec4<f32>, 64>;
   var pc: u32 = 0u;
   var p0: bool = false;
@@ -816,6 +872,17 @@ mod tests {
         let t = translate(ShaderStage::Vertex, &shader(2, 0b0001, &[vfetch, mov(62, 1, true)]));
         validate(&t);
         assert_eq!(t.vertex_fetch_consts, vec![0]);
+    }
+
+    #[test]
+    fn a_vertex_shader_reads_its_index_from_the_vertex_list_and_builds_rect_corners() {
+        let t = translate(ShaderStage::Vertex, &shader(1, 0, &[mov(62, 0, true)]));
+        validate(&t);
+        let module = naga::front::wgsl::parse_str(&t.wgsl).expect("parses");
+        let has = |name: &str| module.global_variables.iter().any(|(_, g)| g.name.as_deref() == Some(name));
+        assert!(has("vlist"), "vertex indices come from the vlist storage buffer");
+        let f = |name: &str| module.functions.iter().any(|(_, f)| f.name.as_deref() == Some(name));
+        assert!(f("xvs") && f("rect_vertex"), "the body runs per vertex, rects combine three");
     }
 
     #[test]

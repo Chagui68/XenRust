@@ -132,11 +132,11 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
 }
 
 /// Xenos `GpuSwap` on guest bytes, leaving them little-endian.
-fn swap_endian(b: &mut [u8], endian: u32) {
+pub(crate) fn swap_endian(b: &mut [u8], endian: u32) {
     match endian {
-        1 => b.chunks_exact_mut(2).for_each(|c| c.swap(0, 1)),
-        2 => b.chunks_exact_mut(4).for_each(|c| c.reverse()),
-        3 => b.chunks_exact_mut(4).for_each(|c| {
+        1 => b.as_chunks_mut::<2>().0.iter_mut().for_each(|c| c.swap(0, 1)),
+        2 => b.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c.reverse()),
+        3 => b.as_chunks_mut::<4>().0.iter_mut().for_each(|c| {
             c.swap(0, 2);
             c.swap(1, 3);
         }),
@@ -277,7 +277,7 @@ fn bc3_alpha(b: &[u8]) -> [u8; 16] {
     std::array::from_fn(|i| pal[((bits >> (3 * i)) & 7) as usize])
 }
 
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let (s, e, m) = (u32::from(h >> 15), u32::from((h >> 10) & 31), u32::from(h & 1023));
     let bits = match (e, m) {
         (0, 0) => s << 31,

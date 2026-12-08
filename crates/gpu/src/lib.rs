@@ -7,6 +7,7 @@ pub mod shader;
 pub mod texture;
 pub mod translate;
 pub mod ucode;
+pub mod xenos;
 
 pub use edram::{EDRAM_TILE_BYTES, EDRAM_TILE_COUNT, EDRAM_TOTAL_BYTES, Edram};
 pub use pm4::{
