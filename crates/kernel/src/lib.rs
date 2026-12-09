@@ -166,6 +166,207 @@ mod tests {
     }
 
     #[test]
+    fn xam_content_get_device_data_describes_the_hard_drive_with_room_to_save() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let data = rt.memory.alloc_system(0x50, 8).unwrap();
+        // XamContentGetDeviceData(device_id, X_CONTENT_DEVICE_DATA*)
+        ctx.r[3..5].copy_from_slice(&[1, u64::from(data)]);
+        rt.handle_import(&mut ctx, 1, 0x025E);
+        assert_eq!(ctx.r[3], 0);
+        let m = &rt.memory;
+        assert_eq!(
+            (m.read_be_u32(data), m.read_be_u32(data + 4)),
+            (1, 1),
+            "id, HDD"
+        );
+        assert_eq!(m.read_be_u64(data + 8), 20 << 30, "total bytes");
+        assert_eq!(m.read_be_u64(data + 0x10), 10 << 30, "free bytes");
+        let name: Vec<u16> = (0..10)
+            .map(|i| m.read_be_u16(data + 0x18 + 2 * i))
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&name), "Hard Drive");
+        assert_eq!(m.read_be_u16(data + 0x18 + 20), 0);
+
+        ctx.r[3..5].copy_from_slice(&[7, u64::from(data)]);
+        rt.handle_import(&mut ctx, 1, 0x025E);
+        assert_eq!(ctx.r[3], 0x48F, "ERROR_DEVICE_NOT_CONNECTED");
+    }
+
+    #[test]
+    fn xam_task_schedule_runs_the_task_with_its_message_before_returning() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        init_thread_context(&mut ctx, &thread);
+        // The task: `*r3 = 0x77`.
+        let code = rt.memory.alloc_system(0x10, 16).unwrap();
+        for (i, w) in [0x3880_0077u32, 0x9083_0000, 0x4E80_0020]
+            .into_iter()
+            .enumerate()
+        {
+            rt.memory.write_be_u32(code + i as u32 * 4, w);
+        }
+        let (message, handle) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(4, 4).unwrap(),
+        );
+        let (sp, lr) = (ctx.r[1], 0x8200_1234);
+        ctx.lr = lr;
+        // XamTaskSchedule(callback, message, unknown, handle_ptr)
+        ctx.r[3..7].copy_from_slice(&[u64::from(code), u64::from(message), 0, u64::from(handle)]);
+        rt.handle_import(&mut ctx, 1, 0x01AF);
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(rt.memory.read_be_u32(message), 0x77, "the task ran");
+        assert_ne!(rt.memory.read_be_u32(handle), 0);
+        assert_eq!(
+            (ctx.r[1], ctx.lr),
+            (sp, lr),
+            "the caller's stack and link survive"
+        );
+    }
+
+    #[test]
+    fn xam_procedures_looked_up_at_run_time_are_called_like_imports() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let (slot, handle_out, buf) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(0x138, 8).unwrap(),
+        );
+        let module = u64::from(rt.main_module_handle());
+        // XexGetProcedureAddress(xam, XamContentAggregateCreateEnumerator, out)
+        ctx.r[3..6].copy_from_slice(&[module, 0x279, u64::from(slot)]);
+        rt.handle_import(&mut ctx, 0, 0x0197);
+        assert_eq!(ctx.r[3], 0, "STATUS_SUCCESS");
+        let proc = rt.memory.read_be_u32(slot);
+        assert_ne!(proc, 0);
+
+        // (xuid, device_id, content_type, title_id, handle_out): the saves on the hard drive.
+        ctx.r[3..8].copy_from_slice(&[0xE000_0000_0000_0001, 1, 1, 0, u64::from(handle_out)]);
+        rt.handle_indirect(&mut ctx, proc);
+        assert_eq!(ctx.r[3], 0);
+        let h = rt.memory.read_be_u32(handle_out);
+        assert_ne!(h, 0);
+        // XamEnumerate(handle, flags, buffer, size, items_returned, overlapped): no saves yet.
+        ctx.r[3..9].copy_from_slice(&[u64::from(h), 0, u64::from(buf), 0x138, 0, 0]);
+        rt.handle_import(&mut ctx, 1, 0x0250);
+        assert_eq!(ctx.r[3], 0x12, "ERROR_NO_MORE_FILES");
+
+        // The title's XEnumerate reads the enumerator's private structure and asks app 0xFE.
+        let (out, param, ov, len) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(0x1C, 4).unwrap(),
+            rt.memory.alloc_system(0x1C, 8).unwrap(),
+            rt.memory.alloc_system(4, 4).unwrap(),
+        );
+        // XamGetPrivateEnumStructureFromHandle(handle, out_ptr)
+        ctx.r[3..5].copy_from_slice(&[u64::from(h), u64::from(out)]);
+        rt.handle_import(&mut ctx, 1, 0x024F);
+        assert_eq!(ctx.r[3], 0);
+        let private = rt.memory.read_be_u32(out);
+        assert_eq!(rt.memory.read_be_u32(private), 0xFE, "app id");
+        assert_eq!(
+            rt.memory.read_be_u32(private + 4),
+            0x2_000E,
+            "XEnumerateCrossTitle"
+        );
+        assert_eq!(rt.memory.read_be_u32(private + 0x1C), h, "aggregate handle");
+        // XMsgInProcessCall(0xFE, 0x2000E, X_ENUMERATE_PARAM, 0): the hard drive holds no saves.
+        rt.memory.write_be_u32(param + 0x18, len);
+        rt.memory.write_be_u32(len, 7);
+        ctx.r[3..7].copy_from_slice(&[0xFE, 0x2_000E, u64::from(param), 0]);
+        rt.handle_import(&mut ctx, 1, 0x01F4);
+        assert_eq!(
+            ctx.r[3], 0x8007_0012,
+            "HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)"
+        );
+        assert_eq!(rt.memory.read_be_u32(len), 0, "items returned");
+        // XMsgCompleteIORequest(overlapped, result, extended_error, length)
+        rt.memory.write_be_u32(ov, 997);
+        ctx.r[3..7].copy_from_slice(&[u64::from(ov), 0x65B, 0x8007_0012, 0]);
+        rt.handle_import(&mut ctx, 1, 0x01F5);
+        assert_eq!(
+            rt.memory.read_be_u32(ov + 0x18),
+            0x8007_0012,
+            "extended error"
+        );
+        // XamGetOverlappedResult(overlapped, length_ptr, wait)
+        ctx.r[3..6].copy_from_slice(&[u64::from(ov), u64::from(len), 1]);
+        rt.handle_import(&mut ctx, 1, 0x01FB);
+        assert_eq!(ctx.r[3], 0x65B);
+
+        ctx.r[3..6].copy_from_slice(&[module, 0x7FF, u64::from(slot)]);
+        rt.handle_import(&mut ctx, 0, 0x0197);
+        assert_eq!(
+            ctx.r[3], 0xC000_0139,
+            "an export XenRust lacks stays not found"
+        );
+        assert_eq!(rt.memory.read_be_u32(slot), 0);
+    }
+
+    #[test]
+    fn system_listeners_get_the_startup_notifications_and_the_device_selector_ui_pair() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let (id, param, dev, ov) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(0x1C, 8).unwrap(),
+        );
+        let listener = |ctx: &mut CpuContext, areas: u64| {
+            ctx.r[3] = areas; // XamNotifyCreateListener(areas)
+            rt.handle_import(ctx, 1, 0x028A);
+            ctx.r[3]
+        };
+        let system = listener(&mut ctx, 0x3);
+        let live_only = listener(&mut ctx, 0x2);
+        let late_system = listener(&mut ctx, 0x1);
+        let drain = |ctx: &mut CpuContext, h: u64| {
+            let mut got = Vec::new();
+            loop {
+                // XNotifyGetNext(handle, match_id, id_ptr, param_ptr) -> BOOL
+                ctx.r[3..7].copy_from_slice(&[h, 0, u64::from(id), u64::from(param)]);
+                rt.handle_import(ctx, 1, 0x028B);
+                if ctx.r[3] == 0 {
+                    assert_eq!(rt.memory.read_be_u32(id), 0);
+                    return got;
+                }
+                got.push((rt.memory.read_be_u32(id), rt.memory.read_be_u32(param)));
+            }
+        };
+        // XN_SYS_UI off, SIGNINCHANGED, STORAGEDEVICESCHANGED: once, to the first system listener.
+        assert_eq!(drain(&mut ctx, system), [(0x09, 0), (0x0A, 1), (0x0B, 0)]);
+        assert_eq!(drain(&mut ctx, live_only), []);
+        assert_eq!(drain(&mut ctx, late_system), []);
+
+        ctx.r[3..9].copy_from_slice(&[0, 1, 0, 0x10_0000, u64::from(dev), u64::from(ov)]);
+        rt.handle_import(&mut ctx, 1, 0x02CB);
+        assert_eq!(
+            drain(&mut ctx, system),
+            [(0x09, 1), (0x09, 0)],
+            "XN_SYS_UI on, off"
+        );
+        assert_eq!(drain(&mut ctx, late_system), [(0x09, 1), (0x09, 0)]);
+        assert_eq!(drain(&mut ctx, live_only), []);
+    }
+
+    #[test]
     fn interlocked_pop_entry_slist_pops_the_entries_a_guest_pushed() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(

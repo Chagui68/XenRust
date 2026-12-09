@@ -144,6 +144,24 @@ pub struct NotifyListener {
     pub queue: Vec<(u32, u32)>,
 }
 
+impl NotifyListener {
+    /// Queues `(id, data)` when the listener's area mask covers the id's area (`id >> 25`).
+    pub fn push(&mut self, id: u32, data: u32) {
+        if self.areas & (1 << ((id >> 25) & 0x3F)) != 0 {
+            self.queue.push((id, data));
+        }
+    }
+
+    /// `XNotifyGetNext`: the oldest notification, or the oldest with `match_id` when it is not 0.
+    pub fn pop(&mut self, match_id: u32) -> Option<(u32, u32)> {
+        let i = self
+            .queue
+            .iter()
+            .position(|&(id, _)| match_id == 0 || id == match_id)?;
+        Some(self.queue.remove(i))
+    }
+}
+
 /// Any kernel object stored in the global handle table.
 #[derive(Clone)]
 pub enum KernelObject {
@@ -189,6 +207,13 @@ impl HandleTable {
 
     pub fn remove(&mut self, handle: u32) -> bool {
         self.entries.remove(&handle).is_some()
+    }
+
+    pub fn notify_listeners(&self) -> impl Iterator<Item = &Arc<Mutex<NotifyListener>>> {
+        self.entries.values().filter_map(|o| match o {
+            KernelObject::NotifyListener(l) => Some(l),
+            _ => None,
+        })
     }
 }
 

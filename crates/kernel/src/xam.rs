@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use xenrust_cpu::CpuContext;
 use xenrust_input::gamepad_capabilities_be;
 
-use crate::objects::{KernelObject, NotifyListener};
+use crate::objects::KernelObject;
 use crate::runtime::XenRuntime;
 
 /// Complete list of all 181 `xam.xex` ordinals imported by Just Dance 2015.
@@ -26,6 +26,10 @@ pub const JD2015_XAM_ORDINALS: &[u16] = &[
     0x08DD,
 ];
 
+/// xam exports JD2015 looks up with `XexGetProcedureAddress` instead of importing:
+/// `XamContentAggregateCreateEnumerator`, which lists the saves on the chosen device.
+pub const JD2015_XAM_DYNAMIC_ORDINALS: &[u16] = &[0x0279];
+
 /// Hook IDs installed by `xenrust-recomp` to replace statically linked XDK NUI/ST functions
 /// directly with `crates/kinect` (ADR-007).
 pub mod nui_hook {
@@ -47,10 +51,22 @@ pub fn is_handled_ordinal(ordinal: u16) -> bool {
 /// extended_error }` now and signals its event; returns `ERROR_IO_PENDING` for the call.
 /// shortcut: completion routines (APCs) are not queued, add them when a title passes one.
 fn complete_overlapped(rt: &XenRuntime, ctx: &CpuContext, ov: u32, result: u32) -> u64 {
+    complete_overlapped_ex(rt, ctx, ov, result, result, 0)
+}
+
+/// `complete_overlapped` with the extended error and length a title reports itself.
+fn complete_overlapped_ex(
+    rt: &XenRuntime,
+    ctx: &CpuContext,
+    ov: u32,
+    result: u32,
+    extended_error: u32,
+    length: u32,
+) -> u64 {
     let mem = &rt.memory;
     mem.write_be_u32(ov, result);
-    mem.write_be_u32(ov + 4, 0);
-    mem.write_be_u32(ov + 0x18, result);
+    mem.write_be_u32(ov + 4, length);
+    mem.write_be_u32(ov + 0x18, extended_error);
     let event = mem.read_be_u32(ov + 0xC);
     if let Some(obj) = (event != 0)
         .then(|| crate::xboxkrnl::handle_object(rt, mem, ctx, event))
@@ -84,9 +100,28 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 Err(_) => 0x8007_000E, // E_OUTOFMEMORY
             }
         }
-        0x01EC => 0,          // XamFree
-        0x01AF | 0x01B1 => 0, // XamTaskSchedule / CloseHandle
-        0x01B3 => 0,          // XamTaskShouldExit -> false
+        0x01EC => 0, // XamFree
+        0x01AF => {
+            // XamTaskSchedule(callback, message, unknown, handle_ptr): runs callback(message).
+            // shortcut: the task runs to its end on the caller's thread before this returns; JD2015
+            // only schedules XEnumerate's task and waits for it. Give tasks a thread if one loops.
+            let (sp, lr, pc) = (ctx.r[1], ctx.lr, ctx.pc);
+            ctx.r[3] = u64::from(a1);
+            ctx.lr = 0xFFFF_FFF0;
+            ctx.halted = 0;
+            rt.execute_guest_entry(ctx, a0);
+            (ctx.r[1], ctx.lr, ctx.pc, ctx.halted) = (sp, lr, pc, 0);
+            if a3 != 0 {
+                // A placeholder task handle: the task is over, nothing waits on it.
+                mem.write_be_u32(
+                    a3,
+                    rt.insert_object(KernelObject::Enumerator(Arc::default())),
+                );
+            }
+            0
+        }
+        0x01B1 => 0, // XamTaskCloseHandle
+        0x01B3 => 0, // XamTaskShouldExit -> false
 
         // =========================================================================
         // Input (wired directly to crates/input)
@@ -242,12 +277,50 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     }
                     0x0002_B004 => rt.set_nui_streaming(false),
                     0x0002_C00C => return ctx.r[3] = 0x8000_4005, // E_FAIL (no biometric profiles)
+                    0x0002_000E => {
+                        // XEnumerateCrossTitle(X_ENUMERATE_PARAM): no saves on the hard drive yet.
+                        let items_returned = if a2 != 0 {
+                            mem.read_be_u32(a2 + 0x18)
+                        } else {
+                            0
+                        };
+                        if items_returned != 0 {
+                            mem.write_be_u32(items_returned, 0);
+                        }
+                        return ctx.r[3] = 0x8007_0012; // HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)
+                    }
                     _ => {}
                 }
             }
             0
         }
-        0x01F5 | 0x01F7 | 0x01F8 | 0x01FB | 0x01FC => 0,
+        // XMsgCompleteIORequest(overlapped, result, extended_error, length)
+        0x01F5 => {
+            complete_overlapped_ex(rt, ctx, a0, a1, a2, a3);
+            0
+        }
+        0x01FB => {
+            // XamGetOverlappedResult(overlapped, length_ptr, wait)
+            // shortcut: XAM work here completes before its call returns, so nothing waits.
+            let result = mem.read_be_u32(a0);
+            if result == 997 {
+                996 // ERROR_IO_INCOMPLETE
+            } else {
+                if result == 0 && a1 != 0 {
+                    mem.write_be_u32(a1, mem.read_be_u32(a0 + 4));
+                }
+                u64::from(result)
+            }
+        }
+        0x024F => {
+            // XamGetPrivateEnumStructureFromHandle(handle, out_ptr): aggregate enumerators only.
+            let p = rt.object_ptr(a0).unwrap_or(0);
+            if a1 != 0 {
+                mem.write_be_u32(a1, p);
+            }
+            if p != 0 { 0 } else { 6 } // ERROR_INVALID_HANDLE
+        }
+        0x01F7 | 0x01F8 | 0x01FC => 0,
 
         // =========================================================================
         // User Profile, Content, Enumerators, Notifications & UI
@@ -296,14 +369,29 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x0231 | 0x024E | 0x025C | 0x025D | 0x02EE => {
+        0x0231 | 0x024E | 0x025C | 0x025D | 0x0279 | 0x02EE => {
             // Create enumerator handle -> returns valid handle; XamEnumerate yields 0 items
-            let h = rt.insert_object(KernelObject::Enumerator(Arc::new(Mutex::new(0))));
+            let private = Arc::new(Mutex::new(0));
+            let h = rt.insert_object(KernelObject::Enumerator(Arc::clone(&private)));
+            if ordinal == 0x0279
+                && let Ok(p) = mem.alloc_system(0x20, 4)
+            {
+                // X_KENUMERATOR { app 0xFE, open/close messages, user any, 1 item, flags }, then
+                // { "XEN" signature, handle }: the title's XEnumerate sends its open message to app 0xFE.
+                for (i, v) in [0xFE, 0x2_000E, 0x2_0010, 0xFF, 1, 0, 0x5845_4E00, h]
+                    .into_iter()
+                    .enumerate()
+                {
+                    mem.write_be_u32(p + 4 * i as u32, v);
+                }
+                *private.lock().unwrap_or_else(|e| e.into_inner()) = p;
+            }
             let (buf_size_ptr, handle_ptr) = match ordinal {
                 0x0231 => (ctx.r[7] as u32, ctx.r[8] as u32), // XamProfileCreateEnumerator
                 0x024E => (0u32, ctx.r[10] as u32),           // XamCreateEnumeratorHandle
                 0x025C => (ctx.r[8] as u32, ctx.r[9] as u32), // XamContentCreateEnumerator
                 0x025D => (ctx.r[6] as u32, ctx.r[7] as u32), // XamContentCreateDeviceEnumerator
+                0x0279 => (0, ctx.r[7] as u32),               // XamContentAggregateCreateEnumerator
                 0x02EE => (ctx.r[9] as u32, ctx.r[10] as u32), // XamUserCreateAchievementEnumerator
                 _ => (0, 0),
             };
@@ -317,6 +405,22 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x0250 | 0x0232 => 0x0000_0012, // XamEnumerate -> ERROR_NO_MORE_FILES (18)
         0x0265 => 0,                    // XamContentGetDeviceState -> ready
+        0x025E => {
+            // XamContentGetDeviceData(device_id, X_CONTENT_DEVICE_DATA*): the one hard drive, id 1.
+            if a0 != 1 {
+                0x48F // ERROR_DEVICE_NOT_CONNECTED
+            } else {
+                let _ = mem.write_bytes(a1, &[0; 0x50]);
+                mem.write_be_u32(a1, 1);
+                mem.write_be_u32(a1 + 4, 1); // HDD
+                mem.write_be_u64(a1 + 8, 20 << 30);
+                mem.write_be_u64(a1 + 0x10, 10 << 30);
+                for (i, c) in "Hard Drive".encode_utf16().enumerate() {
+                    mem.write_be_u16(a1 + 0x18 + 2 * i as u32, c);
+                }
+                0
+            }
+        }
         0x0266 => {
             // XamContentGetLicenseMask(mask_ptr, overlapped) -> full retail license
             if a0 != 0 {
@@ -324,16 +428,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x028A => {
-            // XamNotifyCreateListener(areas)
-            let h = rt.insert_object(KernelObject::NotifyListener(Arc::new(Mutex::new(
-                NotifyListener {
-                    areas: u64::from(a0),
-                    queue: Vec::new(),
-                },
-            ))));
-            u64::from(h)
-        }
+        0x028A => u64::from(rt.create_notify_listener(ctx.r[3])), // XamNotifyCreateListener(areas)
         0x02CB => {
             // XamShowDeviceSelectorUI(user, content_type, flags, total_requested: u64, device_id_ptr,
             // overlapped): no UI, the hard drive (device 1) is chosen, as Xenia does headless.
@@ -342,15 +437,27 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0x57 // ERROR_INVALID_PARAMETER
             } else {
                 mem.write_be_u32(dev, 1);
+                // XN_SYS_UI on, then off: the selector "closed" right away.
+                rt.broadcast_notification(0x09, 1);
+                rt.broadcast_notification(0x09, 0);
                 complete_overlapped(rt, ctx, ov, 0)
             }
         }
-        0x028B => 0, // XNotifyGetNext -> 0 (no pending notifications)
+        0x028B => {
+            // XNotifyGetNext(handle, match_id, id_ptr, param_ptr) -> BOOL
+            let next = rt.next_notification(a0, a1);
+            let (id, param) = next.unwrap_or((0, 0));
+            for (ptr, v) in [(a2, id), (a3, param)] {
+                if ptr != 0 {
+                    mem.write_be_u32(ptr, v);
+                }
+            }
+            u64::from(next.is_some())
+        }
         0x02EC => 0, // XamIsUIActive -> false
-        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x024F | 0x0259 | 0x025A
-        | 0x025B | 0x025E | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4
-        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE | 0x02D5
-        | 0x02DC | 0x02E7 => 0,
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x0259 | 0x025A | 0x025B
+        | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7
+        | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info

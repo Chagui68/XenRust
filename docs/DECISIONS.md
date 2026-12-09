@@ -318,3 +318,27 @@ Consequences: Mismo arranque de 60 s: 15 cortes sin colchón; con colchón, 1 co
 audio sale 40 ms más tarde. El reloj del hilo de audio sigue siendo el de pared (ADR del hilo de
 audio): una deriva grande todavía puede vaciar la cola.
 
+## ADR-023: Partidas guardadas: enumerador agregado, tareas XAM y datos del disco
+Status: accepted (2026-12-08)
+Context: Al pasar la bienvenida, JD2015 mostraba "The storage device has been removed" y luego "There
+is not enough space to save". El aviso no venía de `XamContentGetDeviceState`. Venía de la búsqueda
+de partidas: el juego pide `XamContentAggregateCreateEnumerator` (xam `0x279`) con
+`XexGetProcedureAddress`, que fallaba. Su `XEnumerate` estático no usa `XamEnumerate`: toma la
+estructura privada del enumerador, programa una tarea con `XamTaskSchedule` que manda el mensaje
+`0x2000E` a la app `0xFE`, y lee el resultado con `XamGetOverlappedResult`. Ninguna de esas piezas
+hacía su trabajo. Después, `XamContentGetDeviceData` dejaba el espacio libre en 0.
+Decision: `XexGetProcedureAddress` entrega, para los ordinales xam que XenRust implementa, una
+dirección con un `blr` que `handle_indirect` manda a `handle_import`. El enumerador agregado lleva
+un `X_KENUMERATOR` en memoria del juego (mensaje `0x2000E`); `XamGetPrivateEnumStructureFromHandle`
+y `ObReferenceObjectByHandle` lo devuelven. `XamTaskSchedule` corre la tarea hasta el final en el
+hilo que la pide. El mensaje `0x2000E` responde "no hay partidas" (`0x80070012`).
+`XMsgCompleteIORequest` y `XamGetOverlappedResult` escriben y leen el overlapped.
+`XamContentGetDeviceData` describe el disco 1: 20 GB, 10 GB libres, "Hard Drive". Como en Xenia, la
+primera lista de notificaciones del sistema recibe `XN_SYS_UI`, `SIGNINCHANGED` y
+`STORAGEDEVICESCHANGED`, y el selector de dispositivo manda `XN_SYS_UI` encendido y apagado.
+Consequences: Los dos diálogos ya no salen (cada uno pedía dos botones) y la canción entera corre
+hasta "Congratulations!". El juego crea su partida (`XamContentCreateEx`) y abre `save:\...` con
+`CreateFile`, que falla porque el VFS solo lee: sale un aviso breve "Save failed" que no pide botón.
+Falta montar `save:` en una carpeta del host con escritura. Una tarea XAM que no termina dejaría
+colgado al hilo que la pidió.
+

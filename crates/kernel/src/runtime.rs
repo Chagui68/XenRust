@@ -15,11 +15,11 @@ use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
 use crate::dispatcher::Dispatcher;
 use crate::objects::{
-    HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, init_thread_context,
-    setup_guest_thread,
+    HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
+    init_thread_context, setup_guest_thread,
 };
 use crate::vfs::VirtualFs;
-use crate::xam::{dispatch_nui_hook, dispatch_xam};
+use crate::xam::{JD2015_XAM_DYNAMIC_ORDINALS, dispatch_nui_hook, dispatch_xam};
 use crate::xboxkrnl::dispatch_xboxkrnl;
 
 /// Function signature of every Cranelift-recompiled Xbox 360 function.
@@ -122,6 +122,8 @@ pub struct XenRuntime {
     debug_log: Mutex<Vec<String>>,
     unhandled_imports: Mutex<Vec<(String, u16)>>,
     missing_targets: Mutex<BTreeSet<u32>>,
+    /// Guest addresses `XexGetProcedureAddress` handed out, by the xam ordinal they call.
+    xam_procedures: Mutex<BTreeMap<u32, u16>>,
     spawned_threads: Mutex<Vec<(u32, u32, u32)>>,
     opened_files: Mutex<Vec<(String, bool)>>,
     import_histogram: Mutex<BTreeMap<(u32, u16), u64>>,
@@ -185,6 +187,7 @@ impl XenRuntime {
             debug_log: Mutex::new(Vec::new()),
             unhandled_imports: Mutex::new(Vec::new()),
             missing_targets: Mutex::new(BTreeSet::new()),
+            xam_procedures: Mutex::new(BTreeMap::new()),
             spawned_threads: Mutex::new(Vec::new()),
             opened_files: Mutex::new(Vec::new()),
             import_histogram: Mutex::new(BTreeMap::new()),
@@ -439,6 +442,44 @@ impl XenRuntime {
         h.insert(obj)
     }
 
+    /// `XamNotifyCreateListener`. Like Xenia, the first system listener starts with `XN_SYS_UI`
+    /// off, `XN_SYS_SIGNINCHANGED` and `XN_SYS_STORAGEDEVICESCHANGED`: titles wait for them.
+    pub fn create_notify_listener(&self, areas: u64) -> u32 {
+        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut listener = NotifyListener {
+            areas,
+            queue: Vec::new(),
+        };
+        let first_system = areas & 1 != 0
+            && h.notify_listeners()
+                .all(|l| l.lock().unwrap_or_else(|e| e.into_inner()).areas & 1 == 0);
+        if first_system {
+            for (id, data) in [(0x09, 0), (0x0A, 1), (0x0B, 0)] {
+                listener.push(id, data);
+            }
+        }
+        h.insert(KernelObject::NotifyListener(Arc::new(Mutex::new(listener))))
+    }
+
+    /// Queues a notification on every listener that takes its area.
+    pub fn broadcast_notification(&self, id: u32, data: u32) {
+        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for l in h.notify_listeners() {
+            l.lock().unwrap_or_else(|e| e.into_inner()).push(id, data);
+        }
+    }
+
+    /// `XNotifyGetNext` on a listener handle.
+    pub fn next_notification(&self, handle: u32, match_id: u32) -> Option<(u32, u32)> {
+        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        match h.get(handle)? {
+            KernelObject::NotifyListener(l) => {
+                l.lock().unwrap_or_else(|e| e.into_inner()).pop(match_id)
+            }
+            _ => None,
+        }
+    }
+
     pub fn close_handle(&self, handle: u32) -> bool {
         let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         h.remove(handle)
@@ -451,6 +492,10 @@ impl XenRuntime {
             KernelObject::Dispatcher(p) => Some(*p),
             KernelObject::Thread(t) => {
                 Some(t.lock().unwrap_or_else(|e| e.into_inner()).kthread_addr)
+            }
+            // The guest X_KENUMERATOR an aggregate content enumerator carries (0 otherwise).
+            KernelObject::Enumerator(e) => {
+                Some(*e.lock().unwrap_or_else(|e| e.into_inner())).filter(|&p| p != 0)
             }
             _ => None,
         }
@@ -598,6 +643,27 @@ impl XenRuntime {
 
     pub fn game_region(&self) -> u32 {
         self.game_region.load(Ordering::Relaxed)
+    }
+
+    /// A callable guest address for a xam export XenRust implements (`XexGetProcedureAddress`):
+    /// a `blr` stub that `handle_indirect` routes to `handle_import`.
+    pub fn xam_procedure(&self, ordinal: u16) -> Option<u32> {
+        if !crate::xam::is_handled_ordinal(ordinal)
+            && !JD2015_XAM_DYNAMIC_ORDINALS.contains(&ordinal)
+        {
+            return None;
+        }
+        let mut procs = self
+            .xam_procedures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((&addr, _)) = procs.iter().find(|&(_, &o)| o == ordinal) {
+            return Some(addr);
+        }
+        let addr = self.memory.alloc_system(4, 4).ok()?;
+        self.memory.write_be_u32(addr, 0x4E80_0020); // blr
+        procs.insert(addr, ordinal);
+        Some(addr)
     }
 
     pub fn main_module_handle(&self) -> u32 {
@@ -1117,8 +1183,17 @@ impl XenRuntime {
         if should_log {
             let lib = if lib_id == 0 { "xboxkrnl" } else { "xam" };
             eprintln!(
-                "[import #{n}] {lib}!0x{ordinal:04X} (r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X}) LR=0x{:08X} PCR=0x{:X}",
-                ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.lr, ctx.r[13]
+                "[import #{n}] {lib}!0x{ordinal:04X} (r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} r7=0x{:X} r8=0x{:X} r9=0x{:X} r10=0x{:X}) LR=0x{:08X} PCR=0x{:X}",
+                ctx.r[3],
+                ctx.r[4],
+                ctx.r[5],
+                ctx.r[6],
+                ctx.r[7],
+                ctx.r[8],
+                ctx.r[9],
+                ctx.r[10],
+                ctx.lr,
+                ctx.r[13]
             );
         }
         match lib_id {
@@ -1166,6 +1241,17 @@ impl XenRuntime {
             unsafe {
                 f(ctx);
             }
+            INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
+            return;
+        }
+        let xam_ordinal = self
+            .xam_procedures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&target)
+            .copied();
+        if let Some(ordinal) = xam_ordinal {
+            self.handle_import(ctx, 1, ordinal);
             INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
             return;
         }

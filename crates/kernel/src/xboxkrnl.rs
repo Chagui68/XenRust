@@ -1056,11 +1056,19 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         0x0197 => {
-            // XexGetProcedureAddress(handle, ordinal_or_name, out_addr_ptr)
+            // XexGetProcedureAddress(handle, ordinal_or_name, out_addr_ptr): JD2015 only looks up
+            // xam ordinals (XexGetModuleHandle hands every module the same handle).
+            let proc = (a1 < 0x1_0000)
+                .then(|| rt.xam_procedure(a1 as u16))
+                .flatten();
             if a2 != 0 {
-                mem.write_be_u32(a2, 0);
+                mem.write_be_u32(a2, proc.unwrap_or(0));
             }
-            0xC000_0139 // STATUS_ENTRYPOINT_NOT_FOUND
+            if proc.is_some() {
+                u64::from(status::SUCCESS)
+            } else {
+                0xC000_0139 // STATUS_ENTRYPOINT_NOT_FOUND
+            }
         }
         0x0199 => {
             // XexLoadImage(name_ptr, flags, min_ver, out_handle_ptr)
