@@ -846,7 +846,7 @@ mod tests {
             0
         );
         assert_eq!(wait(&mut ctx, ev), status::TIMEOUT, "no skeleton yet");
-        rt.update_skeleton(xenrust_kinect::standing_player());
+        rt.update_skeleton(xenrust_kinect::standing_player(0.0));
         assert_eq!(wait(&mut ctx, ev), 0, "a new skeleton ends a NUI frame");
         assert_eq!(wait(&mut ctx, ev), status::TIMEOUT);
 
@@ -866,7 +866,7 @@ mod tests {
             rt.memory.read_be_u64(frame),
         );
         assert_eq!(rt.memory.read_be_u32(frame + 0x30), 2, "slot 0 tracked");
-        rt.update_skeleton(xenrust_kinect::standing_player());
+        rt.update_skeleton(xenrust_kinect::standing_player(0.0));
         nui_hook_call(
             &rt,
             &mut ctx,

@@ -56,6 +56,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   `xenrust recompile` + `xenrust link`) para abrir la ventana nativa `wgpu` 1280x720 con el Kinect por webcam.
   Teclas: Enter = A, Esc = B, Espacio = Start, flechas = cruceta (en Welcome: derecha y luego A).
   Con la webcam, ponerse delante en "Step in!" de una canción y decir si arranca y sigue el baile.
+- Cursor de la cámara: con `--webcam`, en Welcome levantar la mano derecha delante del pecho.
+  Debe salir la mano blanca y seguir a la mano real. Bailar una canción entera y decir si se
+  pausa sola. Si se pausa bailando, el siguiente paso son imágenes de profundidad con índice
+  de jugador sintéticas (ADR-016 las dejó fuera).
 
 ## Registro
 
@@ -198,4 +202,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   El decodificador leía la fila 0, toda en cero, y el dibujo aditivo de negro no se veía.
   `TextureFetch` lee `packed_mips` (palabra 5, bit 11) y `to_rgba8` suma el desplazamiento.
   `XENOS_TRACE_DRAWS` ahora también lista las texturas con su modo de borde.
-
+- 2026-12-09: la mano de la cámara mueve el cursor. `GRAVITY` (normal a la gravedad de cada
+  frame) apuntaba hacia abajo. El juego nivela el esqueleto con ella, lo veía cabeza abajo y
+  dejaba el cursor quieto en la esquina inferior derecha. Ahora apunta hacia arriba como el suelo,
+  y el cursor sigue a la mano (`XENRUST_FAKE_PLAYER=hand`: la mano derecha da círculos delante
+  del pecho). Con el esqueleto derecho, el juego pausa la canción si el bailarín falla todos los
+  pasos y la reanuda solo: el jugador falso quieto pausaba a los 4 s. Ahora se balancea 1 cm y
+  pausa a los ~24 s. Un bailarín real puntúa pasos; queda para probar con la cámara.

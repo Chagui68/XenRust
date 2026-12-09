@@ -74,10 +74,33 @@ impl Kinect {
     }
 }
 
-/// One frame with a person standing still 2.5 m in front of the camera: lets the game start a
-/// song with nobody at the webcam (unattended runs, `XENRUST_FAKE_PLAYER`).
-pub fn standing_player() -> SkeletonFrame {
-    Tracker::default().frame(&[joints::synthetic(2.5, 0.0)], 0.033)
+/// One frame with a person standing 2.5 m in front of the camera, swaying 1 cm sideways with
+/// `phase` (radians): lets the game start a song with nobody at the webcam (unattended runs,
+/// `XENRUST_FAKE_PLAYER`). The game pauses a song whose dancer misses every move and resumes by
+/// itself: a frozen skeleton pauses about 4 s in, this sway (2.2 px is 1 cm at 2.5 m) about 24 s.
+pub fn standing_player(phase: f32) -> SkeletonFrame {
+    Tracker::default().frame(&[joints::synthetic(2.5, 2.2 * phase.sin())], 0.033)
+}
+
+/// The standing player with the right hand up in front of the chest, circling once per
+/// `2 * PI` of `phase` (`XENRUST_FAKE_PLAYER=hand`): the gesture that takes the menu cursor.
+pub fn hand_up_player(phase: f32) -> SkeletonFrame {
+    let mut pose = joints::synthetic(2.5, 0.0);
+    let (x, y) = (-0.25 + 0.2 * phase.cos(), -0.45 + 0.2 * phase.sin());
+    // MediaPipe right arm: elbow 14, wrist 16, hand points 18/20/22; x < 0 is the person's right.
+    for (i, dx, dy, z) in [
+        (14, -0.05, 0.25, -0.1),
+        (16, 0.0, 0.0, -0.3),
+        (18, 0.0, -0.08, -0.33),
+        (20, 0.0, -0.08, -0.33),
+        (22, 0.02, -0.05, -0.33),
+    ] {
+        let (wx, wy) = (x + dx, y + dy);
+        pose.world[i] = [wx, wy, z];
+        pose.image[i].x = (320.0 + wx * joints::FOCAL_PX / 2.5) / pose::WIDTH as f32;
+        pose.image[i].y = (240.0 + wy * joints::FOCAL_PX / 2.5) / pose::HEIGHT as f32;
+    }
+    Tracker::default().frame(&[pose], 0.033)
 }
 
 #[cfg(test)]
@@ -86,11 +109,40 @@ mod tests {
 
     #[test]
     fn standing_player_is_one_tracked_skeleton_on_the_floor() {
-        let f = standing_player();
+        let f = standing_player(0.0);
         assert_eq!(f.skeletons[0].state, 2);
         assert_ne!(f.skeletons[0].tracking_id, 0);
         assert!(f.skeletons[1..].iter().all(|s| s.state == 0));
         assert!(f.floor[3] > 0.5, "floor below the camera: {:?}", f.floor);
+    }
+
+    #[test]
+    fn the_standing_player_sways_so_the_game_never_sees_a_frozen_skeleton() {
+        // A bit-identical skeleton every frame pauses the song about 4 s in.
+        let x =
+            |phase: f32| standing_player(phase).skeletons[0].joints[frame::joint::HIP_CENTER][0];
+        let sway = (x(std::f32::consts::FRAC_PI_2) - x(-std::f32::consts::FRAC_PI_2)).abs();
+        assert!((0.01..0.05).contains(&sway), "sway {sway} m");
+    }
+
+    #[test]
+    fn the_fake_hand_circles_in_front_of_the_right_shoulder() {
+        use frame::joint::{HAND_R, SHOULDER_R};
+        let hands: Vec<[f32; 3]> = (0..4)
+            .map(|q| {
+                let s = hand_up_player(q as f32 * std::f32::consts::FRAC_PI_2).skeletons[0];
+                assert!(
+                    s.joints[HAND_R][2] < s.joints[SHOULDER_R][2] - 0.2,
+                    "in front"
+                );
+                s.joints[HAND_R]
+            })
+            .collect();
+        let span = |i: usize| {
+            hands.iter().map(|h| h[i]).fold(f32::MIN, f32::max)
+                - hands.iter().map(|h| h[i]).fold(f32::MAX, f32::min)
+        };
+        assert!(span(0) > 0.3 && span(1) > 0.3, "circles: {hands:?}");
     }
 
     fn median(mut v: Vec<f32>) -> f32 {

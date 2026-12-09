@@ -232,12 +232,22 @@ fn default_game_path() -> PathBuf {
 }
 
 fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
-    if std::env::var_os("XENRUST_FAKE_PLAYER").is_some() {
-        println!("Fake Kinect player standing 2.5 m away (XENRUST_FAKE_PLAYER)");
+    if let Some(fake) = std::env::var_os("XENRUST_FAKE_PLAYER") {
+        let hand = fake == "hand";
+        println!(
+            "Fake Kinect player standing 2.5 m away{} (XENRUST_FAKE_PLAYER)",
+            if hand { ", right hand up" } else { "" }
+        );
         let rt = Arc::clone(rt);
+        let rt_start = std::time::Instant::now();
         std::thread::spawn(move || {
             loop {
-                rt.update_skeleton(xenrust_kinect::standing_player());
+                let turns = rt_start.elapsed().as_secs_f32() * std::f32::consts::TAU;
+                rt.update_skeleton(if hand {
+                    xenrust_kinect::hand_up_player(turns / 8.0)
+                } else {
+                    xenrust_kinect::standing_player(turns)
+                });
                 std::thread::sleep(Duration::from_millis(33));
             }
         });

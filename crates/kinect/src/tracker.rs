@@ -4,8 +4,10 @@ use crate::frame::{SkeletonFrame, joint};
 use crate::joints::skeleton_from_pose;
 use crate::pose::Pose;
 
-/// Gravity normal written in every frame. Not confirmed against the game yet (part 3).
-pub const GRAVITY: [f32; 4] = [0.0, -1.0, 0.0, 0.0];
+/// Gravity normal of a level camera: up, like the floor normal (Kinect Adventures takes it as
+/// (-x, y, z) of the accelerometer, y > 0 when level). The game levels each skeleton with it
+/// before the hand cursor; pointing down turned them upside down and froze the cursor.
+pub const GRAVITY: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 /// Time constant of the floor height smoothing, in seconds.
 pub const FLOOR_TAU_S: f32 = 1.0;
 /// How long nobody must be seen before the player's tracking id is released. Pose tracking
@@ -75,6 +77,13 @@ mod tests {
         let seen = t.frame(&[synthetic(2.5, 0.0)], 0.033).floor;
         assert!((seen[3] - 0.85).abs() < 0.01);
         assert_eq!(t.frame(&[], 0.033).floor, seen);
+    }
+
+    #[test]
+    fn gravity_normal_points_up_like_the_floor_normal() {
+        let f = Tracker::default().frame(&[synthetic(2.5, 0.0)], 0.033);
+        let dot: f32 = (0..3).map(|i| f.gravity[i] * f.floor[i]).sum();
+        assert!(dot > 0.99, "gravity {:?} floor {:?}", f.gravity, f.floor);
     }
 
     #[test]
