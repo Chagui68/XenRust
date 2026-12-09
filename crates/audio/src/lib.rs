@@ -83,7 +83,10 @@ impl AudioSystem {
     /// `(callback, r3 argument)` of each registered client, for the audio thread to call.
     pub fn clients(&self) -> Vec<(u32, u32)> {
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.iter().map(|c| (c.callback_guest_addr, c.callback_arg)).collect()
+        clients
+            .iter()
+            .map(|c| (c.callback_guest_addr, c.callback_arg))
+            .collect()
     }
 
     /// Unregisters a client (`XAudioUnregisterRenderDriverClient`).

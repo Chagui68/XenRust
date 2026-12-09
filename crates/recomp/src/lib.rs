@@ -421,7 +421,15 @@ mod tests {
             let mut code_b = Vec::new();
             code_b.extend_from_slice(&insn_b0.to_be_bytes());
             code_b.extend_from_slice(&insn_b1.to_be_bytes());
-            translate_function(&mut module, &mut b, &info_b, &code_b, &known, helpers, false);
+            translate_function(
+                &mut module,
+                &mut b,
+                &info_b,
+                &code_b,
+                &known,
+                helpers,
+                false,
+            );
             b.finalize(module.target_config());
         }
         module.define_function(fid_b, &mut ctx_ir).unwrap();
@@ -453,7 +461,9 @@ mod tests {
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(types::I64));
-        let fid = module.declare_function("sub_82002000", Linkage::Export, &sig).unwrap();
+        let fid = module
+            .declare_function("sub_82002000", Linkage::Export, &sig)
+            .unwrap();
         let known = BTreeMap::from([(addr, fid)]);
         let info = FunctionInfo {
             start: addr,

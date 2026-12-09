@@ -8,8 +8,8 @@ pub mod vmx;
 
 pub use context::{CpuContext, XER_CA, XER_OV, XER_SO, ctx_offset};
 pub use interp::{
-    FALLBACK_PROFILE, InterpreterHooks, NoopHooks, StepOutcome, eval_branch_condition, fallback_hits,
-    ppc_mask32, ppc_mask64, run_until, step_instruction, xenrust_exec_fallback,
+    FALLBACK_PROFILE, InterpreterHooks, NoopHooks, StepOutcome, eval_branch_condition,
+    fallback_hits, ppc_mask32, ppc_mask64, run_until, step_instruction, xenrust_exec_fallback,
 };
 pub use memory::{GuestMemory, MMIO_END, MMIO_START, MemoryError};
 

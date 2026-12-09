@@ -38,14 +38,14 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 5.4 | Arranque: cargar la imagen y llegar al bucle principal del juego | done (`generated/jd2015_native.exe` ejecuta nativamente 12 s sin fallos: 634,284 llamadas kernel/XAM en 119 ordinals, 31 hilos reales, 63 archivos ISO, 73 paquetes PM4, XAudio2, XInput y Kinect NUI) |
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
 | 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan memexport: ~70 draws de un punto por frame con máscara de color 0) |
-| 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM y resolves a memoria invitada funcionan; faltan mips, 3D/cube, MSAA y resolves de depth) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` dibuja listas, strips, fans, quads y rect lists; resolves en la GPU (ADR-018); ~11-12 swaps/s en la canción; faltan caché de vertex buffers y un hilo de CP asíncrono) |
+| 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM, alias `mode 5` D24S8->RGBA8 (ADR-019) y resolves en GPU (ADR-018) funcionan; faltan mips, 3D/cube y resolves de depth) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` con slicing de vertex buffers, arenas reutilizables, batching por `RenderPass`, caché de `BindGroup`, `PipelineKey` normalizado, CP asíncrono y lectura de vuelta doble buffer (ADR-019): 20-34 swaps/s en "Happy" incluso con sync y >60 swaps/s en menús; falta limitar swaps en menús al vblank de 60 Hz) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
 | 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (con `XENRUST_FAKE_PLAYER` "Happy" se juega entera, con bailarín; faltan pictogramas sin copias, música XMA2, velocidad y la prueba del usuario con la webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; falta re-verificar pictogramas en vivo dentro de "Happy" con script de pulsaciones actualizado, música XMA2 etapa B, VMX128 nativo para Bink a 30 fps, aviso de guardado y prueba del usuario con webcam) |
 
 ## Necesita al usuario
 
@@ -118,3 +118,30 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   con posiciones en constantes indexadas por `a0` (`c[25..32 + 8*quad]`, `c[153 + a0]`); los quads sin
   usar se dibujan con posiciones viejas. Sospechoso principal: `LOAD_ALU_CONSTANT` ignora el tipo
   (bits 16-23). Siguiente: volcar `c25`-`c168` de ese dibujo y compararlo con Xenia.
+- 2026-12-08: (Antigravity / Gemini) Ruta rápida del renderer Xenos, CP asíncrono y fix raíz de
+  pictogramas encimados (ADR-019):
+  - `crates/gpu/src/pm4.rs`: corregido `constant_base` para `SET_CONSTANT`/`LOAD_ALU_CONSTANT`
+    (bits 16-23) y writeback de `CP_RB_RPTR` en cada `XE_SWAP`.
+  - `crates/gpu/src/translate.rs` + `xenos.rs` + `cpu/src/memory.rs`: `VertexFetchSlice` +
+    `read_bytes_into` suben solo los vértices accedidos (263 MiB en "Happy" vs 24.8 GB antes, 94x
+    menos); cuatro arenas reutilizables, batching por `RenderPass`, caché de `BindGroup`,
+    `PipelineKey` normalizado (`shader compile` baja de 48.5 s a 0.20-0.53 s), `cpu_epoch` por
+    swap y lectura de vuelta doble buffer (`gpu wait` baja de 57 s a 32-47 ms).
+  - `crates/kernel/src/runtime.rs` + `xboxkrnl.rs`: hilo dedicado `xenrust-gpu-cp` con
+    `CP_RB_WPTR`/`CP_RB_RPTR` atómicos y `thread::yield_now()` en `KeDelayExecutionThread(0)`
+    (llamadas a `0x005A` bajan 195x: 45.6 M -> 234 k en 30 s). En "Happy" (con `sync_swap`): 20-34
+    swaps/s (antes 11-12); en menús sin sync: 13,910 swaps en 165 s (`draw` 27.9 s para 667,730
+    dibujos). Nota: en menús rápidos el swap supera 60 Hz; conviene acotarlo al vblank nativo.
+  - Causa raíz probada de pictogramas/letras/brillo/estrellas encimados: descartados `a0` y
+    `LOAD_ALU_CONSTANT`. `D3DDevice::Clear` limpia EDRAM base 0 mediante `RB_MODECONTROL = 5`
+    (`kDepthOnly`, 4x MSAA `D24S8`, `RB_DEPTH_INFO = 0`, `RB_STENCILREFMASK = 0x00FF00FF`, `z = 1`).
+    Sin alias depth->color, `targets[(0, 1280)]` quedaba con `A = 0` siempre (`mask = 7` en los
+    dibujos RGB), el resolve a `0AABF000` llevaba `A = 0` y `ps 978cda52` descartaba los 921,600
+    píxeles en cada frame sin video Bink nuevo. Implementado alias `mode 5` D24S8->RGBA8 y validado
+    con test unitario (`126/126` tests en verde) y arranque/menús en vivo; pendiente corrida en
+    "Happy" con timestamps de pulsaciones reajustados para la nueva velocidad.
+  - Perfilados fallbacks VMX128 en video Bink (`run_bink35.log`, top: `Vsldoi128` 26.1 M,
+    `Vmrghw128` 10.3 M, `Lvlx128` 8.9 M, `Stvewx128` 6.2 M, `Lvrx128` 5.5 M, `Vcsxwfp128` 4.7 M,
+    `Mtmsrd` 2.6 M no-op), inspeccionado `happy.wav.ckd` (XMA2 tag `0x166`, 48 kHz estéreo, 1
+    stream, encVer 4, 1945 bloques) y verificado que ninguno de los 37 shaders volcados usa
+    memexport (`prim 1` con `vs 87c022b9` y `mask = 0` es un flush dummy de D3D).

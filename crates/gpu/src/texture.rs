@@ -120,7 +120,10 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
             swap_endian(&mut block[..bpb], t.endian);
             let texels = decode_block(t.format, &block[..bpb]);
             for (i, c) in texels.iter().enumerate().take((bw * bw) as usize) {
-                let (x, y) = ((bx * bw) as usize + i % bw as usize, (by * bw) as usize + i / bw as usize);
+                let (x, y) = (
+                    (bx * bw) as usize + i % bw as usize,
+                    (by * bw) as usize + i / bw as usize,
+                );
                 if x < w && y < h {
                     let o = (y * w + x) * 4;
                     out[o..o + 4].copy_from_slice(&swizzle(*c, t.swizzle));
@@ -134,8 +137,16 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
 /// Xenos `GpuSwap` on guest bytes, leaving them little-endian.
 pub(crate) fn swap_endian(b: &mut [u8], endian: u32) {
     match endian {
-        1 => b.as_chunks_mut::<2>().0.iter_mut().for_each(|c| c.swap(0, 1)),
-        2 => b.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c.reverse()),
+        1 => b
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .for_each(|c| c.swap(0, 1)),
+        2 => b
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|c| c.reverse()),
         3 => b.as_chunks_mut::<4>().0.iter_mut().for_each(|c| {
             c.swap(0, 2);
             c.swap(1, 3);
@@ -174,18 +185,33 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
         3 => {
             let v = u16_at(0);
             let a = if v >> 15 != 0 { 255 } else { 0 };
-            [expand(v & 31, 5), expand((v >> 5) & 31, 5), expand((v >> 10) & 31, 5), a]
+            [
+                expand(v & 31, 5),
+                expand((v >> 5) & 31, 5),
+                expand((v >> 10) & 31, 5),
+                a,
+            ]
         }
         4 | 5 => {
             let v = u16_at(0);
             let (xb, yb) = if format == 4 { (5, 6) } else { (6, 5) };
             let z = expand(v >> (xb + yb), 16 - xb - yb);
-            [expand(v & ((1 << xb) - 1), xb), expand((v >> xb) & ((1 << yb) - 1), yb), z, z]
+            [
+                expand(v & ((1 << xb) - 1), xb),
+                expand((v >> xb) & ((1 << yb) - 1), yb),
+                z,
+                z,
+            ]
         }
         6 | 14 => [b[0], b[1], b[2], b[3]],
         7 => {
             let v = u32_at(0);
-            [expand(v & 1023, 10), expand((v >> 10) & 1023, 10), expand((v >> 20) & 1023, 10), expand(v >> 30, 2)]
+            [
+                expand(v & 1023, 10),
+                expand((v >> 10) & 1023, 10),
+                expand((v >> 20) & 1023, 10),
+                expand(v >> 30, 2),
+            ]
         }
         10 => [b[0], b[1], b[1], b[1]],
         15 => {
@@ -194,7 +220,11 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
         }
         16 | 17 => {
             let v = u32_at(0);
-            let bits = if format == 16 { [11, 11, 10] } else { [10, 11, 11] };
+            let bits = if format == 16 {
+                [11, 11, 10]
+            } else {
+                [10, 11, 11]
+            };
             let x = expand(v & ((1 << bits[0]) - 1), bits[0]);
             let y = expand((v >> bits[0]) & ((1 << bits[1]) - 1), bits[1]);
             let z = expand(v >> (bits[0] + bits[1]), bits[2]);
@@ -234,12 +264,19 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
 
 fn rgb565(v: u16) -> [u32; 3] {
     let v = u32::from(v);
-    [u32::from(expand(v >> 11, 5)), u32::from(expand((v >> 5) & 63, 6)), u32::from(expand(v & 31, 5))]
+    [
+        u32::from(expand(v >> 11, 5)),
+        u32::from(expand((v >> 5) & 63, 6)),
+        u32::from(expand(v & 31, 5)),
+    ]
 }
 
 /// A BC1 color block; `punch_through` enables the 3-color + transparent mode of DXT1.
 fn bc1(b: &[u8], punch_through: bool) -> [[u8; 4]; 16] {
-    let (c0, c1) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
+    let (c0, c1) = (
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+    );
     let (p0, p1) = (rgb565(c0), rgb565(c1));
     let mix = |a: u32, b: u32, wa: u32, wb: u32| ((a * wa + b * wb) / (wa + wb)) as u8;
     let mut pal = [[0u8; 4]; 4];
@@ -276,12 +313,19 @@ fn bc3_alpha(b: &[u8]) -> [u8; 16] {
         }
         pal[7] = 255;
     }
-    let bits = b[2..8].iter().rev().fold(0u64, |acc, &v| (acc << 8) | u64::from(v));
+    let bits = b[2..8]
+        .iter()
+        .rev()
+        .fold(0u64, |acc, &v| (acc << 8) | u64::from(v));
     std::array::from_fn(|i| pal[((bits >> (3 * i)) & 7) as usize])
 }
 
 pub(crate) fn half_to_f32(h: u16) -> f32 {
-    let (s, e, m) = (u32::from(h >> 15), u32::from((h >> 10) & 31), u32::from(h & 1023));
+    let (s, e, m) = (
+        u32::from(h >> 15),
+        u32::from((h >> 10) & 31),
+        u32::from(h & 1023),
+    );
     let bits = match (e, m) {
         (0, 0) => s << 31,
         (0, _) => return if s != 0 { -1.0 } else { 1.0 } * m as f32 * 2f32.powi(-24),
@@ -408,7 +452,10 @@ mod tests {
         let rgba = to_rgba8(&data, &argb_fetch(false, w, h)).expect("8888 decodes");
         let i = ((2 * w + 39) * 4) as usize;
         let v = texel(39, 2);
-        assert_eq!(rgba[i..i + 4], [(v >> 16) as u8, (v >> 8) as u8, v as u8, 0x80]);
+        assert_eq!(
+            rgba[i..i + 4],
+            [(v >> 16) as u8, (v >> 8) as u8, v as u8, 0x80]
+        );
     }
 
     #[test]

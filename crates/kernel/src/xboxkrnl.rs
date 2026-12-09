@@ -206,14 +206,19 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x005A => {
             // KeDelayExecutionThread(mode, alertable, interval_ptr)
+            let mut slept = false;
             if a2 != 0 {
                 let raw = mem.read_be_u64(a2) as i64;
                 if raw < 0 {
                     let us = ((-raw) / 10).min(100_000) as u64;
                     if us > 0 {
                         std::thread::sleep(Duration::from_micros(us));
+                        slept = true;
                     }
                 }
+            }
+            if !slept {
+                std::thread::yield_now();
             }
             u64::from(status::SUCCESS)
         }
@@ -802,8 +807,12 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         // =========================================================================
         0x01C3 => {
             // VdInitializeRingBuffer(ptr, size_log2)
-            let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-            gpu.initialize_ring_buffer(a0, a1);
+            {
+                let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                gpu.initialize_ring_buffer(a0, a1);
+            }
+            rt.reset_cp_ptrs();
+            rt.start_cp_thread();
             0
         }
         0x01B6 => {
@@ -939,7 +948,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x0226 => {
             // XMAReleaseContext(context_ptr)
-            rt.audio.free_xma_context(a0.wrapping_sub(rt.xma_contexts) / 64);
+            rt.audio
+                .free_xma_context(a0.wrapping_sub(rt.xma_contexts) / 64);
             u64::from(status::SUCCESS)
         }
         0x034C => {
@@ -1094,7 +1104,12 @@ fn current_kthread(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
 }
 
 /// The guest object behind a handle, including the current-thread pseudo handle.
-pub(crate) fn handle_object(rt: &XenRuntime, mem: &GuestMemory, ctx: &CpuContext, handle: u32) -> Option<u32> {
+pub(crate) fn handle_object(
+    rt: &XenRuntime,
+    mem: &GuestMemory,
+    ctx: &CpuContext,
+    handle: u32,
+) -> Option<u32> {
     if handle == CURRENT_THREAD {
         return Some(current_kthread(mem, ctx));
     }

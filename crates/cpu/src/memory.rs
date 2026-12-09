@@ -315,14 +315,23 @@ impl GuestMemory {
         if len == 0 {
             return Vec::new();
         }
-        let _ = self.commit(guest_addr, len as u32);
         let mut out = vec![0u8; len];
+        self.read_bytes_into(guest_addr, &mut out);
+        out
+    }
+
+    /// Reads `out.len()` bytes out of guest virtual memory into `out` without allocating.
+    pub fn read_bytes_into(&self, guest_addr: u32, out: &mut [u8]) {
+        let len = out.len();
+        if len == 0 {
+            return;
+        }
+        let _ = self.commit(guest_addr, len as u32);
         // SAFETY: `commit` ensures the pages inside our 4 GiB reservation are readable.
         unsafe {
             let src = self.base.add(guest_addr as usize);
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
         }
-        out
     }
 
     /// Reads a null-terminated ASCII/UTF-8 C string from guest memory (capped at `max_len`).
@@ -667,5 +676,16 @@ mod tests {
         let v = mem.alloc_virtual(0, 0x1_0000, true).unwrap();
         mem.write_be_u32(v, 7);
         assert_eq!(mem.read_be_u32(v), 7);
+    }
+
+    #[test]
+    fn read_bytes_into_matches_read_bytes() {
+        let mem = GuestMemory::new().unwrap();
+        let addr = mem.alloc_virtual(0, 0x1000, true).unwrap();
+        let src: Vec<u8> = (0u8..=255).collect();
+        mem.write_bytes(addr, &src).unwrap();
+        let mut dst = vec![0u8; src.len()];
+        mem.read_bytes_into(addr, &mut dst);
+        assert_eq!(dst, mem.read_bytes(addr, src.len()));
     }
 }

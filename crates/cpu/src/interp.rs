@@ -1364,7 +1364,10 @@ mod tests {
         // console (and Xenia) test CTR's low 32 bits, so the loop runs once, not 4 billion times.
         let mut ctx = CpuContext::new(std::ptr::null_mut(), std::ptr::null_mut());
         ctx.ctr = 0x1_0000_0001;
-        assert!(!eval_branch_condition(&mut ctx, 16, 0), "bdnz falls through");
+        assert!(
+            !eval_branch_condition(&mut ctx, 16, 0),
+            "bdnz falls through"
+        );
         assert_eq!(ctx.ctr, 0x1_0000_0000);
         ctx.ctr = 0x1_0000_0001;
         assert!(eval_branch_condition(&mut ctx, 18, 0), "bdz branches");

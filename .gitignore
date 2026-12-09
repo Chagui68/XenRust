@@ -12,3 +12,4 @@
 /crates/kinect/tests/pose_golden/
 # IDE settings stay local.
 /.idea/
+tools/

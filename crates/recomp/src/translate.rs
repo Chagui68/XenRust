@@ -159,7 +159,9 @@ pub fn translate_function<M: Module>(
     if probe {
         // A probe reports the function's guest address as a hook id (>= 0x8000_0000) on entry.
         let fref = module.declare_func_in_func(helpers.call_hook, builder.func);
-        let id = builder.ins().iconst(types::I32, i64::from(func.start as i32));
+        let id = builder
+            .ins()
+            .iconst(types::I32, i64::from(func.start as i32));
         builder.ins().call(fref, &[ctx, id]);
     }
 

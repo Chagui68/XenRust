@@ -86,6 +86,13 @@ pub struct XenRuntime {
     interrupt_queue: Mutex<Vec<u32>>,
     interrupt_cv: Condvar,
     interrupt_thread_started: AtomicBool,
+    /// Async GPU Command Processor thread state (ADR-019): lock-free WPTR/RPTR and wake condvar.
+    cp_thread_started: AtomicBool,
+    cp_wptr: AtomicU32,
+    cp_rptr: AtomicU32,
+    cp_vblanks: AtomicU32,
+    cp_wake_seq: Mutex<u64>,
+    cp_wake_cv: Condvar,
     audio_thread_started: AtomicBool,
     latest_frame: Mutex<Option<PresentedFrame>>,
     /// Where `LoadShader` microcode is saved (`--dump-shaders`), one file per distinct shader.
@@ -105,7 +112,8 @@ pub struct XenRuntime {
 impl XenRuntime {
     pub fn new() -> Result<Self, MemoryError> {
         let memory = GuestMemory::new()?;
-        let xma_contexts = memory.alloc_physical(xenrust_audio::MAX_XMA_CONTEXTS as u32 * 64, 256)?;
+        let xma_contexts =
+            memory.alloc_physical(xenrust_audio::MAX_XMA_CONTEXTS as u32 * 64, 256)?;
         Ok(Self {
             memory,
             vfs: VirtualFs::new(),
@@ -143,6 +151,12 @@ impl XenRuntime {
             interrupt_queue: Mutex::new(Vec::new()),
             interrupt_cv: Condvar::new(),
             interrupt_thread_started: AtomicBool::new(false),
+            cp_thread_started: AtomicBool::new(false),
+            cp_wptr: AtomicU32::new(0),
+            cp_rptr: AtomicU32::new(0),
+            cp_vblanks: AtomicU32::new(0),
+            cp_wake_seq: Mutex::new(0),
+            cp_wake_cv: Condvar::new(),
             audio_thread_started: AtomicBool::new(false),
             latest_frame: Mutex::new(None),
             shader_dump_dir: OnceLock::new(),
@@ -384,7 +398,9 @@ impl XenRuntime {
     /// `(addr, calls, ms of the first call, ms of the last call)` per probed function, by address.
     pub fn probe_counts(&self) -> Vec<(u32, u64, u64, u64)> {
         let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
-        p.iter().map(|(&a, &(n, first, last))| (a, n, first, last)).collect()
+        p.iter()
+            .map(|(&a, &(n, first, last))| (a, n, first, last))
+            .collect()
     }
 
     pub fn latest_skeleton(&self) -> SkeletonFrame {
@@ -662,19 +678,41 @@ impl XenRuntime {
         if addr & 0xFFFF_0000 == xenrust_audio::xma::APU_MMIO_BASE {
             return self.audio.apu.mmio_read32(addr, self.xma_contexts);
         }
-        self.gpu.lock().unwrap_or_else(|e| e.into_inner()).mmio_read32(addr)
+        if self.cp_thread_started.load(Ordering::Acquire) {
+            let idx = ((addr & 0xFFFF) / 4) as usize;
+            if idx == xenrust_gpu::pm4::reg::CP_RB_RPTR {
+                return self.cp_rptr.load(Ordering::Acquire);
+            }
+            if idx == xenrust_gpu::pm4::reg::CP_RB_WPTR {
+                return self.cp_wptr.load(Ordering::Acquire);
+            }
+        }
+        self.gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mmio_read32(addr)
     }
 
     /// An MMIO write: the APU's XMA registers (ADR-017) or the GPU's.
     pub fn mmio_write32(&self, addr: u32, val: u32) {
         if addr & 0xFFFF_0000 == xenrust_audio::xma::APU_MMIO_BASE {
-            self.audio.apu.mmio_write32(&self.memory, addr, val, self.xma_contexts);
+            self.audio
+                .apu
+                .mmio_write32(&self.memory, addr, val, self.xma_contexts);
             return;
         }
         self.gpu_mmio_write32(addr, val);
     }
 
     pub fn gpu_mmio_write32(&self, addr: u32, val: u32) {
+        let idx = ((addr & 0xFFFF) / 4) as usize;
+        if idx == xenrust_gpu::pm4::reg::CP_RB_WPTR
+            && self.cp_thread_started.load(Ordering::Acquire)
+        {
+            self.cp_wptr.store(val, Ordering::Release);
+            self.wake_cp();
+            return;
+        }
         let irqs = {
             let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
             gpu.mmio_write32(addr, val, &self.memory);
@@ -682,6 +720,70 @@ impl XenRuntime {
         };
         self.process_gpu_commands();
         self.queue_gfx_interrupts(irqs);
+    }
+
+    /// Resets lock-free WPTR/RPTR mirrors after `VdInitializeRingBuffer`.
+    pub fn reset_cp_ptrs(&self) {
+        self.cp_wptr.store(0, Ordering::Release);
+        self.cp_rptr.store(0, Ordering::Release);
+    }
+
+    /// Wakes the async Command Processor thread.
+    pub fn wake_cp(&self) {
+        let mut seq = self.cp_wake_seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.cp_wake_cv.notify_one();
+    }
+
+    /// Dedicated host thread that drains the PM4 ring buffer asynchronously so the guest PPC CPU
+    /// never blocks on wgpu rendering or swap readback when writing `CP_RB_WPTR` (ADR-019).
+    pub fn start_cp_thread(&self) {
+        if !self.native_threads_enabled.load(Ordering::Acquire)
+            || self.cp_thread_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            self.cp_thread_started.store(false, Ordering::Release);
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("xenrust-gpu-cp".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut seen = 0u64;
+                loop {
+                    {
+                        let seq = rt.cp_wake_seq.lock().unwrap_or_else(|e| e.into_inner());
+                        let seq = rt
+                            .cp_wake_cv
+                            .wait_while(seq, |s| *s == seen)
+                            .unwrap_or_else(|e| e.into_inner());
+                        seen = *seq;
+                    }
+                    loop {
+                        let wptr = rt.cp_wptr.load(Ordering::Acquire);
+                        let vblanks = rt.cp_vblanks.swap(0, Ordering::AcqRel);
+                        let (cmds, irqs, rptr) = {
+                            let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                            if vblanks > 0 {
+                                gpu.add_vblanks(vblanks);
+                            }
+                            gpu.set_write_ptr(wptr);
+                            gpu.drain_ring_buffer(&rt.memory);
+                            (gpu.take_commands(), gpu.take_interrupts(), gpu.read_ptr())
+                        };
+                        rt.cp_rptr.store(rptr, Ordering::Release);
+                        rt.handle_gpu_commands(cmds);
+                        rt.queue_gfx_interrupts(irqs);
+                        if rt.cp_wptr.load(Ordering::Acquire) == wptr
+                            && rt.cp_vblanks.load(Ordering::Acquire) == 0
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
     }
 
     /// Hands `PM4_INTERRUPT` CPU indexes to the interrupt thread.
@@ -801,14 +903,19 @@ impl XenRuntime {
                     }
                     if Instant::now() >= next_vblank {
                         next_vblank += frame;
-                        let irqs = {
-                            let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-                            gpu.vblank();
-                            gpu.drain_ring_buffer(&rt.memory);
-                            gpu.take_interrupts()
-                        };
-                        rt.process_gpu_commands();
-                        rt.queue_gfx_interrupts(irqs);
+                        if rt.cp_thread_started.load(Ordering::Acquire) {
+                            rt.cp_vblanks.fetch_add(1, Ordering::AcqRel);
+                            rt.wake_cp();
+                        } else {
+                            let irqs = {
+                                let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                                gpu.vblank();
+                                gpu.drain_ring_buffer(&rt.memory);
+                                gpu.take_interrupts()
+                            };
+                            rt.process_gpu_commands();
+                            rt.queue_gfx_interrupts(irqs);
+                        }
                         rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 0, 2);
                     }
                 }
@@ -890,6 +997,10 @@ impl XenRuntime {
             let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
             gpu.take_commands()
         };
+        self.handle_gpu_commands(cmds);
+    }
+
+    fn handle_gpu_commands(&self, cmds: Vec<GpuCommand>) {
         for cmd in cmds {
             match &cmd {
                 GpuCommand::LoadShader { stage, dwords } => {
@@ -918,7 +1029,8 @@ impl XenRuntime {
             {
                 let tex = xenrust_gpu::texture::TextureFetch::decode(fetch);
                 let (w, h, rgba) = match frame.or_else(|| {
-                    xenrust_gpu::texture::read_rgba8(&self.memory, &tex).map(|rgba| (tex.width, tex.height, rgba))
+                    xenrust_gpu::texture::read_rgba8(&self.memory, &tex)
+                        .map(|rgba| (tex.width, tex.height, rgba))
                 }) {
                     Some(f) => f,
                     None => {

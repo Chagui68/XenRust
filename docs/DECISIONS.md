@@ -228,3 +228,44 @@ orígenes) siguen el camino viejo. `XENRUST_READBACK_RESOLVE=1` vuelve a escribi
 memoria invitada.
 Consequences: El código del juego que lea un resolve con la CPU ve datos viejos, como en Xenia. Si un
 juego lo necesita, la variable de entorno lo arregla a costa de velocidad.
+
+## ADR-019: Ruta rápida del renderer Xenos, CP asíncrono y alias EDRAM depth-a-color
+Status: accepted (2026-12-08)
+Context: Tras ADR-018, "Happy" corría a ~11-12 swaps/s y mostraba pictogramas, letras, brillo del
+recuadro y barra de estrellas encimados en estelas entre frames de video Bink. El perfil mostró
+cuatro cuellos de botella y una causa raíz común para los artefactos visuales:
+1. Cada `DRAW_INDX` subía el vertex buffer entero (24.8 GB en 8 min) y creaba buffers/bind groups y
+   render passes por dibujo.
+2. El command processor (CP) drenaba el ring buffer de forma síncrona dentro del hilo del juego al
+   escribir `CP_RB_WPTR`, y `KeDelayExecutionThread(0)` giraba en ocupado sin ceder el hilo
+   (45.6 M llamadas en 30 s).
+3. `PipelineKey` distinguía estados sin efecto (p. ej. `depth_control` con Z desactivado o
+   `front_face` sin culling), causando decenas de segundos de compilación de pipelines.
+4. En Xbox 360, `D3DDevice::Clear` limpia buffers de color EDRAM de 32 bits mediante una pasada
+   `RB_MODECONTROL = 5` (`kDepthOnly`) 4x MSAA (`D24S8`) sobre la misma base EDRAM (`depth_base = 0`
+   alias con `color_base = 0`: `R = stencilref`, `G/B/A = d24`). Al ignorar ese alias, el canal alfa
+   de EDRAM base 0 quedaba en 0 permanentemente porque los dibujos posteriores usan `RB_COLOR_MASK = 7`
+   (solo RGB). Al resolver el video Bink a `0AABF000` con `A = 0`, el shader de fondo (`ps 978cda52`)
+   descartaba los 921,600 píxeles en cada frame intermedio sin video Bink nuevo, dejando sin borrar
+   los pictogramas y efectos de los frames previos.
+Decision:
+1. El traductor de shaders (`crates/gpu/src/translate.rs`) calcula rangos de acceso de cada `vfetch`
+   (`VertexFetchSlice`) para subir únicamente el rango de vértices usados por `vlist`; el renderer
+   (`crates/gpu/src/xenos.rs`) reutiliza cuatro arenas (`consts`, `draw`, `vdata`, `vlist`), agrupa
+   dibujos al mismo render target en un solo `RenderPass`, cachea `BindGroup`, normaliza
+   `PipelineKey`, evita re-hashear texturas dentro del mismo swap (`cpu_epoch`) y usa doble buffer
+   asíncrono para la lectura de vuelta del swap (manteniendo el reloj nativo de vblank a 60 Hz sin
+   destrabar la velocidad del juego).
+2. Un hilo dedicado del command processor (`xenrust-gpu-cp` en `crates/kernel/src/runtime.rs`)
+   drena el ring buffer de forma asíncrona con punteros atómicos `CP_RB_WPTR`/`CP_RB_RPTR` y
+   writeback tras cada `XE_SWAP`; `KeDelayExecutionThread(0)` cede con `thread::yield_now()`.
+3. En `RB_MODECONTROL = 5` (`kDepthOnly`) con formato `kD24S8` y escritura de profundidad/stencil
+   incondicional (`zfunc = Always` o `stencilzpass = Replace`), `xenos.rs` ejecuta el mismo vertex
+   shader contra el target `Rgba8Unorm` alias en `(depth_base, width)` con un fragment shader
+   incorporado que empaqueta `stencilref` en `R` y `round(z * 0xFFFFFF)` en `G/B/A` (respetando la
+   máscara de canales y compartiendo targets por formato host).
+Consequences: Los artefactos de estelas en pictogramas, letras, brillo y estrellas desaparecen de
+raíz sin hacks específicos del juego. El juego mantiene su cadencia nativa (vblank 60 Hz) con
+amplio margen de CPU/GPU (~50-60 swaps/s en menús, >30 swaps/s en canción, espera a la GPU en
+decenas de ms y compilación de shaders <1 s). La decodificación de video Bink2 sigue acotada por
+las instrucciones VMX128 aún en el intérprete (siguiente paso).

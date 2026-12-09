@@ -52,7 +52,10 @@ fn complete_overlapped(rt: &XenRuntime, ctx: &CpuContext, ov: u32, result: u32) 
     mem.write_be_u32(ov + 4, 0);
     mem.write_be_u32(ov + 0x18, result);
     let event = mem.read_be_u32(ov + 0xC);
-    if let Some(obj) = (event != 0).then(|| crate::xboxkrnl::handle_object(rt, mem, ctx, event)).flatten() {
+    if let Some(obj) = (event != 0)
+        .then(|| crate::xboxkrnl::handle_object(rt, mem, ctx, event))
+        .flatten()
+    {
         rt.dispatcher.set(mem, obj);
     }
     997
@@ -91,7 +94,11 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x0190 | 0x02AD => {
             // XamInputGetCapabilities(user_index, flags, caps_ptr) and
             // XamInputGetCapabilitiesEx(unk, user_index, flags, caps_ex_ptr): caps_ex has 12 more bytes.
-            let (user, caps, size) = if ordinal == 0x02AD { (a1, a3, 32) } else { (a0, a2, 20) };
+            let (user, caps, size) = if ordinal == 0x02AD {
+                (a1, a3, 32)
+            } else {
+                (a0, a2, 20)
+            };
             if caps != 0 {
                 let _ = mem.write_bytes(caps, &[0; 32][..size]);
             }
@@ -136,7 +143,11 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0xA0 // ERROR_BAD_ARGUMENTS
             } else {
                 let user = if a0 != 0 { mem.read_be_u32(a0) } else { 0xFF };
-                let key = rt.input.lock().unwrap_or_else(|e| e.into_inner()).get_keystroke(user);
+                let key = rt
+                    .input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_keystroke(user);
                 let mut out = [0u8; 8];
                 if let Ok(Some((vk, flags, idx))) = key {
                     out[..2].copy_from_slice(&vk.to_be_bytes());
@@ -338,8 +349,8 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x02EC => 0, // XamIsUIActive -> false
         0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x024F | 0x0259 | 0x025A
         | 0x025B | 0x025E | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4
-        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE
-        | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE | 0x02D5
+        | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
@@ -435,7 +446,8 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
             // NuiImageStreamOpen(type, resolution, flags, frame_limit, hNextFrameEvent, phStream)
             let out = ctx.r[8] as u32;
             if out != 0 {
-                rt.memory.write_be_u32(out, 0x4E55_4900 | (ctx.r[3] as u32 & 0xFF));
+                rt.memory
+                    .write_be_u32(out, 0x4E55_4900 | (ctx.r[3] as u32 & 0xFF));
             }
             ctx.r[3] = 0;
         }

@@ -122,6 +122,8 @@ pub struct CommandProcessor {
     /// Diagnostics: resolves per `[surface, color, depth, copy_control, dest_info, dest_pitch,
     /// window_offset, vf0 rect x0|y0<<16, x1|y1<<16]`.
     pub resolve_states: std::collections::BTreeMap<[u32; 9], u64>,
+    /// Diagnostics: constant packets per `[opcode, first register]`.
+    pub constant_packets: std::collections::BTreeMap<[u32; 2], u64>,
     /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
     pending_interrupts: Vec<u32>,
     /// Draws and resolves on the host GPU when set (ADR-014).
@@ -159,6 +161,7 @@ impl CommandProcessor {
             pending_commands: Vec::new(),
             draw_targets: Default::default(),
             resolve_states: Default::default(),
+            constant_packets: Default::default(),
             pending_interrupts: Vec::new(),
             renderer: None,
             active_vs: Vec::new(),
@@ -167,7 +170,11 @@ impl CommandProcessor {
     }
 
     fn set_shader(&mut self, stage: ShaderStage, dwords: &[u32]) {
-        let active = if stage == ShaderStage::Vertex { &mut self.active_vs } else { &mut self.active_ps };
+        let active = if stage == ShaderStage::Vertex {
+            &mut self.active_vs
+        } else {
+            &mut self.active_ps
+        };
         active.clear();
         active.extend_from_slice(dwords);
     }
@@ -183,6 +190,22 @@ impl CommandProcessor {
         self.vblank_counter = self.vblank_counter.wrapping_add(1);
     }
 
+    /// Advances the vblank counter by `n` ticks (used by the async CP thread).
+    pub fn add_vblanks(&mut self, n: u32) {
+        self.vblank_counter = self.vblank_counter.wrapping_add(n);
+    }
+
+    /// Updates `CP_RB_WPTR` without immediately draining (for async CP thread execution).
+    pub fn set_write_ptr(&mut self, val: u32) {
+        self.write_ptr = val;
+        self.regs[reg::CP_RB_WPTR] = val;
+    }
+
+    /// Current primary ring buffer read pointer (`CP_RB_RPTR`).
+    pub fn read_ptr(&self) -> u32 {
+        self.read_ptr
+    }
+
     fn record_target_stats(&mut self, mem: &GuestMemory) {
         let r = &self.regs;
         let key = [r[0x2000], r[0x2001], r[0x2002], r[reg::RB_MODECONTROL]];
@@ -190,22 +213,41 @@ impl CommandProcessor {
         if r[reg::RB_MODECONTROL] & 7 != 6 {
             return;
         }
-        let (vf0, vf1) = (r[reg::SHADER_CONSTANT_FETCH_BASE], r[reg::SHADER_CONSTANT_FETCH_BASE + 1]);
+        let (vf0, vf1) = (
+            r[reg::SHADER_CONSTANT_FETCH_BASE],
+            r[reg::SHADER_CONSTANT_FETCH_BASE + 1],
+        );
         let mut rect = [0u32; 2];
         if (vf1 >> 2) & 0xFF_FFFF == 6 {
             let va = mem.physical_to_virtual(vf0 & 0x1FFF_FFFC);
             let f: Vec<f32> = (0..6)
-                .map(|i| f32::from_bits(gpu_swap(mem.read_be_u32(va + i * 4).swap_bytes(), vf1 & 3).swap_bytes()))
+                .map(|i| {
+                    f32::from_bits(
+                        gpu_swap(mem.read_be_u32(va + i * 4).swap_bytes(), vf1 & 3).swap_bytes(),
+                    )
+                })
                 .collect();
             let (x0, x1) = (f[0].min(f[2]).min(f[4]), f[0].max(f[2]).max(f[4]));
             let (y0, y1) = (f[1].min(f[3]).min(f[5]), f[1].max(f[3]).max(f[5]));
-            rect = [x0 as u32 & 0xFFFF | (y0 as u32) << 16, x1 as u32 & 0xFFFF | (y1 as u32) << 16];
+            rect = [
+                x0 as u32 & 0xFFFF | (y0 as u32) << 16,
+                x1 as u32 & 0xFFFF | (y1 as u32) << 16,
+            ];
         }
         let src = (r[reg::RB_COPY_CONTROL] & 7) as usize;
-        let color = [0x2001, 0x2003, 0x2004, 0x2005].get(src).map_or(0, |&i| r[i]);
+        let color = [0x2001, 0x2003, 0x2004, 0x2005]
+            .get(src)
+            .map_or(0, |&i| r[i]);
         let key = [
-            r[0x2000], color, r[0x2002], r[reg::RB_COPY_CONTROL], r[reg::RB_COPY_DEST_INFO],
-            r[reg::RB_COPY_DEST_PITCH], r[0x2080], rect[0], rect[1],
+            r[0x2000],
+            color,
+            r[0x2002],
+            r[reg::RB_COPY_CONTROL],
+            r[reg::RB_COPY_DEST_INFO],
+            r[reg::RB_COPY_DEST_PITCH],
+            r[0x2080],
+            rect[0],
+            rect[1],
         ];
         *self.resolve_states.entry(key).or_insert(0) += 1;
     }
@@ -264,6 +306,7 @@ impl CommandProcessor {
         }
         let mask = self.ring_size_dwords - 1;
         let mut guard = 0usize;
+        let mut prev_frames = self.frame_counter;
         while self.read_ptr != self.write_ptr && guard < 1_000_000 {
             guard += 1;
             let mut stream = RingStream {
@@ -277,6 +320,14 @@ impl CommandProcessor {
                 break;
             }
             self.read_ptr = stream.pos;
+            if self.frame_counter != prev_frames {
+                prev_frames = self.frame_counter;
+                self.regs[reg::CP_RB_RPTR] = self.read_ptr;
+                if self.rptr_writeback_phys != 0 {
+                    let va = mem.physical_to_virtual(self.rptr_writeback_phys);
+                    mem.write_be_u32(va, self.read_ptr);
+                }
+            }
         }
         self.regs[reg::CP_RB_RPTR] = self.read_ptr;
         if self.rptr_writeback_phys != 0 {
@@ -439,31 +490,41 @@ impl CommandProcessor {
                 let cur = self.regs.get(dest).copied().unwrap_or(0);
                 self.write_reg(dest, (cur & and_val) | or_val);
             }
-            pm4_op::SET_CONSTANT | pm4_op::SET_CONSTANT2 if !payload.is_empty() => {
-                let offset_type = payload[0];
-                let index = (offset_type & 0x7FF) as usize;
-                let kind = (offset_type >> 16) & 0xFF;
-                let base = match kind {
-                    0 => reg::SHADER_CONSTANT_ALU_BASE + index,
-                    1 => reg::SHADER_CONSTANT_FETCH_BASE + index,
-                    2 => reg::SHADER_CONSTANT_BOOL_BASE + index,
-                    3 => reg::SHADER_CONSTANT_LOOP_BASE + index,
-                    4 => 0x2000 + index,
-                    _ => index,
-                };
+            pm4_op::SET_CONSTANT if !payload.is_empty() => {
+                if let Some(base) = constant_base(payload[0]) {
+                    *self
+                        .constant_packets
+                        .entry([opcode.into(), base as u32])
+                        .or_default() += 1;
+                    for (i, &val) in payload[1..].iter().enumerate() {
+                        self.write_reg(base + i, val);
+                    }
+                }
+            }
+            // These two take a plain register index, like Xenia.
+            pm4_op::SET_CONSTANT2 | pm4_op::SET_SHADER_CONSTANTS if !payload.is_empty() => {
+                let base = (payload[0] & 0xFFFF) as usize;
+                *self
+                    .constant_packets
+                    .entry([opcode.into(), base as u32])
+                    .or_default() += 1;
                 for (i, &val) in payload[1..].iter().enumerate() {
                     self.write_reg(base + i, val);
                 }
             }
             pm4_op::LOAD_ALU_CONSTANT if payload.len() >= 3 => {
                 let addr_phys = payload[0] & 0x1FFF_FFFF;
-                let offset_type = payload[1];
-                let index = (offset_type & 0x7FF) as usize;
                 let size_dwords = (payload[2] & 0xFFF) as usize;
                 let va = mem.physical_to_virtual(addr_phys);
-                for i in 0..size_dwords {
-                    let v = mem.read_be_u32(va.wrapping_add((i as u32) * 4));
-                    self.write_reg(reg::SHADER_CONSTANT_ALU_BASE + index + i, v);
+                if let Some(base) = constant_base(payload[1]) {
+                    *self
+                        .constant_packets
+                        .entry([opcode.into(), base as u32])
+                        .or_default() += 1;
+                    for i in 0..size_dwords {
+                        let v = mem.read_be_u32(va.wrapping_add((i as u32) * 4));
+                        self.write_reg(base + i, v);
+                    }
                 }
             }
             pm4_op::IM_LOAD if payload.len() >= 2 => {
@@ -527,7 +588,11 @@ impl CommandProcessor {
                     _ => None,
                 };
                 if let Some(index) = index {
-                    let call = crate::xenos::DrawCall { prim: init & 0x3F, count: num_indices, index };
+                    let call = crate::xenos::DrawCall {
+                        prim: init & 0x3F,
+                        count: num_indices,
+                        index,
+                    };
                     self.render(mem, call);
                 }
             }
@@ -551,7 +616,14 @@ impl CommandProcessor {
                 // shortcut: immediate indices (source select 1) are not drawn yet.
                 if source_select == 2 {
                     let index = crate::xenos::IndexSource::Auto;
-                    self.render(mem, crate::xenos::DrawCall { prim: init & 0x3F, count: num_indices, index });
+                    self.render(
+                        mem,
+                        crate::xenos::DrawCall {
+                            prim: init & 0x3F,
+                            count: num_indices,
+                            index,
+                        },
+                    );
                 }
             }
             pm4_op::INDIRECT_BUFFER | pm4_op::INDIRECT_BUFFER_PFD
@@ -619,13 +691,31 @@ impl CommandProcessor {
                     width: payload[2],
                     height: payload[3],
                     frame_index: self.frame_counter,
-                    frame: self.renderer.as_mut().and_then(|r| r.take_frame(frontbuffer_phys)),
+                    frame: self
+                        .renderer
+                        .as_mut()
+                        .and_then(|r| r.take_frame(frontbuffer_phys)),
                 });
             }
             _ => {}
         }
         true
     }
+}
+
+/// First register of a `SET_CONSTANT` / `LOAD_ALU_CONSTANT` range: index in bits 0-10, block
+/// type in bits 16-23. Xenia skips unknown types.
+fn constant_base(offset_type: u32) -> Option<usize> {
+    let index = (offset_type & 0x7FF) as usize;
+    let block = match (offset_type >> 16) & 0xFF {
+        0 => reg::SHADER_CONSTANT_ALU_BASE,
+        1 => reg::SHADER_CONSTANT_FETCH_BASE,
+        2 => reg::SHADER_CONSTANT_BOOL_BASE,
+        3 => reg::SHADER_CONSTANT_LOOP_BASE,
+        4 => 0x2000,
+        _ => return None,
+    };
+    Some(block + index)
 }
 
 /// Xenos `GpuSwap`: byte order selected by the low 2 bits of a GPU address.
@@ -740,7 +830,16 @@ mod tests {
         let mut cp = CommandProcessor::new();
         cp.renderer = Some(Box::new(renderer));
         // `exece` of one ALU `mov` to export `dest` from r0.
-        let shader = |dest: u32| [1 | 1 << 12, 2 << 12, 0, dest | 1 << 15 | 0xF << 16 | 50 << 26, 0, 2 << 24 | 3 << 30];
+        let shader = |dest: u32| {
+            [
+                1 | 1 << 12,
+                2 << 12,
+                0,
+                dest | 1 << 15 | 0xF << 16 | 50 << 26,
+                0,
+                2 << 24 | 3 << 30,
+            ]
+        };
         let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
         for (r, v) in [
             (0x2000, 64),                // RB_SURFACE_INFO
@@ -760,7 +859,11 @@ mod tests {
             pkts.extend([make_packet_type3(pm4_op::IM_LOAD_IMMEDIATE, 8), stage, 6]);
             pkts.extend(shader(dest));
         }
-        let draw = [make_packet_type3(pm4_op::DRAW_INDX, 2), 0, 4 | 2 << 6 | 3 << 16];
+        let draw = [
+            make_packet_type3(pm4_op::DRAW_INDX, 2),
+            0,
+            4 | 2 << 6 | 3 << 16,
+        ];
         pkts.extend([make_packet_type0(reg::RB_MODECONTROL as u16, 1, false), 4]);
         pkts.extend(draw);
         pkts.extend([make_packet_type0(reg::RB_MODECONTROL as u16, 1, false), 6]);
@@ -774,20 +877,68 @@ mod tests {
     fn xe_swap_carries_the_frontbuffer_fetch_constant() {
         let mem = GuestMemory::new().expect("reserve guest memory");
         let mut cp = CommandProcessor::new();
-        let fetch = [0x8A00_0002, 0x0123_4086, 0x059F_E4FF, 0x0000_0D10, 0, 0x0000_0200];
+        let fetch = [
+            0x8A00_0002,
+            0x0123_4086,
+            0x059F_E4FF,
+            0x0000_0D10,
+            0,
+            0x0000_0200,
+        ];
         let mut pkts = vec![make_packet_type0(
             reg::SHADER_CONSTANT_FETCH_BASE as u16,
             6,
             false,
         )];
         pkts.extend(fetch);
-        pkts.extend([make_packet_type3(pm4_op::XE_SWAP, 4), SWAP_SIGNATURE, 0x0123_4000, 1280, 720]);
+        pkts.extend([
+            make_packet_type3(pm4_op::XE_SWAP, 4),
+            SWAP_SIGNATURE,
+            0x0123_4000,
+            1280,
+            720,
+        ]);
         cp.execute_slice(&pkts, &mem);
         let cmds = cp.take_commands();
         assert!(
             matches!(cmds.last(), Some(GpuCommand::Swap { fetch: f, .. }) if *f == fetch),
             "{cmds:?}"
         );
+    }
+
+    #[test]
+    fn constant_packets_write_the_register_file_like_xenia() {
+        let mem = GuestMemory::new().expect("reserve guest memory");
+        let src = mem.alloc_physical(0x1000, 0x1000).expect("constants");
+        mem.write_be_u32(src, 0xAAAA_0001);
+        let phys = GuestMemory::virtual_to_physical(src);
+        let mut cp = CommandProcessor::new();
+        let pkts = [
+            // SET_CONSTANT, type 2 (bool), index 1.
+            make_packet_type3(pm4_op::SET_CONSTANT, 2),
+            2 << 16 | 1,
+            0x1111_0001,
+            // SET_CONSTANT2 and SET_SHADER_CONSTANTS take a register index.
+            make_packet_type3(pm4_op::SET_CONSTANT2, 2),
+            0x4801,
+            0x2222_0001,
+            make_packet_type3(pm4_op::SET_SHADER_CONSTANTS, 2),
+            0x4908,
+            0x3333_0001,
+            // LOAD_ALU_CONSTANT, type 3 (loop), index 2, one dword from memory.
+            make_packet_type3(pm4_op::LOAD_ALU_CONSTANT, 3),
+            phys,
+            3 << 16 | 2,
+            1,
+        ];
+        cp.execute_slice(&pkts, &mem);
+        let got = [
+            cp.regs[0x4901],
+            cp.regs[0x4801],
+            cp.regs[0x4908],
+            cp.regs[0x490A],
+        ];
+        assert_eq!(got, [0x1111_0001, 0x2222_0001, 0x3333_0001, 0xAAAA_0001]);
     }
 
     struct Rig {

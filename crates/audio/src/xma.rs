@@ -127,7 +127,11 @@ impl XmaContextData {
     }
 
     fn input_valid(&self, buffer: u32) -> bool {
-        if buffer == 0 { self.input_buffer_0_valid } else { self.input_buffer_1_valid }
+        if buffer == 0 {
+            self.input_buffer_0_valid
+        } else {
+            self.input_buffer_1_valid
+        }
     }
 
     /// Retires the current input buffer and starts reading the other one.
@@ -143,7 +147,9 @@ impl XmaContextData {
 
     /// Moves past one input packet and returns how many frames start in it (`packet[0] >> 2`).
     fn next_packet(&mut self, mem: &GuestMemory) -> u32 {
-        if self.loop_count != 0 && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER) {
+        if self.loop_count != 0
+            && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER)
+        {
             self.input_buffer_read_offset = self.loop_start.max(BITS_PER_PACKET_HEADER);
             if self.loop_count != 255 {
                 self.loop_count -= 1;
@@ -183,7 +189,11 @@ fn work(mem: &GuestMemory, c: &mut XmaContextData, pending: &mut u32) {
     let read = c.output_buffer_read_offset % cap;
     let mut write = c.output_buffer_write_offset % cap;
     // The ring is empty when the offsets meet while the buffer is valid.
-    let mut free = if write < read { read - write } else { cap - write + read };
+    let mut free = if write < read {
+        read - write
+    } else {
+        cap - write + read
+    };
     let per_pass = c.subframe_decode_count.max(1);
     let min_free = per_pass + c.output_buffer_padding;
     let blocks_per_frame = BLOCKS_PER_FRAME_CHANNEL << u32::from(c.is_stereo);
@@ -261,12 +271,19 @@ impl Apu {
         let r = ((addr & 0xFFFF) / 4) as usize;
         let v = val.swap_bytes();
         self.regs.lock().unwrap_or_else(|e| e.into_inner())[r] = v;
-        let group = |base: usize| (base..base + reg::GROUP_LEN).contains(&r).then(|| (r - base) * 32);
+        let group = |base: usize| {
+            (base..base + reg::GROUP_LEN)
+                .contains(&r)
+                .then(|| (r - base) * 32)
+        };
         let (kick, clear) = (group(reg::KICK), group(reg::CLEAR));
         let Some(first) = kick.or(clear) else {
             return;
         };
-        let mut pending = self.pending_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for id in (0..32).filter(|b| v & (1 << b) != 0).map(|b| first + b) {
             let va = contexts + id as u32 * 64;
             let mut c = XmaContextData::load(mem, va);
@@ -312,17 +329,41 @@ mod tests {
         w[9] = 7 | (1 << 31);
         let c = XmaContextData::from_words(&w);
         assert_eq!(
-            (c.input_buffer_0_packet_count, c.loop_count, c.input_buffer_0_valid, c.output_buffer_block_count),
+            (
+                c.input_buffer_0_packet_count,
+                c.loop_count,
+                c.input_buffer_0_valid,
+                c.output_buffer_block_count
+            ),
             (3, 2, true, 16)
         );
         assert_eq!(c.output_buffer_write_offset, 5);
         assert_eq!(
-            (c.input_buffer_1_packet_count, c.subframe_decode_count, c.sample_rate, c.is_stereo, c.output_buffer_valid),
+            (
+                c.input_buffer_1_packet_count,
+                c.subframe_decode_count,
+                c.sample_rate,
+                c.is_stereo,
+                c.output_buffer_valid
+            ),
             (2, 4, 3, true, true)
         );
-        assert_eq!((c.input_buffer_read_offset, c.loop_start, c.loop_end, c.current_buffer), (0x1234, 0x20, 0x40, 1));
         assert_eq!(
-            (c.input_buffer_0_ptr, c.input_buffer_1_ptr, c.output_buffer_ptr, c.output_buffer_read_offset),
+            (
+                c.input_buffer_read_offset,
+                c.loop_start,
+                c.loop_end,
+                c.current_buffer
+            ),
+            (0x1234, 0x20, 0x40, 1)
+        );
+        assert_eq!(
+            (
+                c.input_buffer_0_ptr,
+                c.input_buffer_1_ptr,
+                c.output_buffer_ptr,
+                c.output_buffer_read_offset
+            ),
             (0x10_0000, 0x20_0000, 0x30_0000, 7)
         );
         let mut back = w;
@@ -350,16 +391,31 @@ mod tests {
         store(&mem, ctx1, &w);
 
         let apu = Apu::default();
-        assert_eq!(apu.mmio_read32(0x7FEA_1800, contexts).swap_bytes(), phys(contexts));
+        assert_eq!(
+            apu.mmio_read32(0x7FEA_1800, contexts).swap_bytes(),
+            phys(contexts)
+        );
         apu.mmio_write32(&mem, 0x7FEA_1940, (1u32 << 1).swap_bytes(), contexts); // kick context 1
 
         // Packet 0's 3 frames fill 12 blocks; packet 1 fills the last 4 and keeps 8 for later.
         let c = XmaContextData::load(&mem, ctx1);
-        assert_eq!(c.output_buffer_write_offset, 0, "16 blocks written, wrapped to the read offset");
-        assert!(!c.output_buffer_valid, "a full output buffer goes back to the game");
-        assert!(!c.input_buffer_0_valid, "both packets of buffer 0 were read");
+        assert_eq!(
+            c.output_buffer_write_offset, 0,
+            "16 blocks written, wrapped to the read offset"
+        );
+        assert!(
+            !c.output_buffer_valid,
+            "a full output buffer goes back to the game"
+        );
+        assert!(
+            !c.input_buffer_0_valid,
+            "both packets of buffer 0 were read"
+        );
         assert_eq!(c.current_buffer, 1);
-        assert!(mem.read_bytes(output, 16 * 256).iter().all(|&b| b == 0), "stage A writes silence");
+        assert!(
+            mem.read_bytes(output, 16 * 256).iter().all(|&b| b == 0),
+            "stage A writes silence"
+        );
 
         // The game plays 8 blocks and kicks again: the 8 kept blocks fill the ring.
         let mut w = [0u32; 16];
@@ -392,6 +448,9 @@ mod tests {
         let c = XmaContextData::load(&mem, ctx33);
         assert!(!c.input_buffer_0_valid && !c.input_buffer_1_valid && !c.output_buffer_valid);
         assert_eq!(c.input_buffer_read_offset, 32);
-        assert_eq!((c.output_buffer_write_offset, c.output_buffer_read_offset), (0, 0));
+        assert_eq!(
+            (c.output_buffer_write_offset, c.output_buffer_read_offset),
+            (0, 0)
+        );
     }
 }

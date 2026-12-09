@@ -119,7 +119,9 @@ unsafe extern "system" fn guest_fault_veh(
                     let rd = |a: u32| {
                         // SAFETY: only called on stack addresses inside the 4 GiB reservation,
                         // between this frame's sp and 1 MiB above it (committed guest stack).
-                        u32::from_be_bytes(unsafe { *(base as *const [u8; 4]).byte_add(a as usize) })
+                        u32::from_be_bytes(unsafe {
+                            *(base as *const [u8; 4]).byte_add(a as usize)
+                        })
                     };
                     let (mut sp, mut chain) = (c.r[1] as u32, String::new());
                     for _ in 0..24 {
@@ -590,7 +592,9 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     }
     let mut by_op: BTreeMap<String, u64> = BTreeMap::new();
     for (raw, n) in xenrust_cpu::fallback_hits() {
-        *by_op.entry(format!("{:?}", decode(raw).opcode)).or_default() += n;
+        *by_op
+            .entry(format!("{:?}", decode(raw).opcode))
+            .or_default() += n;
     }
     let mut by_op: Vec<_> = by_op.into_iter().collect();
     by_op.sort_by_key(|e| std::cmp::Reverse(e.1));
@@ -606,22 +610,40 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     println!("Draws by primitive type: {:?}", rt.prim_histogram());
     {
         let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        println!("Constant packets [opcode, first register] x count:");
+        for (k, n) in &g.constant_packets {
+            println!("  {:02X} {:04X} x {n}", k[0], k[1]);
+        }
         println!("Draw targets [surface, color, depth, modecontrol] x count:");
         for (k, n) in &g.draw_targets {
             println!("  {:08X?} x {n}", k);
         }
-        println!("Resolves [surface, color, depth, copy_ctl, dest_info, dest_pitch, win_off, rect0, rect1] x count:");
+        println!(
+            "Resolves [surface, color, depth, copy_ctl, dest_info, dest_pitch, win_off, rect0, rect1] x count:"
+        );
         for (k, n) in &g.resolve_states {
             println!("  {:08X?} x {n}", k);
         }
         if let Some(r) = &g.renderer {
             let s = &r.stats;
-            println!("Rendered: {} draws, {} resolves; skipped: {:?}", s.draws, s.resolves, s.skipped);
-            println!("  placeholder textures (format, dim): {:?}", s.fallback_textures);
+            println!(
+                "Rendered: {} draws, {} resolves; skipped: {:?}",
+                s.draws, s.resolves, s.skipped
+            );
+            println!(
+                "  placeholder textures (format, dim): {:?}",
+                s.fallback_textures
+            );
             println!("  texture uploads by format: {:?}", s.uploads);
-            println!("  vertex bytes: {} MiB; time: {:?}", s.vertex_bytes >> 20, s.time);
+            println!(
+                "  vertex bytes: {} MiB; time: {:?}",
+                s.vertex_bytes >> 20,
+                s.time
+            );
             for ((prim, vs, ps, surface, mask), (n, most)) in &s.unsupported {
-                println!("  unsupported prim {prim} vs {vs:016x} ps {ps:016x} surface {surface:08X} mask {mask:X}: {n} draws, up to {most} indices");
+                println!(
+                    "  unsupported prim {prim} vs {vs:016x} ps {ps:016x} surface {surface:08X} mask {mask:X}: {n} draws, up to {most} indices"
+                );
             }
             if !s.snapshots.is_empty() {
                 let dir = Path::new("generated/draws");
@@ -631,7 +653,11 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
                         let _ = img.save(dir.join(format!("{name}.png")));
                     }
                 }
-                println!("  {} draw snapshots in {}", s.snapshots.len(), dir.display());
+                println!(
+                    "  {} draw snapshots in {}",
+                    s.snapshots.len(),
+                    dir.display()
+                );
             }
         }
     }
@@ -669,7 +695,10 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
     let regs: Vec<u64> = args
         .iter()
         .map(|a| match a.strip_prefix('@') {
-            Some(off) => u64::from(scratch) + u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0),
+            Some(off) => {
+                u64::from(scratch)
+                    + u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0)
+            }
             None => u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0),
         })
         .collect();
@@ -685,7 +714,14 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
             rt.handle_indirect(&mut ctx, addr);
         } else {
             let mut hooks = RuntimeInterpreterHooks { runtime: &rt };
-            let (_, steps) = run_until(&mut ctx, &rt.memory, &mut hooks, addr, 0xFFFF_FFF0, 50_000_000);
+            let (_, steps) = run_until(
+                &mut ctx,
+                &rt.memory,
+                &mut hooks,
+                addr,
+                0xFFFF_FFF0,
+                50_000_000,
+            );
             println!("interpreter: {steps} steps");
         }
         let mut mem = vec![0u8; 0x1000];
@@ -699,16 +735,26 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("r3 interpreter 0x{ri:X}, native 0x{rn:X}");
     for row in (0..0x180).step_by(0x20) {
         if mn[row..row + 0x20].iter().any(|&b| b != 0) {
-            println!("  native scratch+0x{row:03X}: {:02X?}", &mn[row..row + 0x20]);
+            println!(
+                "  native scratch+0x{row:03X}: {:02X?}",
+                &mn[row..row + 0x20]
+            );
         }
     }
     let diffs: Vec<usize> = (0..mi.len()).filter(|&i| mi[i] != mn[i]).collect();
     for &i in diffs.iter().take(32) {
-        println!("  scratch+0x{i:03X}: interpreter {:02X}, native {:02X}", mi[i], mn[i]);
+        println!(
+            "  scratch+0x{i:03X}: interpreter {:02X}, native {:02X}",
+            mi[i], mn[i]
+        );
     }
     println!(
         "{}",
-        if ri == rn && diffs.is_empty() { "SAME" } else { "DIFFERENT" }
+        if ri == rn && diffs.is_empty() {
+            "SAME"
+        } else {
+            "DIFFERENT"
+        }
     );
     Ok(())
 }
@@ -993,7 +1039,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let probes = args
                 .windows(2)
                 .find(|w| w[0] == "--probe")
-                .map(|w| w[1].split(',').filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect())
+                .map(|w| {
+                    w[1].split(',')
+                        .filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                        .collect()
+                })
                 .unwrap_or_default();
             cmd_recompile(&path, &out_obj, fast, max_funcs, probes)
         }

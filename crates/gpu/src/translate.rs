@@ -5,7 +5,7 @@
 //! Bindings (group 0): 0 float constants (VS c0-c255, PS c256-c511), 1 per-draw state, 2 vertex
 //! words (VS), and for texture fetch constant `t` a texture at `16 + 2t` and a sampler at `17 + 2t`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::pm4::ShaderStage;
@@ -21,12 +21,24 @@ pub struct TextureUse {
     pub dimension: u32,
 }
 
+/// Static word span for a vertex fetch constant whose reads all index unmodified `vid` (`r0.x`)
+/// with one positive `stride`: vertex `vi` only reads words `[vi*stride + min_offset .. vi*stride + max_end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexFetchSlice {
+    pub fetch_const: u32,
+    pub stride: u32,
+    pub min_offset: i32,
+    pub max_end: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Translated {
     pub stage: ShaderStage,
     pub wgsl: String,
     /// Vertex fetch constants (0..95) the shader reads, sorted.
     pub vertex_fetch_consts: Vec<u32>,
+    /// Fetch constants proven to read only a tight `[min_vi..=max_vi]` word slice.
+    pub vertex_fetch_slices: Vec<VertexFetchSlice>,
     /// Textures the shader samples, sorted by fetch constant.
     pub textures: Vec<TextureUse>,
     pub writes_depth: bool,
@@ -38,6 +50,8 @@ pub fn translate(stage: ShaderStage, dwords: &[u32]) -> Translated {
         dwords,
         body: String::new(),
         vfetch: BTreeSet::new(),
+        vfetch_slices: BTreeMap::new(),
+        r0x_is_vid: stage == ShaderStage::Vertex,
         textures: BTreeSet::new(),
         writes_depth: false,
         prev_vfetch: VertexFetch::default(),
@@ -77,6 +91,8 @@ struct Gen<'a> {
     dwords: &'a [u32],
     body: String,
     vfetch: BTreeSet<u32>,
+    vfetch_slices: BTreeMap<u32, Option<VertexFetchSlice>>,
+    r0x_is_vid: bool,
     textures: BTreeSet<TextureUse>,
     writes_depth: bool,
     prev_vfetch: VertexFetch,
@@ -136,7 +152,12 @@ impl Gen<'_> {
                 }
                 self.line(&format!("pc = {}u;", if e.end { END } else { next }));
             }
-            Cf::LoopStart { address, loop_id, repeat } => {
+            Cf::LoopStart {
+                address,
+                loop_id,
+                repeat,
+            } => {
+                self.r0x_is_vid = false;
                 let lc = format!("draw.loops[{}][{}]", loop_id / 4, loop_id % 4);
                 self.line("ld = ld + 1;");
                 self.line(&format!("ls_n[u32(ld) & 3u] = {lc} & 0xFFu;"));
@@ -149,10 +170,17 @@ impl Gen<'_> {
                 self.line(&format!("  pc = {address}u;"));
                 self.line(&format!("}} else {{ pc = {next}u; }}"));
             }
-            Cf::LoopEnd { address, loop_id, break_on } => {
+            Cf::LoopEnd {
+                address,
+                loop_id,
+                break_on,
+            } => {
+                self.r0x_is_vid = false;
                 let lc = format!("draw.loops[{}][{}]", loop_id / 4, loop_id % 4);
                 self.line("ls_n[u32(ld) & 3u] = ls_n[u32(ld) & 3u] - 1u;");
-                let brk = break_on.map(|v| format!(" && p0 != {v}")).unwrap_or_default();
+                let brk = break_on
+                    .map(|v| format!(" && p0 != {v}"))
+                    .unwrap_or_default();
                 self.line(&format!("if ls_n[u32(ld) & 3u] != 0u{brk} {{"));
                 self.line(&format!("  al = al + extractBits(i32({lc}), 16u, 8u);"));
                 self.line("  ls_i[u32(ld) & 3u] = al;");
@@ -163,15 +191,18 @@ impl Gen<'_> {
                 self.line("}");
             }
             Cf::Call { address, cond } => {
+                self.r0x_is_vid = false;
                 let c = Self::cond(cond).unwrap_or_else(|| "true".into());
                 self.line(&format!("if {c} {{ cs[u32(cd) & 3u] = {next}u; cd = cd + 1; pc = {address}u; }} else {{ pc = {next}u; }}"));
             }
             Cf::Return => {
+                self.r0x_is_vid = false;
                 self.line(&format!(
                     "if cd > 0 {{ cd = cd - 1; pc = cs[u32(cd) & 3u]; }} else {{ pc = {END}u; }}"
                 ));
             }
             Cf::Jump { address, cond } => {
+                self.r0x_is_vid = false;
                 let c = Self::cond(cond).unwrap_or_else(|| "true".into());
                 self.line(&format!("pc = select({next}u, {address}u, {c});"));
             }
@@ -249,11 +280,47 @@ impl Gen<'_> {
         }
         let k = full.const_index;
         self.vfetch.insert(k);
+        let words = vertex_format_words(v.format);
+        let sliceable = self.r0x_is_vid
+            && !full.src_rel
+            && full.src == 0
+            && (full.src_swizzle & 3) == 0
+            && full.stride > 0;
+        let entry = self.vfetch_slices.entry(k);
+        if sliceable {
+            let max_end = v.offset + words;
+            entry
+                .and_modify(|slot| {
+                    if let Some(s) = slot {
+                        if s.stride == full.stride {
+                            s.min_offset = s.min_offset.min(v.offset);
+                            s.max_end = s.max_end.max(max_end);
+                        } else {
+                            *slot = None;
+                        }
+                    }
+                })
+                .or_insert(Some(VertexFetchSlice {
+                    fetch_const: k,
+                    stride: full.stride,
+                    min_offset: v.offset,
+                    max_end,
+                }));
+        } else {
+            entry.and_modify(|slot| *slot = None).or_insert(None);
+        }
+        if (v.dest == 0 || v.dest_rel) && (v.dest_swizzle & 7) < 6 {
+            self.r0x_is_vid = false;
+        }
         self.predicate_open(v.predicate);
         self.line("{");
         let src = Self::temp(full.src, full.src_rel);
         let comp = XYZW[(full.src_swizzle & 3) as usize];
-        let round = if full_index_rounded(full) { " + 0.5" } else { "" };
+        let round = if full_index_rounded(full) {
+            " + 0.5"
+        } else {
+            ""
+        };
         self.line(&format!("let vi = i32(floor({src}.{comp}{round}));"));
         self.line(&format!(
             "let va = u32(i32(draw.vbase[{}][{}]) + {} + vi * {});",
@@ -272,6 +339,9 @@ impl Gen<'_> {
 
     fn texture_fetch(&mut self, t: TextureFetch) {
         let dest = Self::temp(t.dest, t.dest_rel);
+        if (t.dest == 0 || t.dest_rel) && (t.dest_swizzle & 7) < 6 {
+            self.r0x_is_vid = false;
+        }
         self.predicate_open(t.predicate);
         match t.opcode {
             1 => {
@@ -280,14 +350,21 @@ impl Gen<'_> {
                     0 | 1 => 1,
                     d => d,
                 };
-                self.textures.insert(TextureUse { fetch_const: k, dimension: dim });
+                self.textures.insert(TextureUse {
+                    fetch_const: k,
+                    dimension: dim,
+                });
                 let src = Self::temp(t.src, t.src_rel);
                 let c = |i: u32| XYZW[((t.src_swizzle >> (2 * i)) & 3) as usize];
                 let (tex, smp) = (format!("t{k}"), format!("s{k}"));
                 self.line("{");
                 let coord = match dim {
                     1 => {
-                        self.line(&format!("var uv = vec2<f32>({src}.{}, {src}.{});", c(0), c(1)));
+                        self.line(&format!(
+                            "var uv = vec2<f32>({src}.{}, {src}.{});",
+                            c(0),
+                            c(1)
+                        ));
                         self.line(&format!("let tsz = vec2<f32>(textureDimensions({tex}));"));
                         if t.unnormalized {
                             self.line("uv = uv / tsz;");
@@ -324,7 +401,10 @@ impl Gen<'_> {
         // Constant-and-register scalar ops (42..=47) reuse src3_sel as a temp index bit: src3 is a constant.
         let const_reg = i == 2 && (42..=47).contains(&alu.scalar_op);
         let (base, abs) = if s.is_temp && !const_reg {
-            (Self::temp(s.reg & 0x3F, s.reg & 0x40 != 0), s.reg & 0x80 != 0)
+            (
+                Self::temp(s.reg & 0x3F, s.reg & 0x40 != 0),
+                s.reg & 0x80 != 0,
+            )
         } else {
             // The first constant operand uses const_rel[0], a second one const_rel[1].
             let slot = alu.src[..i].iter().filter(|p| !p.is_temp).count().min(1);
@@ -354,7 +434,10 @@ impl Gen<'_> {
         let alu = decode_alu(self.slot(address));
         self.predicate_open(alu.predicate);
         self.line("{");
-        let vsrc = VECTOR_SOURCES.get(alu.vector_op as usize).copied().unwrap_or(2);
+        let vsrc = VECTOR_SOURCES
+            .get(alu.vector_op as usize)
+            .copied()
+            .unwrap_or(2);
         for i in 0..vsrc {
             let e = self.alu_src(&alu, i);
             self.line(&format!("let v{i} = {e};"));
@@ -371,6 +454,11 @@ impl Gen<'_> {
         if alu.export {
             self.export(&alu);
         } else {
+            if (alu.vector_mask & 1 != 0 && (alu.vector_dest == 0 || alu.vector_dest_rel))
+                || (alu.scalar_mask & 1 != 0 && (alu.scalar_dest == 0 || alu.scalar_dest_rel))
+            {
+                self.r0x_is_vid = false;
+            }
             let vd = Self::temp(alu.vector_dest, alu.vector_dest_rel);
             self.masked_store(&vd, "v", alu.vector_mask);
             let sd = Self::temp(alu.scalar_dest, alu.scalar_dest_rel);
@@ -482,14 +570,32 @@ impl Gen<'_> {
             12 => (String::new(), "trunc(sa)".into()),
             13 => (String::new(), "floor(sa)".into()),
             14 => (String::new(), "exp2(sa)".into()),
-            15 => (String::new(), format!("max(select(log2(sa), 0.0, sa == 1.0), -{fmax})")),
+            15 => (
+                String::new(),
+                format!("max(select(log2(sa), 0.0, sa == 1.0), -{fmax})"),
+            ),
             16 => (String::new(), "select(log2(sa), 0.0, sa == 1.0)".into()),
-            17 => (String::new(), format!("clamp(select(1.0 / sa, 1.0, sa == 1.0), -{fmax}, {fmax})")),
-            18 => (String::new(), "zero_inf(select(1.0 / sa, 1.0, sa == 1.0))".into()),
+            17 => (
+                String::new(),
+                format!("clamp(select(1.0 / sa, 1.0, sa == 1.0), -{fmax}, {fmax})"),
+            ),
+            18 => (
+                String::new(),
+                "zero_inf(select(1.0 / sa, 1.0, sa == 1.0))".into(),
+            ),
             19 => (String::new(), "select(1.0 / sa, 1.0, sa == 1.0)".into()),
-            20 => (String::new(), format!("clamp(select(inverseSqrt(sa), 1.0, sa == 1.0), -{fmax}, {fmax})")),
-            21 => (String::new(), "zero_inf(select(inverseSqrt(sa), 1.0, sa == 1.0))".into()),
-            22 => (String::new(), "select(inverseSqrt(sa), 1.0, sa == 1.0)".into()),
+            20 => (
+                String::new(),
+                format!("clamp(select(inverseSqrt(sa), 1.0, sa == 1.0), -{fmax}, {fmax})"),
+            ),
+            21 => (
+                String::new(),
+                "zero_inf(select(inverseSqrt(sa), 1.0, sa == 1.0))".into(),
+            ),
+            22 => (
+                String::new(),
+                "select(inverseSqrt(sa), 1.0, sa == 1.0)".into(),
+            ),
             25 => (String::new(), "sa - sb".into()),
             26 => (String::new(), "sa - ps".into()),
             27 => (setp("sa == 0.0"), "s0".into()),
@@ -500,14 +606,29 @@ impl Gen<'_> {
                 "p0 = sa == 1.0;".into(),
                 "select(select(sa, 1.0, sa == 0.0), 0.0, p0)".into(),
             ),
-            32 => ("p0 = sa - 1.0 <= 0.0;".into(), "select(sa - 1.0, 0.0, p0)".into()),
+            32 => (
+                "p0 = sa - 1.0 <= 0.0;".into(),
+                "select(sa - 1.0, 0.0, p0)".into(),
+            ),
             33 => ("p0 = false;".into(), fmax.into()),
             34 => ("p0 = sa == 0.0;".into(), "select(sa, 0.0, p0)".into()),
             35..=39 => {
-                let c = ["sa == 0.0", "sa > 0.0", "sa >= 0.0", "sa != 0.0", "sa == 1.0"]
-                    [(op - 35) as usize];
-                let kill = if self.is_pixel() { " if sk { discard; }" } else { "" };
-                (format!("let sk = {c};{kill}"), "select(0.0, 1.0, sk)".into())
+                let c = [
+                    "sa == 0.0",
+                    "sa > 0.0",
+                    "sa >= 0.0",
+                    "sa != 0.0",
+                    "sa == 1.0",
+                ][(op - 35) as usize];
+                let kill = if self.is_pixel() {
+                    " if sk { discard; }"
+                } else {
+                    ""
+                };
+                (
+                    format!("let sk = {c};{kill}"),
+                    "select(0.0, 1.0, sk)".into(),
+                )
             }
             40 => (String::new(), "sqrt(sa)".into()),
             42 | 43 => (String::new(), "mul1_l(sa, sb)".into()),
@@ -538,7 +659,11 @@ impl Gen<'_> {
         let vmask = alu.vector_mask & !alu.scalar_mask;
         let smask = alu.scalar_mask & !alu.vector_mask;
         let one = alu.vector_mask & alu.scalar_mask;
-        let zero = if alu.scalar_dest_rel { 0b1111 & !(alu.vector_mask | alu.scalar_mask) } else { 0 };
+        let zero = if alu.scalar_dest_rel {
+            0b1111 & !(alu.vector_mask | alu.scalar_mask)
+        } else {
+            0
+        };
         self.masked_store(&dst, "v", vmask);
         self.masked_store(&dst, "vec4<f32>(s)", smask);
         self.masked_store(&dst, "vec4<f32>(1.0)", one);
@@ -565,7 +690,11 @@ impl Gen<'_> {
         }
         w.push_str(INTERFACE);
         if pixel {
-            let depth = if self.writes_depth { "  @builtin(frag_depth) depth: f32,\n" } else { "" };
+            let depth = if self.writes_depth {
+                "  @builtin(frag_depth) depth: f32,\n"
+            } else {
+                ""
+            };
             let _ = write!(
                 w,
                 "struct PsOut {{\n  @location(0) c0: vec4<f32>,\n  @location(1) c1: vec4<f32>,\n  @location(2) c2: vec4<f32>,\n  @location(3) c3: vec4<f32>,\n{depth}}}\n\n@fragment\nfn main(input: VsOut) -> PsOut {{\n"
@@ -582,7 +711,9 @@ impl Gen<'_> {
             w.push_str("  var oc: array<vec4<f32>, 4>;\n  var odepth = vec4<f32>(input.pos.z);\n");
         } else {
             w.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
-            w.push_str("  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n");
+            w.push_str(
+                "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n",
+            );
         }
         w.push_str("  loop {\n    if pc >= ");
         let _ = writeln!(w, "{END}u {{ break; }}\n    switch pc {{");
@@ -604,6 +735,7 @@ impl Gen<'_> {
             stage: self.stage,
             wgsl: w,
             vertex_fetch_consts: self.vfetch.into_iter().collect(),
+            vertex_fetch_slices: self.vfetch_slices.into_values().flatten().collect(),
             textures: self.textures.into_iter().collect(),
             writes_depth: self.writes_depth,
         }
@@ -620,6 +752,17 @@ const VECTOR_SOURCES: [usize; 30] = [
     2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 3, 3, 3, 3, 2, 2, 3, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 ];
 
+/// Number of 32-bit words `vertex_decode` reads starting at `va` for `format`.
+fn vertex_format_words(format: u32) -> i32 {
+    match format {
+        6 | 7 | 16 | 17 | 25 | 31 | 33 | 36 => 1,
+        26 | 32 | 34 | 37 => 2,
+        57 => 3,
+        35 | 38 => 4,
+        _ => 0,
+    }
+}
+
 /// WGSL expression decoding the vertex at word address `va` in `vdata` as a vec4.
 fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -> String {
     let w = |i: u32| format!("vdata[va + {i}u]");
@@ -630,9 +773,13 @@ fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -
         format!("vfield({word}, {off}u, {n}u, {s}u, {nm}u)")
     };
     let scaled = |v: String| {
-        if exp_adjust == 0 { v } else { format!("({v}) * {:?}", 2f32.powi(exp_adjust)) }
+        if exp_adjust == 0 {
+            v
+        } else {
+            format!("({v}) * {:?}", 2f32.powi(exp_adjust))
+        }
     };
-    
+
     match format {
         6 => scaled(format!(
             "vec4<f32>({}, {}, {}, {})",
@@ -660,7 +807,11 @@ fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -
             int(w(0), 10, 11),
             int(w(0), 21, 11)
         )),
-        25 => scaled(format!("vec4<f32>({}, {}, 0.0, 1.0)", int(w(0), 0, 16), int(w(0), 16, 16))),
+        25 => scaled(format!(
+            "vec4<f32>({}, {}, 0.0, 1.0)",
+            int(w(0), 0, 16),
+            int(w(0), 16, 16)
+        )),
         26 => scaled(format!(
             "vec4<f32>({}, {}, {}, {})",
             int(w(0), 0, 16),
@@ -669,9 +820,17 @@ fn vertex_decode(format: u32, signed: bool, normalized: bool, exp_adjust: i32) -
             int(w(1), 16, 16)
         )),
         31 => format!("vec4<f32>(unpack2x16float({}), 0.0, 1.0)", w(0)),
-        32 => format!("vec4<f32>(unpack2x16float({}), unpack2x16float({}))", w(0), w(1)),
+        32 => format!(
+            "vec4<f32>(unpack2x16float({}), unpack2x16float({}))",
+            w(0),
+            w(1)
+        ),
         33 => scaled(format!("vec4<f32>({}, 0.0, 0.0, 1.0)", int(w(0), 0, 32))),
-        34 => scaled(format!("vec4<f32>({}, {}, 0.0, 1.0)", int(w(0), 0, 32), int(w(1), 0, 32))),
+        34 => scaled(format!(
+            "vec4<f32>({}, {}, 0.0, 1.0)",
+            int(w(0), 0, 32),
+            int(w(1), 0, 32)
+        )),
         35 => scaled(format!(
             "vec4<f32>({}, {}, {}, {})",
             int(w(0), 0, 32),
@@ -867,7 +1026,10 @@ mod tests {
     fn a_vertex_shader_fetches_a_vertex_and_exports_the_position() {
         // vfetch r1, r0.x, vf0, FMT_32_32_32_32_FLOAT, stride 4; then oPos = r1.
         let vfetch = [1 << 5 | 1 << 12 | 1 << 19, 0b011_010_001_000 | 38 << 16, 4];
-        let t = translate(ShaderStage::Vertex, &shader(2, 0b0001, &[vfetch, mov(62, 1, true)]));
+        let t = translate(
+            ShaderStage::Vertex,
+            &shader(2, 0b0001, &[vfetch, mov(62, 1, true)]),
+        );
         validate(&t);
         assert_eq!(t.vertex_fetch_consts, vec![0]);
     }
@@ -877,19 +1039,44 @@ mod tests {
         let t = translate(ShaderStage::Vertex, &shader(1, 0, &[mov(62, 0, true)]));
         validate(&t);
         let module = naga::front::wgsl::parse_str(&t.wgsl).expect("parses");
-        let has = |name: &str| module.global_variables.iter().any(|(_, g)| g.name.as_deref() == Some(name));
-        assert!(has("vlist"), "vertex indices come from the vlist storage buffer");
-        let f = |name: &str| module.functions.iter().any(|(_, f)| f.name.as_deref() == Some(name));
-        assert!(f("xvs") && f("rect_vertex"), "the body runs per vertex, rects combine three");
+        let has = |name: &str| {
+            module
+                .global_variables
+                .iter()
+                .any(|(_, g)| g.name.as_deref() == Some(name))
+        };
+        assert!(
+            has("vlist"),
+            "vertex indices come from the vlist storage buffer"
+        );
+        let f = |name: &str| {
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(name))
+        };
+        assert!(
+            f("xvs") && f("rect_vertex"),
+            "the body runs per vertex, rects combine three"
+        );
     }
 
     #[test]
     fn a_pixel_shader_samples_a_texture_and_exports_a_color() {
         // tfetch2D r0, r0.xy, tf3; then oC0 = r0.
         let tfetch = [1 | 3 << 20 | 0b01_00 << 26, 0b011_010_001_000, 1 << 14];
-        let t = translate(ShaderStage::Pixel, &shader(2, 0b0001, &[tfetch, mov(0, 0, true)]));
+        let t = translate(
+            ShaderStage::Pixel,
+            &shader(2, 0b0001, &[tfetch, mov(0, 0, true)]),
+        );
         validate(&t);
-        assert_eq!(t.textures, vec![TextureUse { fetch_const: 3, dimension: 1 }]);
+        assert_eq!(
+            t.textures,
+            vec![TextureUse {
+                fetch_const: 3,
+                dimension: 1
+            }]
+        );
     }
 
     #[test]
@@ -897,9 +1084,11 @@ mod tests {
         for stage in [ShaderStage::Vertex, ShaderStage::Pixel] {
             let mut instrs = Vec::new();
             for op in 0..30u32 {
-                let scalar = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-                    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-                    40, 42, 43, 44, 45, 46, 47, 48, 49, 50];
+                let scalar = [
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42,
+                    43, 44, 45, 46, 47, 48, 49, 50,
+                ];
                 for &s in &scalar {
                     if (op + s) % 7 != 0 && op != 0 {
                         continue;
@@ -935,7 +1124,11 @@ mod tests {
     /// The register component a `let {name} = ...;` line reads, following every swizzle in it.
     fn picked(wgsl: &str, name: &str) -> char {
         let find = |n: &str| {
-            let start = wgsl.find(&format!("let {n} = ")).unwrap_or_else(|| panic!("no {n}: {wgsl}")) + n.len() + 7;
+            let start = wgsl
+                .find(&format!("let {n} = "))
+                .unwrap_or_else(|| panic!("no {n}: {wgsl}"))
+                + n.len()
+                + 7;
             wgsl[start..start + wgsl[start..].find(';').unwrap()].to_string()
         };
         let mut expr = find(name);
@@ -943,8 +1136,14 @@ mod tests {
             expr = expr.replace("s3v", &find("s3v"));
         }
         let mut comps: Vec<char> = "xyzw".chars().collect();
-        for seg in expr.split('.').filter(|g| !g.is_empty() && g.chars().all(|c| "xyzw".contains(c))) {
-            comps = seg.chars().map(|c| comps["xyzw".find(c).unwrap()]).collect();
+        for seg in expr
+            .split('.')
+            .filter(|g| !g.is_empty() && g.chars().all(|c| "xyzw".contains(c)))
+        {
+            comps = seg
+                .chars()
+                .map(|c| comps["xyzw".find(c).unwrap()])
+                .collect();
         }
         comps[0]
     }
@@ -961,7 +1160,10 @@ mod tests {
         assert_eq!(picked(&t.wgsl, "sb"), 'z', "{}", t.wgsl);
         // adds (0) on temp r7 with the same swizzle: a = r7.x, b = r7.z.
         let d0 = 1 << 8 | 0b0001 << 20;
-        let t = translate(ShaderStage::Vertex, &shader(1, 0, &[[d0, swz, 7 | 1 << 29]]));
+        let t = translate(
+            ShaderStage::Vertex,
+            &shader(1, 0, &[[d0, swz, 7 | 1 << 29]]),
+        );
         validate(&t);
         assert_eq!(picked(&t.wgsl, "sa"), 'x', "{}", t.wgsl);
         assert_eq!(picked(&t.wgsl, "sb"), 'z', "{}", t.wgsl);
@@ -1004,6 +1206,44 @@ mod tests {
         validate(&translate(ShaderStage::Pixel, &dw));
     }
 
+    #[test]
+    fn vertex_fetch_slice_records_tight_word_span_and_disables_if_r0x_mutated() {
+        // Two vfetch on vf0 reading r0.x: stride 6, offset 0 (fmt 57 = 3 words) and offset 4 (fmt 37 = 2 words).
+        let vf_a = [1 << 12 | 1 << 19, 0b011_010_001_000 | 57 << 16, 6];
+        let vf_b = [2 << 12 | 1 << 19, 0b011_010_001_000 | 37 << 16, 6 | 4 << 8];
+        let t = translate(
+            ShaderStage::Vertex,
+            &shader(3, 0b01_0101, &[vf_a, vf_b, mov(62, 1, true)]),
+        );
+        validate(&t);
+        assert_eq!(
+            t.vertex_fetch_slices,
+            vec![VertexFetchSlice {
+                fetch_const: 0,
+                stride: 6,
+                min_offset: 0,
+                max_end: 6
+            }]
+        );
+
+        // If an ALU writes r0.x before the vfetch, the fetch cannot be sliced by vid.
+        let t2 = translate(
+            ShaderStage::Vertex,
+            &shader(3, 0b01_0100, &[mov(0, 1, false), vf_a, mov(62, 1, true)]),
+        );
+        validate(&t2);
+        assert!(t2.vertex_fetch_slices.is_empty());
+
+        // If a vfetch reads from a non-r0.x register (e.g. r1.x), slicing is disabled.
+        let vf_r1 = [1 << 5 | 1 << 12 | 1 << 19, 0b011_010_001_000 | 57 << 16, 6];
+        let t3 = translate(
+            ShaderStage::Vertex,
+            &shader(2, 0b0101, &[vf_r1, mov(62, 1, true)]),
+        );
+        validate(&t3);
+        assert!(t3.vertex_fetch_slices.is_empty());
+    }
+
     /// Writes the corpus translations to `generated/shaders_wgsl/` for reading.
     /// Run with `cargo test -p xenrust-gpu dump_corpus_wgsl -- --ignored`.
     #[test]
@@ -1014,10 +1254,18 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         for e in std::fs::read_dir(root.join("shaders")).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let stage = if name.starts_with("vs") { ShaderStage::Vertex } else { ShaderStage::Pixel };
+            let stage = if name.starts_with("vs") {
+                ShaderStage::Vertex
+            } else {
+                ShaderStage::Pixel
+            };
             let bytes = std::fs::read(e.path()).unwrap();
-            let dw: Vec<u32> =
-                bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let dw: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
             let t = translate(stage, &dw);
             let header = format!(
                 "// vfetch {:?} textures {:?}\n",
@@ -1038,10 +1286,18 @@ mod tests {
         let mut n = 0;
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let stage = if name.starts_with("vs") { ShaderStage::Vertex } else { ShaderStage::Pixel };
+            let stage = if name.starts_with("vs") {
+                ShaderStage::Vertex
+            } else {
+                ShaderStage::Pixel
+            };
             let bytes = std::fs::read(e.path()).unwrap();
-            let dw: Vec<u32> =
-                bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let dw: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
             let t = translate(stage, &dw);
             let module = naga::front::wgsl::parse_str(&t.wgsl)
                 .unwrap_or_else(|err| panic!("{name}: {}", err.emit_to_string(&t.wgsl)));

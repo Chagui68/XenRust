@@ -43,7 +43,10 @@ mod tests {
     #[test]
     fn xma_create_context_hands_out_guest_pointers_that_release_takes_back() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         let out = rt.memory.alloc_system(8, 8).unwrap();
         let create = |ctx: &mut CpuContext| {
             ctx.r[3] = u64::from(out);
@@ -59,15 +62,25 @@ mod tests {
         assert_eq!(rt.memory.read_be_u32(b + 60), 0x1234_5678);
         ctx.r[3] = u64::from(a);
         rt.handle_import(&mut ctx, 0, 0x0226);
-        assert_eq!(create(&mut ctx), a, "XMAReleaseContext frees the slot its pointer names");
+        assert_eq!(
+            create(&mut ctx),
+            a,
+            "XMAReleaseContext frees the slot its pointer names"
+        );
     }
 
     #[test]
     fn xam_input_get_keystroke_ex_writes_the_pressed_pad_button_then_reports_empty() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         rt.input.lock().unwrap().script = vec![(0.0, xenrust_input::buttons::A)];
-        let (user, ks) = (rt.memory.alloc_system(4, 4).unwrap(), rt.memory.alloc_system(8, 8).unwrap());
+        let (user, ks) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(8, 8).unwrap(),
+        );
         rt.memory.write_be_u32(user, 0xFF);
         let poll = |ctx: &mut CpuContext| {
             // XINPUT_FLAG_ANY_USER | XINPUT_FLAG_KEYBOARD, as JD2015 asks.
@@ -78,14 +91,21 @@ mod tests {
         assert_eq!(poll(&mut ctx), 0);
         // X_INPUT_KEYSTROKE { virtual_key, unicode, flags: be u16, user_index, hid_code: u8 }
         assert_eq!(rt.memory.read_bytes(ks, 8), [0x58, 0x00, 0, 0, 0, 1, 0, 0]);
-        assert_eq!(rt.memory.read_be_u32(user), 0, "ANY_USER returns the user who pressed");
+        assert_eq!(
+            rt.memory.read_be_u32(user),
+            0,
+            "ANY_USER returns the user who pressed"
+        );
         assert_eq!(poll(&mut ctx), 0x10D2, "ERROR_EMPTY while A stays held");
     }
 
     #[test]
     fn xam_input_get_capabilities_ex_reads_the_user_from_its_second_argument() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         let caps = rt.memory.alloc_system(32, 8).unwrap();
         for (user, want) in [(0, 0), (3, 1167)] {
             // XamInputGetCapabilitiesEx(unk = 1, user_index, flags = GAMEPAD, caps_ex)
@@ -93,17 +113,31 @@ mod tests {
             rt.handle_import(&mut ctx, 1, 0x02AD);
             assert_eq!(ctx.r[3], want, "user {user}");
         }
-        assert_eq!(rt.memory.read_bytes(caps, 2), [0, 0], "caps zeroed for an absent pad");
+        assert_eq!(
+            rt.memory.read_bytes(caps, 2),
+            [0, 0],
+            "caps zeroed for an absent pad"
+        );
         (ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6]) = (1, 0xFF, 1, u64::from(caps));
         rt.handle_import(&mut ctx, 1, 0x02AD);
-        assert_eq!(rt.memory.read_bytes(caps, 2), [1, 1], "XINPUT_DEVTYPE_GAMEPAD on slot 0");
+        assert_eq!(
+            rt.memory.read_bytes(caps, 2),
+            [1, 1],
+            "XINPUT_DEVTYPE_GAMEPAD on slot 0"
+        );
     }
 
     #[test]
     fn xam_show_device_selector_ui_picks_the_hard_drive_and_completes_the_overlapped() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
-        let (dev, ov) = (rt.memory.alloc_system(4, 4).unwrap(), rt.memory.alloc_system(0x1C, 8).unwrap());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let (dev, ov) = (
+            rt.memory.alloc_system(4, 4).unwrap(),
+            rt.memory.alloc_system(0x1C, 8).unwrap(),
+        );
         rt.memory.write_be_u32(ov, 997);
         // XamShowDeviceSelectorUI(user, content_type, flags, total_requested, device_id_ptr, overlapped)
         ctx.r[3..9].copy_from_slice(&[0, 1, 0, 0x10_0000, u64::from(dev), u64::from(ov)]);
@@ -116,10 +150,17 @@ mod tests {
     #[test]
     fn interlocked_pop_entry_slist_pops_the_entries_a_guest_pushed() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         let m = &rt.memory;
         // X_SLIST_HEADER { next: be u32, depth: be u16, sequence: be u16 } holding e1 -> e2.
-        let (head, e1, e2) = (m.alloc_system(8, 8).unwrap(), m.alloc_system(8, 8).unwrap(), m.alloc_system(8, 8).unwrap());
+        let (head, e1, e2) = (
+            m.alloc_system(8, 8).unwrap(),
+            m.alloc_system(8, 8).unwrap(),
+            m.alloc_system(8, 8).unwrap(),
+        );
         m.write_be_u32(e2, 0);
         m.write_be_u32(e1, e2);
         m.write_be_u32(head, e1);
@@ -206,11 +247,17 @@ mod tests {
         let rt = XenRuntime::new().expect("create runtime");
         let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
             .expect("setup thread");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         init_thread_context(&mut ctx, &thread);
         // The game's render callback: `*(*r3) = 0x55`.
         let code = rt.memory.alloc_system(0x10, 16).unwrap();
-        for (i, w) in [0x8083_0000u32, 0x38A0_0055, 0x90A4_0000, 0x4E80_0020].into_iter().enumerate() {
+        for (i, w) in [0x8083_0000u32, 0x38A0_0055, 0x90A4_0000, 0x4E80_0020]
+            .into_iter()
+            .enumerate()
+        {
             rt.memory.write_be_u32(code + i as u32 * 4, w);
         }
         let result = rt.memory.alloc_system(4, 4).unwrap();
@@ -220,25 +267,42 @@ mod tests {
         ctx.r[3] = u64::from(regs);
         ctx.r[4] = u64::from(regs + 8);
         rt.handle_import(&mut ctx, 0, 0x01F3); // XAudioRegisterRenderDriverClient
-        assert_eq!(rt.memory.read_be_u32(regs + 8) & 0xFFFF_0000, 0x4155_0000, "driver handle");
+        assert_eq!(
+            rt.memory.read_be_u32(regs + 8) & 0xFFFF_0000,
+            0x4155_0000,
+            "driver handle"
+        );
 
         rt.pump_audio_clients(&mut ctx);
-        assert_eq!(rt.memory.read_be_u32(result), 0x55, "the callback ran with r3 -> its context");
+        assert_eq!(
+            rt.memory.read_be_u32(result),
+            0x55,
+            "the callback ran with r3 -> its context"
+        );
     }
 
     #[test]
     fn apu_registers_go_to_the_xma_unit_not_the_gpu() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         // SAFETY: `ctx.runtime` points to the live `rt`.
         let base = unsafe { xenrust_mmio_read32(&mut ctx, 0x7FEA_1800) }.swap_bytes();
-        assert_eq!(base, xenrust_cpu::GuestMemory::virtual_to_physical(rt.xma_contexts));
+        assert_eq!(
+            base,
+            xenrust_cpu::GuestMemory::virtual_to_physical(rt.xma_contexts)
+        );
     }
 
     #[test]
     fn probe_hooks_count_calls_per_guest_function() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         for id in [0x82CA_74B8, 0x82CA_7308, 0x82CA_74B8] {
             // SAFETY: `ctx.runtime` points to the live `rt`.
             unsafe { xenrust_call_hook(&mut ctx, id) };
@@ -254,7 +318,10 @@ mod tests {
         let rt = XenRuntime::new().expect("create runtime");
         let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
             .expect("setup thread");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         init_thread_context(&mut ctx, &thread);
         let buf = rt.memory.alloc_system(0x40, 16).unwrap();
         let zero_timeout = buf + 0x30; // i64 0: poll
@@ -272,9 +339,18 @@ mod tests {
         rt.handle_import(&mut ctx, 0, 0x00D1);
         let ev = rt.memory.read_be_u32(buf);
 
-        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::NUI_INITIALIZE, &[0x400B, u32::MAX]), 0);
-        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SET_FRAME_END_EVENT, &[ev, 0]), 0);
-        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_TRACKING_ENABLE, &[0, 2]), 0);
+        assert_eq!(
+            nui_hook_call(&rt, &mut ctx, nui_hook::NUI_INITIALIZE, &[0x400B, u32::MAX]),
+            0
+        );
+        assert_eq!(
+            nui_hook_call(&rt, &mut ctx, nui_hook::SET_FRAME_END_EVENT, &[ev, 0]),
+            0
+        );
+        assert_eq!(
+            nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_TRACKING_ENABLE, &[0, 2]),
+            0
+        );
         assert_eq!(wait(&mut ctx, ev), status::TIMEOUT, "no skeleton yet");
         rt.update_skeleton(xenrust_kinect::standing_player());
         assert_eq!(wait(&mut ctx, ev), 0, "a new skeleton ends a NUI frame");
@@ -282,11 +358,27 @@ mod tests {
 
         // Each frame the game reads carries a new frame number (+0x08) and time stamp (+0x00).
         let frame = rt.memory.alloc_system(FRAME_SIZE as u32, 16).unwrap();
-        assert_eq!(nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_GET_NEXT_FRAME, &[0, frame]), 0);
-        let (n1, t1) = (rt.memory.read_be_u32(frame + 8), rt.memory.read_be_u64(frame));
+        assert_eq!(
+            nui_hook_call(
+                &rt,
+                &mut ctx,
+                nui_hook::SKELETON_GET_NEXT_FRAME,
+                &[0, frame]
+            ),
+            0
+        );
+        let (n1, t1) = (
+            rt.memory.read_be_u32(frame + 8),
+            rt.memory.read_be_u64(frame),
+        );
         assert_eq!(rt.memory.read_be_u32(frame + 0x30), 2, "slot 0 tracked");
         rt.update_skeleton(xenrust_kinect::standing_player());
-        nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_GET_NEXT_FRAME, &[0, frame]);
+        nui_hook_call(
+            &rt,
+            &mut ctx,
+            nui_hook::SKELETON_GET_NEXT_FRAME,
+            &[0, frame],
+        );
         assert_eq!(rt.memory.read_be_u32(frame + 8), n1 + 1);
         assert!(rt.memory.read_be_u64(frame) > t1);
     }
@@ -294,14 +386,27 @@ mod tests {
     #[test]
     fn nui_image_streams_open_but_never_deliver_a_frame() {
         let rt = XenRuntime::new().expect("create runtime");
-        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&rt as *const XenRuntime).cast_mut().cast());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
         let out = rt.memory.alloc_system(16, 16).unwrap();
-        let open = nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &[1, 2, 0, 1, 0, out]);
+        let open = nui_hook_call(
+            &rt,
+            &mut ctx,
+            nui_hook::IMAGE_STREAM_OPEN,
+            &[1, 2, 0, 1, 0, out],
+        );
         assert_eq!(open, 0);
         let stream = rt.memory.read_be_u32(out);
         assert_ne!(stream, 0);
         // The game skips a stream whose frame pointer stays 0.
-        let got = nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &[stream, 0, out + 4]);
+        let got = nui_hook_call(
+            &rt,
+            &mut ctx,
+            nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
+            &[stream, 0, out + 4],
+        );
         assert_eq!(got, 0x8301_0001, "E_NUI_FRAME_NO_DATA");
         assert_eq!(rt.memory.read_be_u32(out + 4), 0);
     }
@@ -479,5 +584,56 @@ mod tests {
         rt.handle_import(&mut ctx, 0, 0x00FD); // NtWaitForSingleObjectEx
         assert_eq!(ctx.r[3], u64::from(status::SUCCESS));
         assert_eq!(WORKER_PARAM.load(Ordering::SeqCst), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn async_cp_thread_drains_ring_buffer_and_updates_rptr_without_blocking() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use xenrust_cpu::GuestMemory;
+        use xenrust_gpu::pm4::{make_packet_type0, make_packet_type3, pm4_op, reg};
+        const GPU_MMIO_BASE: u32 = 0x7FC8_0000;
+
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        let ring = rt.memory.alloc_physical(0x1000, 0x1000).expect("ring");
+        let wb = rt.memory.alloc_physical(0x100, 0x100).expect("wb");
+        let ring_phys = GuestMemory::virtual_to_physical(ring);
+        let wb_phys = GuestMemory::virtual_to_physical(wb);
+
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        ctx.r[3] = u64::from(ring_phys);
+        ctx.r[4] = 8; // 512 dwords
+        rt.handle_import(&mut ctx, 0, 0x01C3); // VdInitializeRingBuffer (spawns async CP thread)
+        ctx.r[3] = u64::from(wb_phys);
+        ctx.r[4] = 0;
+        rt.handle_import(&mut ctx, 0, 0x01B6); // VdEnableRingBufferRPtrWriteBack
+
+        // Write a register write + XE_SWAP packet into the ring buffer, then bump CP_RB_WPTR via MMIO.
+        let pkts = [
+            make_packet_type0(0x2000, 1, false),
+            0x0000_0500,
+            make_packet_type3(pm4_op::XE_SWAP, 4),
+            xenrust_gpu::pm4::SWAP_SIGNATURE,
+            0,
+            64,
+            64,
+        ];
+        for (i, &w) in pkts.iter().enumerate() {
+            rt.memory.write_be_u32(ring + (i as u32) * 4, w);
+        }
+        let wptr_addr = GPU_MMIO_BASE + (reg::CP_RB_WPTR as u32) * 4;
+        let rptr_addr = GPU_MMIO_BASE + (reg::CP_RB_RPTR as u32) * 4;
+        rt.mmio_write32(wptr_addr, pkts.len() as u32);
+        assert_eq!(rt.mmio_read32(wptr_addr), pkts.len() as u32);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.swap_count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.swap_count(), 1, "async CP processed XE_SWAP");
+        assert_eq!(rt.mmio_read32(rptr_addr), pkts.len() as u32);
+        assert_eq!(rt.memory.read_be_u32(wb), pkts.len() as u32);
+        assert_eq!(rt.gpu.lock().unwrap().regs[0x2000], 0x0000_0500);
     }
 }
