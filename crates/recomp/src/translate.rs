@@ -382,6 +382,66 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         }
     }
 
+    /// Vector register `vr` as one big-endian `i128` (byte 0 on top).
+    fn load_vr_i128(&mut self, vr: u8) -> Value {
+        let half = |s: &mut Self, lane: i32| {
+            let hi = s.load_vr_lane(vr, lane);
+            let lo = s.load_vr_lane(vr, lane + 1);
+            let hi = s.builder.ins().uextend(types::I64, hi);
+            let lo = s.builder.ins().uextend(types::I64, lo);
+            let hi = s.builder.ins().ishl_imm_s(hi, 32);
+            s.builder.ins().bor(hi, lo)
+        };
+        let hi = half(self, 0);
+        let lo = half(self, 2);
+        self.builder.ins().iconcat(lo, hi)
+    }
+
+    /// Stores bytes `p..p + size` of the big-endian block value `block` at `aligned + p` when
+    /// `cond` is non-zero. Returns the next position: `p + size` if it stored, `p` if not.
+    fn store_block_chunk(
+        &mut self,
+        aligned: Value,
+        block: Value,
+        p: Value,
+        size: i64,
+        cond: Value,
+    ) -> Value {
+        let store_blk = self.builder.create_block();
+        let next = self.builder.create_block();
+        self.builder.append_block_param(next, types::I64);
+        self.builder
+            .ins()
+            .brif(cond, store_blk, &[], next, &[BlockArg::Value(p)]);
+
+        self.builder.switch_to_block(store_blk);
+        let bits = self.builder.ins().ishl_imm_s(p, 3);
+        let top = self.builder.ins().ishl(block, bits);
+        let amt = self.builder.ins().iconst(types::I64, 128 - 8 * size);
+        let chunk = self.builder.ins().ushr(top, amt);
+        let (lo, _) = self.builder.ins().isplit(chunk);
+        let v = match size {
+            8 => self.builder.ins().bswap(lo),
+            4 => {
+                let w = self.builder.ins().ireduce(types::I32, lo);
+                self.builder.ins().bswap(w)
+            }
+            2 => {
+                let h = self.builder.ins().ireduce(types::I16, lo);
+                self.builder.ins().bswap(h)
+            }
+            _ => self.builder.ins().ireduce(types::I8, lo),
+        };
+        let addr = self.builder.ins().iadd(aligned, p);
+        let ptr = self.guest_ptr(addr);
+        self.builder.ins().store(self.mf_guest, v, ptr, 0);
+        let np = self.builder.ins().iadd_imm_s(p, size);
+        self.builder.ins().jump(next, &[BlockArg::Value(np)]);
+
+        self.builder.switch_to_block(next);
+        self.builder.block_params(next)[0]
+    }
+
     #[inline]
     fn load_cr(&mut self) -> Value {
         self.builder
@@ -1589,6 +1649,11 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             | Opcode::Eieio
             | Opcode::Mtmsr
             | Opcode::Mtmsrd
+            // Traps: the interpreter fallback already discarded their outcome.
+            | Opcode::Twi
+            | Opcode::Tdi
+            | Opcode::Tw
+            | Opcode::Td
             | Opcode::Dcbf
             | Opcode::Dcbst
             | Opcode::Dcbt
@@ -2538,6 +2603,8 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             Opcode::Vsububs
             | Opcode::Vaddsbs
             | Opcode::Vsubsbs
+            | Opcode::Vaddubs
+            | Opcode::Vaddubm
             | Opcode::Vmaxub
             | Opcode::Vaddshs => {
                 self.stats.native_insns += 1;
@@ -2552,6 +2619,8 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 let r = match insn.opcode {
                     Opcode::Vsububs => self.builder.ins().usub_sat(a, b),
                     Opcode::Vsubsbs => self.builder.ins().ssub_sat(a, b),
+                    Opcode::Vaddubs => self.builder.ins().uadd_sat(a, b),
+                    Opcode::Vaddubm => self.builder.ins().iadd(a, b),
                     Opcode::Vmaxub => self.builder.ins().umax(a, b),
                     _ => self.builder.ins().sadd_sat(a, b),
                 };
@@ -2666,6 +2735,281 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 for (lane, v) in picked {
                     self.store_vr_lane(d, lane, v);
                 }
+                false
+            }
+            Opcode::Vspltisb | Opcode::Vspltish => {
+                self.stats.native_insns += 1;
+                let word = if insn.opcode == Opcode::Vspltisb {
+                    u32::from(insn.simm5() as i8 as u8) * 0x0101_0101
+                } else {
+                    u32::from(insn.simm5() as i16 as u16) * 0x0001_0001
+                };
+                let v = self.builder.ins().iconst(types::I32, i64::from(word));
+                for lane in 0..4 {
+                    self.store_vr_lane(insn.rt(), lane, v);
+                }
+                false
+            }
+            Opcode::Vcmpgtub | Opcode::Vcmpgtsb => {
+                self.stats.native_insns += 1;
+                let cc = if insn.opcode == Opcode::Vcmpgtub {
+                    IntCC::UnsignedGreaterThan
+                } else {
+                    IntCC::SignedGreaterThan
+                };
+                let a = self.load_vr_vec(insn.ra(), types::I8X16);
+                let b = self.load_vr_vec(insn.rb(), types::I8X16);
+                let m = self.builder.ins().icmp(cc, a, b);
+                self.store_vr_vec(insn.rt(), m);
+                if insn.vc_rc() {
+                    // CR6: 0b1000 when every byte compared true, 0b0010 when none did.
+                    let all = self.builder.ins().vall_true(m);
+                    let any = self.builder.ins().vany_true(m);
+                    let all = self.builder.ins().uextend(types::I32, all);
+                    let any = self.builder.ins().uextend(types::I32, any);
+                    let none = self.builder.ins().bxor_imm_s(any, 1);
+                    let t = self.builder.ins().ishl_imm_s(all, 3);
+                    let f = self.builder.ins().ishl_imm_s(none, 1);
+                    let bits = self.builder.ins().bor(t, f);
+                    self.set_cr_field_bits(6, bits);
+                }
+                false
+            }
+            Opcode::Vslb
+            | Opcode::Vsrb
+            | Opcode::Vsrab
+            | Opcode::Vslh
+            | Opcode::Vsrh
+            | Opcode::Vsrah => {
+                self.stats.native_insns += 1;
+                let (ty, lanes) = if matches!(insn.opcode, Opcode::Vslb | Opcode::Vsrb | Opcode::Vsrab)
+                {
+                    (types::I8X16, 16)
+                } else {
+                    (types::I16X8, 8)
+                };
+                let a = self.load_vr_vec(insn.ra(), ty);
+                let b = self.load_vr_vec(insn.rb(), ty);
+                // Each element shifts by its own amount, which Cranelift takes modulo the element
+                // width, as VMX does.
+                let mut r = a;
+                for i in 0..lanes {
+                    let x = self.builder.ins().extractlane(a, i);
+                    let n = self.builder.ins().extractlane(b, i);
+                    let y = match insn.opcode {
+                        Opcode::Vslb | Opcode::Vslh => self.builder.ins().ishl(x, n),
+                        Opcode::Vsrb | Opcode::Vsrh => self.builder.ins().ushr(x, n),
+                        _ => self.builder.ins().sshr(x, n),
+                    };
+                    r = self.builder.ins().insertlane(r, y, i);
+                }
+                self.store_vr_vec(insn.rt(), r);
+                false
+            }
+            Opcode::Vsraw | Opcode::Vsraw128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.va128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb())
+                };
+                let mut out = Vec::with_capacity(4);
+                for lane in 0..4 {
+                    let x = self.load_vr_lane(a, lane);
+                    let n = self.load_vr_lane(b, lane);
+                    out.push(self.builder.ins().sshr(x, n));
+                }
+                for (lane, v) in (0..).zip(out) {
+                    self.store_vr_lane(d, lane, v);
+                }
+                false
+            }
+            Opcode::Vpkshus | Opcode::Vpkshus128 | Opcode::Vpkshss | Opcode::Vpkshss128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.va128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb())
+                };
+                let va = self.load_vr_vec(a, types::I16X8);
+                let vb = self.load_vr_vec(b, types::I16X8);
+                let p = if matches!(insn.opcode, Opcode::Vpkshus | Opcode::Vpkshus128) {
+                    self.builder.ins().unarrow(va, vb)
+                } else {
+                    self.builder.ins().snarrow(va, vb)
+                };
+                // Narrowing keeps SIMD halfword order; big-endian byte k needs halfword k.
+                let r = self.shuffle_bytes(p, p, |m| m ^ 2);
+                self.store_vr_vec(d, r);
+                false
+            }
+            Opcode::Vpkswss | Opcode::Vpkswss128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b) = if insn.opcode.is_vmx128() {
+                    (insn.vd128(), insn.va128(), insn.vb128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb())
+                };
+                let max = self.builder.ins().iconst(types::I32, 0x7FFF);
+                let min = self.builder.ins().iconst(types::I32, i64::from(-0x8000i32 as u32));
+                let mut out = Vec::with_capacity(4);
+                for (src, first) in [(a, 0), (a, 2), (b, 0), (b, 2)] {
+                    let mut half = [max; 2];
+                    for (h, lane) in half.iter_mut().zip(first..) {
+                        let w = self.load_vr_lane(src, lane);
+                        let w = self.builder.ins().smin(w, max);
+                        *h = self.builder.ins().smax(w, min);
+                    }
+                    let hi = self.builder.ins().ishl_imm_s(half[0], 16);
+                    let lo = self.builder.ins().band_imm_s(half[1], 0xFFFF);
+                    out.push(self.builder.ins().bor(hi, lo));
+                }
+                for (lane, v) in (0..).zip(out) {
+                    self.store_vr_lane(d, lane, v);
+                }
+                false
+            }
+            Opcode::Vperm | Opcode::Vperm128 => {
+                self.stats.native_insns += 1;
+                let (d, a, b, c) = if insn.opcode == Opcode::Vperm128 {
+                    (insn.vd128(), insn.va128(), insn.vb128(), insn.vc128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb(), insn.fc())
+                };
+                let va = self.load_vr_vec(a, types::I8X16);
+                let vb = self.load_vr_vec(b, types::I8X16);
+                let vc = self.load_vr_vec(c, types::I8X16);
+                let splat = |s: &mut Self, n: i64| {
+                    let k = s.builder.ins().iconst(types::I8, n);
+                    s.builder.ins().splat(types::I8X16, k)
+                };
+                let (k31, k3, k16) = (splat(self, 31), splat(self, 3), splat(self, 16));
+                // SIMD byte m takes big-endian byte c[m] & 31 of a:b, which is SIMD byte
+                // (c[m] & 31) ^ 3. `swizzle` gives 0 for indexes past 15.
+                let idx = self.builder.ins().band(vc, k31);
+                let idx = self.builder.ins().bxor(idx, k3);
+                let from_a = self.builder.ins().swizzle(va, idx);
+                let idx_b = self.builder.ins().isub(idx, k16);
+                let from_b = self.builder.ins().swizzle(vb, idx_b);
+                let r = self.builder.ins().bor(from_a, from_b);
+                self.store_vr_vec(d, r);
+                false
+            }
+            Opcode::Vsel | Opcode::Vsel128 => {
+                self.stats.native_insns += 1;
+                // `vsel128` takes its mask from the destination register.
+                let (d, a, b, c) = if insn.opcode == Opcode::Vsel128 {
+                    (insn.vd128(), insn.va128(), insn.vb128(), insn.vd128())
+                } else {
+                    (insn.rt(), insn.ra(), insn.rb(), insn.fc())
+                };
+                let mut out = Vec::with_capacity(4);
+                for lane in 0..4 {
+                    let x = self.load_vr_lane(a, lane);
+                    let y = self.load_vr_lane(b, lane);
+                    let m = self.load_vr_lane(c, lane);
+                    out.push(self.builder.ins().bitselect(m, y, x));
+                }
+                for (lane, v) in (0..).zip(out) {
+                    self.store_vr_lane(d, lane, v);
+                }
+                false
+            }
+            Opcode::Lvsl | Opcode::Lvsl128 | Opcode::Lvsr | Opcode::Lvsr128 => {
+                self.stats.native_insns += 1;
+                let d = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                let ea = self.ea_x(insn);
+                let ea32 = self.builder.ins().ireduce(types::I32, ea);
+                let eb = self.builder.ins().band_imm_s(ea32, 0xF);
+                let sh = if matches!(insn.opcode, Opcode::Lvsl | Opcode::Lvsl128) {
+                    eb
+                } else {
+                    let c16 = self.builder.ins().iconst(types::I32, 16);
+                    self.builder.ins().isub(c16, eb)
+                };
+                // Byte k is sh + k; at most 31, so no byte carries into the next.
+                let base = self.builder.ins().imul_imm_s(sh, 0x0101_0101);
+                for lane in 0..4 {
+                    let v = self
+                        .builder
+                        .ins()
+                        .iadd_imm_s(base, 0x0001_0203 + 0x0404_0404 * i64::from(lane));
+                    self.store_vr_lane(d, lane, v);
+                }
+                false
+            }
+            Opcode::Stvlx | Opcode::Stvlxl | Opcode::Stvlx128 | Opcode::Stvlxl128 => {
+                self.stats.native_insns += 1;
+                let s = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                // The register's first 16 - (ea & 15) bytes go from `ea` to the end of its block.
+                let ea = self.ea_x(insn);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xF);
+                let eb = self.builder.ins().band_imm_s(ea, 0xF);
+                let v = self.load_vr_i128(s);
+                let bits = self.builder.ins().ishl_imm_s(eb, 3);
+                let block = self.builder.ins().ushr(v, bits);
+                let whole = self.builder.create_block();
+                let part = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.ins().brif(eb, part, &[], whole, &[]);
+
+                self.builder.switch_to_block(whole);
+                let (lo, hi) = self.builder.ins().isplit(v);
+                let hi = self.builder.ins().bswap(hi);
+                let lo = self.builder.ins().bswap(lo);
+                let ptr = self.guest_ptr(aligned);
+                self.builder.ins().store(self.mf_guest, hi, ptr, 0);
+                self.builder.ins().store(self.mf_guest, lo, ptr, 8);
+                self.builder.ins().jump(done, &[]);
+
+                // Naturally aligned pieces from `eb` up to 16.
+                self.builder.switch_to_block(part);
+                let mut p = eb;
+                for size in [1, 2, 4, 8] {
+                    let cond = self.builder.ins().band_imm_s(p, size);
+                    p = self.store_block_chunk(aligned, block, p, size, cond);
+                }
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(done);
+                false
+            }
+            Opcode::Stvrx | Opcode::Stvrxl | Opcode::Stvrx128 | Opcode::Stvrxl128 => {
+                self.stats.native_insns += 1;
+                let s = if insn.opcode.is_vmx128() {
+                    insn.vd128()
+                } else {
+                    insn.rt()
+                };
+                // The register's last ea & 15 bytes go to the start of the block; an aligned
+                // `ea` stores nothing.
+                let ea = self.ea_x(insn);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xF);
+                let eb = self.builder.ins().band_imm_s(ea, 0xF);
+                let v = self.load_vr_i128(s);
+                let parts = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.ins().brif(eb, parts, &[], done, &[]);
+
+                self.builder.switch_to_block(parts);
+                let bits = self.builder.ins().ishl_imm_s(eb, 3);
+                let full = self.builder.ins().iconst(types::I64, 128);
+                let amt = self.builder.ins().isub(full, bits);
+                let block = self.builder.ins().ishl(v, amt);
+                let mut p = self.builder.ins().iconst(types::I64, 0);
+                for size in [8, 4, 2, 1] {
+                    let cond = self.builder.ins().band_imm_s(eb, size);
+                    p = self.store_block_chunk(aligned, block, p, size, cond);
+                }
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(done);
                 false
             }
 

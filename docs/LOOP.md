@@ -45,9 +45,15 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: ~4.9x más cuadros Bink), aviso de guardado y prueba del usuario con webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: video de ~1.4 a ~10 cuadros/s), aviso de guardado y prueba del usuario con webcam) |
 
 ## Necesita al usuario
+
+- Paso 7.1 etapa B (música XMA2): XMA2 es WMA Pro y no hay especificación pública. Las tablas de
+  Huffman y el algoritmo solo están en FFmpeg (`wmaprodec.c`, LGPL-2.1). ADR-017 prohíbe código de
+  FFmpeg. Opciones: (a) portar ese decodificador a Rust y aceptar LGPL-2.1 para `crates/audio`;
+  (b) cargar FFmpeg como DLL en tiempo de ejecución (LGPL con enlace dinámico); (c) dejar el juego
+  sin música. Recomendado: (b), porque no cambia la licencia del repo.
 
 - Paso 1: con buena luz y de pie a 2 m, correr `target\release\kinect-view.exe` desde la carpeta de
   XenRust. Debe marcar unos 30 esqueletos/s, el punto cian debe seguir la mano izquierda y debe
@@ -155,3 +161,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   AOT con base x86-64-v2. En 200 s de "Happy": subidas de planos Bink de 444 a 2,157, nativo
   99.07% -> 99.52%, video sin corrupción. Siguen en fallback `stvlx128`/`stvrx128`, `vspltisb`,
   shifts y compares por byte y packs con signo.
+- 2026-12-08: tercer lote VMX nativo (splats, compares con CR6, shifts por elemento, packs con
+  signo, `vperm`, `lvsl`/`lvsr`, `vsel`, `stvlx`/`stvrx`, trampas sin efecto). Fallbacks de ~2,800
+  a ~60 millones por corrida y 99.64% nativo. Video de "Happy" a ~10 cuadros/s (2,151 subidas de
+  planos en 70 s de canción, contra 270 en los menús). Música XMA2: ver "Necesita al usuario".

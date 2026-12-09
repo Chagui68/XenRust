@@ -719,4 +719,113 @@ mod tests {
         });
         assert_eq!(stats.fallback_insns, 0, "{stats:?}");
     }
+
+    /// Third Bink batch: splats, byte compares (CR6), per-element shifts, signed packs, `vperm`,
+    /// `lvsl`/`lvsr`, `vsel`, a trap that does not fire, and the unaligned `stvlx`/`stvrx` stores.
+    #[test]
+    fn bink_shift_pack_permute_and_partial_store_ops_run_natively() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx128_1 = |x7: u32, vd: u32, ra: u32, rb: u32| {
+            (4 << 26)
+                | ((vd & 31) << 21)
+                | (ra << 16)
+                | (rb << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | 3
+        };
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let va_form = |xo: u32, vd: u32, va: u32, vb: u32, vc: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | (vc << 6) | xo
+        };
+        let x31 = |xo: u32, rt: u32, ra: u32, rb: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+        // vperm128 v110, v65, v34, v5: VC128 in bits 23-25, bits 22 and 27 clear.
+        let vperm128 = (5 << 26)
+            | ((110 & 31) << 21)
+            | (1 << 16)
+            | (2 << 11)
+            | (1 << 10)
+            | (5 << 6)
+            | (3 << 2)
+            | 1;
+
+        let program: &[(u32, Opcode)] = &[
+            (vx(780, 20, 0x1B, 0), Opcode::Vspltisb), // -5
+            (vx(844, 21, 0x07, 0), Opcode::Vspltish),
+            (vx(518 | (1 << 10), 22, 7, 2), Opcode::Vcmpgtub), // mixed
+            (x31(19, 20, 0, 0), Opcode::Mfcr),
+            (vx(518 | (1 << 10), 23, 7, 7), Opcode::Vcmpgtub), // all false
+            (x31(19, 21, 0, 0), Opcode::Mfcr),
+            (vx(774, 24, 7, 2), Opcode::Vcmpgtsb),
+            (vx(512, 25, 7, 2), Opcode::Vaddubs),
+            (vx(0, 26, 7, 2), Opcode::Vaddubm),
+            (vx(260, 27, 7, 2), Opcode::Vslb),
+            (vx(516, 28, 7, 2), Opcode::Vsrb),
+            (vx(772, 29, 7, 2), Opcode::Vsrab),
+            (vx(324, 30, 7, 2), Opcode::Vslh),
+            (vx(580, 31, 7, 2), Opcode::Vsrh),
+            (vx(836, 8, 7, 2), Opcode::Vsrah),
+            (vx(900, 9, 7, 2), Opcode::Vsraw),
+            (vx128(6, 0x15, 105, 7, 34), Opcode::Vsraw128),
+            (vx128(5, 0x24, 106, 7, 2), Opcode::Vpkshus128),
+            (vx(398, 10, 7, 2), Opcode::Vpkshss),
+            (vx128(5, 0x28, 107, 7, 34), Opcode::Vpkswss128),
+            (va_form(43, 11, 7, 2, 5), Opcode::Vperm),
+            (vperm128, Opcode::Vperm128),
+            (va_form(42, 12, 7, 2, 34), Opcode::Vsel),
+            (vx128(5, 0x35, 97, 7, 2), Opcode::Vsel128),
+            (x31(6, 13, 6, 7), Opcode::Lvsl), // ea & 15 = 5
+            (vx128_1(0x04, 108, 6, 10), Opcode::Lvsr128), // ea aligned: 16..31
+            ((3 << 26) | (4 << 21) | (6 << 16) | 1, Opcode::Twi), // r6 != 1: no trap
+            (x31(647, 1, 6, 7), Opcode::Stvlx), // ea & 15 = 5
+            (vx128_1(0x50, 65, 6, 8), Opcode::Stvlx128), // 3
+            (vx128_1(0x50, 65, 6, 9), Opcode::Stvlx128), // 15
+            (vx128_1(0x50, 34, 6, 10), Opcode::Stvlx128), // 0: the whole block
+            (x31(679, 2, 6, 11), Opcode::Stvrx), // 1
+            (vx128_1(0x54, 65, 6, 12), Opcode::Stvrx128), // 7
+            (vx128_1(0x54, 65, 6, 14), Opcode::Stvrx128), // 0: nothing
+            (vx128_1(0x54, 34, 6, 15), Opcode::Stvrx128), // 15
+            (vx(518 | (1 << 10), 14, 2, 0), Opcode::Vcmpgtub), // all true
+            (0x4E80_0020, Opcode::Bclr),
+        ];
+        for &(w, op) in program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, _mem| {
+            ctx.r[6] = 0x8201_0000;
+            ctx.r[7] = 0x05;
+            ctx.r[8] = 0x13;
+            ctx.r[9] = 0x2F;
+            ctx.r[10] = 0x30;
+            ctx.r[11] = 0x21;
+            ctx.r[12] = 0x37;
+            ctx.r[14] = 0x10;
+            ctx.r[15] = 0x0F;
+            ctx.vr[0] = [0; 4];
+            ctx.vr[1] = [0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10];
+            ctx.vr[2] = [0x1112_1314, 0x1516_1718, 0x191A_1B1C, 0x1D1E_1F20];
+            ctx.vr[5] = [0x00E5_1F10, 0x0302_0120, 0x3F3E_0807, 0xC1D2_E3F4];
+            ctx.vr[7] = [0x80FF_7F01, 0xF00F_1234, 0x8000_FFFF, 0x7F80_C3A5];
+            ctx.vr[34] = [0x0001_0002, 0xFFFF_8000, 0x0000_7FFF, 0x8000_0000];
+            ctx.vr[65] = [0xDEAD_BEEF, 0xCAFE_F00D, 0x0BAD_F00D, 0x1234_5678];
+            ctx.vr[97] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
 }

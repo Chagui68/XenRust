@@ -297,6 +297,10 @@ diferenciales. Ops por palabra con escalares de 32 bits; cargas desalineadas `lv
 `I8X16`/`I16X8` sobre el registro tal como está en `CpuContext` (palabras en orden de host: el byte
 big-endian `k` es el byte SIMD `k ^ 3`). El objeto AOT se compila para `nehalem` (x86-64-v2: SSE4.2
 y POPCNT), el mínimo que ya exige Windows 11.
-Consequences: Mismo script de 200 s: subidas de planos Bink de 444 a 2,157 y cobertura nativa de
-99.07% a 99.52%. El ejecutable no arranca en CPUs x86-64 anteriores a 2008. Quedan en fallback
-`stvlx128`/`stvrx128`, splats, shifts y compares por byte, y packs con signo.
+Las ops con desplazamiento por elemento usan `extractlane`/`insertlane`; `stvlx`/`stvrx` escriben
+solo sus bytes en trozos alineados de 1, 2, 4 y 8 (otro hilo puede escribir el resto del bloque);
+`vperm` usa `swizzle`; las trampas (`twi`, `tw`) siguen sin efecto, como en el fallback.
+Consequences: Mismo script de 200 s: fallbacks de ~2,800 millones a ~60 millones, cobertura
+nativa de 99.07% a 99.64%, subidas de planos Bink de 444 a 2,421. En la canción, el video pasa de
+~1.4 a ~10 cuadros/s. El ejecutable no arranca en CPUs x86-64 anteriores a 2008. Para llegar a 30
+cuadros/s hace falta perfilar el código nativo: los fallbacks ya no dominan.
