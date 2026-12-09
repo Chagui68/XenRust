@@ -282,3 +282,21 @@ anterior (`SwapPacer` en `crates/kernel/src/runtime.rs`). Un swap tarde sale ya 
 tiempo perdido, así que no hay ráfagas después de una carga.
 Consequences: Menús a 56-62 swaps/s (antes 82). La canción, que va por debajo de 60, no cambia.
 Los scripts de `XENRUST_PRESS` miden tiempo real y siguen sirviendo.
+
+## ADR-021: VMX128 caliente en Cranelift nativo con base x86-64-v2
+Status: accepted (2026-12-08)
+Context: El video Bink de las canciones iba a ~2.5 cuadros/s. El perfil de fallbacks
+(`XENRUST_PROFILE_FALLBACKS=1`, 200 s de "Happy") contó ~2,800 millones de llamadas al intérprete,
+casi todas VMX del decodificador Bink: `vsldoi128`, `vmrghw128`, `lvlx128`/`lvrx128`, `stvewx128`,
+conversiones, aritmética saturada de bytes y halfwords, merges y unpacks. Las ops por byte con
+escalares de 32 bits son largas; con SIMD de Cranelift son una o dos instrucciones, pero
+`shuffle` y `swiden_low` piden SSSE3/SSE4.1 y el objeto AOT usaba la base x86-64 (SSE2).
+Decision: Traducir esas ops a IR nativo, verificado bit a bit contra el intérprete en tests
+diferenciales. Ops por palabra con escalares de 32 bits; cargas desalineadas `lvlx`/`lvrx` con un
+`i128` del bloque alineado (`lvrx` alineado no lee memoria); ops por byte y halfword con vectores
+`I8X16`/`I16X8` sobre el registro tal como está en `CpuContext` (palabras en orden de host: el byte
+big-endian `k` es el byte SIMD `k ^ 3`). El objeto AOT se compila para `nehalem` (x86-64-v2: SSE4.2
+y POPCNT), el mínimo que ya exige Windows 11.
+Consequences: Mismo script de 200 s: subidas de planos Bink de 444 a 2,157 y cobertura nativa de
+99.07% a 99.52%. El ejecutable no arranca en CPUs x86-64 anteriores a 2008. Quedan en fallback
+`stvlx128`/`stvrx128`, splats, shifts y compares por byte, y packs con signo.

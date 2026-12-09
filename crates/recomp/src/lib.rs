@@ -545,4 +545,178 @@ mod tests {
             "expected >85% native Cranelift IR coverage"
         );
     }
+
+    /// The VMX ops the Bink video decoder spent most of its interpreter fallbacks on.
+    #[test]
+    fn bink_hot_vmx_ops_run_natively() {
+        use xenrust_ppc::{Opcode, decode};
+        // VX128_1 load/store: VD128 in bits 6-10 and 28-29.
+        let vx128_1 = |x7: u32, vd: u32, ra: u32, rb: u32| {
+            (4 << 26)
+                | ((vd & 31) << 21)
+                | (ra << 16)
+                | (rb << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | 3
+        };
+        // VX128 form: VA128 also takes bits 21 and 26, VB128 bits 30-31; `xo` is bits 22-25 and 27.
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx128_3 = |x7: u32, vd: u32, uimm: u32, vb: u32| {
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | (uimm << 16)
+                | ((vb & 31) << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let x31 = |xo: u32, rt: u32, ra: u32, rb: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+
+        let program: &[(u32, Opcode)] = &[
+            (vx128_1(0x40, 70, 6, 7), Opcode::Lvlx128), // ea = data + 0x23
+            (vx128_1(0x44, 71, 6, 8), Opcode::Lvrx128), // ea = data + 0x33
+            (vx128_1(0x44, 72, 6, 9), Opcode::Lvrx128), // aligned: all zero
+            (x31(519, 3, 6, 9), Opcode::Lvlx),          // aligned: the whole block
+            (x31(551, 4, 6, 10), Opcode::Lvrx),         // ea = data + 0x2F
+            (vx128(4, (5 << 2) | 1, 80, 70, 33), Opcode::Vsldoi128),
+            (vx128(4, 1, 81, 65, 33), Opcode::Vsldoi128), // shift 0
+            (vx128(4, (4 << 2) | 1, 82, 65, 33), Opcode::Vsldoi128),
+            (
+                (4 << 26) | (5 << 21) | (1 << 16) | (2 << 11) | (7 << 6) | 44,
+                Opcode::Vsldoi,
+            ),
+            (vx128(6, 0x30, 83, 65, 34), Opcode::Vmrghw128),
+            (vx128(6, 0x34, 84, 65, 34), Opcode::Vmrglw128),
+            (vx(140, 1, 1, 2), Opcode::Vmrghw),  // d is a
+            (vx(396, 2, 33, 2), Opcode::Vmrglw), // d is b
+            (vx128_3(0x2B, 85, 3, 33), Opcode::Vcsxwfp128),
+            (vx(842, 6, 0, 34), Opcode::Vcfsx),
+            (vx128_1(0x18, 80, 6, 11), Opcode::Stvewx128), // ea = data + 6: lane 1
+            (x31(199, 5, 6, 12), Opcode::Stvewx),          // ea = data + 0xF: lane 3
+            (x31(178, 13, 1, 0), Opcode::Mtmsrd),
+            (0x4E80_0020, Opcode::Bclr),
+        ];
+        for &(w, op) in program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, mem| {
+            let data = 0x8201_0000u32;
+            let bytes: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) ^ 0xA5).collect();
+            mem.write_bytes(data + 0x20, &bytes).unwrap();
+            ctx.r[6] = u64::from(data);
+            ctx.r[7] = 0x23;
+            ctx.r[8] = 0x33;
+            ctx.r[9] = 0x30;
+            ctx.r[10] = 0x2F;
+            ctx.r[11] = 6;
+            ctx.r[12] = 0xF;
+            ctx.vr[1] = [0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10];
+            ctx.vr[2] = [0x1112_1314, 0x1516_1718, 0x191A_1B1C, 0x1D1E_1F20];
+            ctx.vr[33] = [0x8000_0001, 7, (-3i32) as u32, 0x7FFF_FFFF];
+            ctx.vr[34] = [0x0123_4567, 0x89AB_CDEF, 0xFEDC_BA98, 0x7654_3210];
+            ctx.vr[65] = [0xDEAD_BEEF, 0xCAFE_F00D, 0x0BAD_F00D, 0x1234_5678];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// The next most frequent Bink fallbacks: saturating byte/halfword/word math, byte merges,
+    /// unpacks, float rounding and conversion, `vrlimi128` and `vmaddfp`.
+    #[test]
+    fn bink_byte_and_rounding_vmx_ops_run_natively() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx128_3 = |x7: u32, vd: u32, uimm: u32, vb: u32| {
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | (uimm << 16)
+                | ((vb & 31) << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        // vrlimi128 v97, v1, mask 0b1010, rotate 1
+        let vrlimi = (6 << 26)
+            | ((97 & 31) << 21)
+            | (0b1010 << 16)
+            | (1 << 11)
+            | (0b111 << 8)
+            | (1 << 6)
+            | (1 << 4)
+            | (3 << 2);
+
+        let program: &[(u32, Opcode)] = &[
+            (vx(1536, 10, 1, 2), Opcode::Vsububs),
+            (vx(12, 11, 1, 2), Opcode::Vmrghb),
+            (vx(268, 12, 1, 2), Opcode::Vmrglb),
+            (vx(2, 13, 1, 2), Opcode::Vmaxub),
+            (vx(896, 14, 1, 2), Opcode::Vaddsws),
+            (vx(1920, 15, 1, 2), Opcode::Vsubsws),
+            (vx(832, 16, 1, 2), Opcode::Vaddshs),
+            (vx(768, 17, 1, 2), Opcode::Vaddsbs),
+            (vx128_3(0x23, 90, 2, 3), Opcode::Vcfpsxws128),
+            (vx128_3(0x37, 91, 0, 4), Opcode::Vrfin128),
+            (vx128_3(0x33, 92, 0, 4), Opcode::Vrfim128),
+            (vx128(6, 0x38, 93, 96, 1), Opcode::Vupkhsh128),
+            (vx128(6, 0x3C, 94, 96, 1), Opcode::Vupklsh128),
+            (vx128(6, 0x38, 95, 0, 2), Opcode::Vupkhsb128),
+            (vx128(6, 0x3C, 96, 0, 2), Opcode::Vupklsb128),
+            (vrlimi, Opcode::Vrlimi128),
+            (
+                (4 << 26) | (18 << 21) | (3 << 16) | (4 << 11) | (5 << 6) | 46,
+                Opcode::Vmaddfp,
+            ),
+            (vx128(6, 0x28, 100, 3, 4), Opcode::Vmaxfp128), // NaN in a
+            (vx128(6, 0x2C, 101, 4, 3), Opcode::Vminfp128), // NaN in b
+            (vx128_3(0x27, 102, 1, 3), Opcode::Vcfpuxws128),
+            (vx(1792, 19, 1, 2), Opcode::Vsubsbs),
+            (vx128(5, 0x3C, 103, 6, 2), Opcode::Vpkuwus128),
+            (vx128(5, 0x34, 104, 1, 6), Opcode::Vpkuhus128),
+            (vx(2, 2, 1, 2), Opcode::Vmaxub), // d is b
+            (0x4E80_0020, Opcode::Bclr),
+        ];
+        for &(w, op) in program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, _mem| {
+            ctx.vr[1] = [0x00FF_7F80, 0x0102_FEFD, 0x8000_7FFF, 0x7FFF_FFFF];
+            ctx.vr[2] = [0x01FF_8080, 0x0203_0102, 0x8000_0001, 0x0000_0001];
+            ctx.set_vr_f32(3, [1.0e10, -1.0e10, f32::NAN, 1.99]);
+            ctx.set_vr_f32(4, [2.5, -1.5, 3.7, -0.4]);
+            ctx.set_vr_f32(5, [0.5, 2.0, -3.0, 1.0e-3]);
+            ctx.vr[6] = [0x0000_1234, 0x0001_0000, 0xFFFF, 7];
+            ctx.vr[97] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
 }

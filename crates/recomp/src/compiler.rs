@@ -166,8 +166,12 @@ pub fn compile_to_object_bytes(
     flag_builder
         .set("opt_level", opts.opt_level)
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;
-    let isa_builder =
+    let mut isa_builder =
         isa::lookup(Triple::host()).map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    // x86-64-v2 (SSE4.2, POPCNT), the floor Windows 11 needs: VMX byte shuffles use SSSE3/SSE4.1.
+    isa_builder
+        .enable("nehalem")
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;

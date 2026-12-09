@@ -45,7 +45,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps, aviso de guardado y prueba del usuario con webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: ~4.9x más cuadros Bink), aviso de guardado y prueba del usuario con webcam) |
 
 ## Necesita al usuario
 
@@ -149,3 +149,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   `ESTADO.md`, 200 s): un pictograma por posición, sin estelas, y letras con la línea siguiente en
   gris como en la consola. `VdSwap` espera al vblank de 60 Hz (ADR-020, `SwapPacer` con test):
   la misma corrida pasa de 16,483 a 10,412 swaps, con máximo de 62 por segundo y la canción igual.
+- 2026-12-08: VMX128 nativo para Bink (ADR-021). 33 ops del perfil (`vsldoi`, merges, `lvlx`/`lvrx`,
+  `stvewx`, conversiones, aritmética saturada, unpacks, packs sin signo, `vrlimi128`, `vmaddfp`,
+  `mtmsrd` como no-op) pasan a IR nativo con dos tests diferenciales contra el intérprete. Objeto
+  AOT con base x86-64-v2. En 200 s de "Happy": subidas de planos Bink de 444 a 2,157, nativo
+  99.07% -> 99.52%, video sin corrupción. Siguen en fallback `stvlx128`/`stvrx128`, `vspltisb`,
+  shifts y compares por byte y packs con signo.
