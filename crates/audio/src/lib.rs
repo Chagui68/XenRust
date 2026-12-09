@@ -4,6 +4,7 @@
 pub mod xma;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -13,6 +14,70 @@ pub const XAUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const XAUDIO_FRAME_SAMPLES: usize = 256;
 pub const XAUDIO_CHANNELS: usize = 6;
 pub const XAUDIO_FRAME_BYTES: usize = XAUDIO_FRAME_SAMPLES * XAUDIO_CHANNELS * 4;
+
+/// Stereo frames (40 ms at 48 kHz) the host output waits for before it plays, and again after
+/// an underrun: the game hands over 256 samples every 5.3 ms, the device takes ~10 ms at a time.
+pub const HOST_CUSHION_FRAMES: usize = 1_920;
+
+/// Reads the 48 kHz stereo queue for the host device: waits for a cushion, then resamples
+/// linearly to the device rate.
+#[derive(Debug)]
+pub struct HostReader {
+    step: f64,
+    frac: f64,
+    prev: [f32; 2],
+    next: [f32; 2],
+    primed: bool,
+    /// Times the queue ran dry while playing: each one is an audible gap.
+    pub underruns: u64,
+}
+
+impl HostReader {
+    pub fn new(device_rate: u32) -> Self {
+        Self {
+            step: f64::from(XAUDIO_SAMPLE_RATE) / f64::from(device_rate.max(1)),
+            frac: 0.0,
+            prev: [0.0; 2],
+            next: [0.0; 2],
+            primed: false,
+            underruns: 0,
+        }
+    }
+
+    /// Fills interleaved `out` (`channels` per frame, left and right first, the rest silent).
+    pub fn fill(&mut self, q: &mut VecDeque<f32>, out: &mut [f32], channels: usize) {
+        let pop = |q: &mut VecDeque<f32>| Some([q.pop_front()?, q.pop_front()?]);
+        for frame in out.chunks_mut(channels.max(1)) {
+            frame.fill(0.0);
+            if !self.primed {
+                if q.len() < 2 * HOST_CUSHION_FRAMES {
+                    continue;
+                }
+                self.prev = pop(q).unwrap_or_default();
+                self.next = pop(q).unwrap_or_default();
+                self.frac = 0.0;
+                self.primed = true;
+            }
+            let t = self.frac as f32;
+            for (s, (a, b)) in frame.iter_mut().zip(self.prev.iter().zip(&self.next)) {
+                *s = a + (b - a) * t;
+            }
+            self.frac += self.step;
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                self.prev = self.next;
+                match pop(q) {
+                    Some(n) => self.next = n,
+                    None => {
+                        self.primed = false;
+                        self.underruns += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Maximum concurrent hardware XMA2 contexts supported by Xbox 360 (`256`).
 pub const MAX_XMA_CONTEXTS: usize = 256;
@@ -37,6 +102,8 @@ pub struct AudioSystem {
     speaker_config: u32,
     /// The XMA registers at `0x7FEA_0000` (ADR-017).
     pub apu: xma::Apu,
+    /// Gaps in the host output (`HostReader::underruns`).
+    pub host_underruns: Arc<AtomicU64>,
 }
 
 impl Default for AudioSystem {
@@ -55,6 +122,7 @@ impl AudioSystem {
             driver_tic: Mutex::new(0),
             speaker_config: 0x0001_0001, // Stereo
             apu: xma::Apu::default(),
+            host_underruns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -174,25 +242,18 @@ impl AudioSystem {
             .ok_or_else(|| "no host audio output device found".to_string())?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = usize::from(config.channels());
+        let rate = config.sample_rate().0;
+        eprintln!("[audio] host output: {rate} Hz, {channels} channels");
         let queue = Arc::clone(&self.pcm_stereo_queue);
+        let mut reader = HostReader::new(rate);
+        let underruns = Arc::clone(&self.host_underruns);
         let stream = device
             .build_output_stream(
                 &config.into(),
                 move |data: &mut [f32], _| {
                     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    for frame in data.chunks_mut(channels) {
-                        let l = q.pop_front().unwrap_or(0.0);
-                        let r = q.pop_front().unwrap_or(l);
-                        if let Some(s) = frame.first_mut() {
-                            *s = l;
-                        }
-                        if let Some(s) = frame.get_mut(1) {
-                            *s = r;
-                        }
-                        for extra in frame.iter_mut().skip(2) {
-                            *extra = 0.0;
-                        }
-                    }
+                    reader.fill(&mut q, data, channels);
+                    underruns.store(reader.underruns, Ordering::Relaxed);
                 },
                 |err| eprintln!("xenrust-audio stream error: {err}"),
                 None,
@@ -297,6 +358,72 @@ mod tests {
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] - 0.25).abs() < 1e-6);
         assert!(audio.unregister_client(id));
+    }
+
+    fn ramp(frames: usize) -> VecDeque<f32> {
+        (0..frames).flat_map(|i| [i as f32, -(i as f32)]).collect()
+    }
+
+    #[test]
+    fn host_reader_waits_for_a_cushion_before_playing() {
+        let mut reader = HostReader::new(48_000);
+        let mut q = ramp(HOST_CUSHION_FRAMES - 1);
+        let mut out = [1.0f32; 64];
+        reader.fill(&mut q, &mut out, 2);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "silence while the cushion fills"
+        );
+        assert_eq!(q.len(), 2 * (HOST_CUSHION_FRAMES - 1), "nothing consumed");
+    }
+
+    #[test]
+    fn host_reader_passes_48khz_through_and_fills_extra_channels_with_silence() {
+        let mut reader = HostReader::new(48_000);
+        let mut q = ramp(HOST_CUSHION_FRAMES + 100);
+        let mut out = [9.0f32; 4 * 100];
+        reader.fill(&mut q, &mut out, 4);
+        for (i, f) in out.chunks(4).enumerate() {
+            assert_eq!(f, [i as f32, -(i as f32), 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn host_reader_resamples_to_44100_without_dropping_the_stream_rate() {
+        let mut reader = HostReader::new(44_100);
+        let mut q = ramp(HOST_CUSHION_FRAMES + 2_000);
+        let before = q.len() / 2;
+        let mut out = vec![0.0f32; 2 * 1_470];
+        reader.fill(&mut q, &mut out, 2);
+        // 1,470 frames at 44.1 kHz are 1,600 frames of the 48 kHz stream.
+        let used = before - q.len() / 2;
+        assert!((1_599..=1_602).contains(&used), "consumed {used}");
+        // Linear interpolation of the ramp: output frame k sits at input position k * 48/44.1.
+        let k = 1_000;
+        let want = k as f32 * 48_000.0 / 44_100.0;
+        assert!((out[2 * k] - want).abs() < 1e-2, "{} vs {want}", out[2 * k]);
+    }
+
+    #[test]
+    fn host_reader_goes_silent_on_underrun_and_waits_for_the_cushion_again() {
+        let mut reader = HostReader::new(48_000);
+        let mut q = ramp(HOST_CUSHION_FRAMES + 10);
+        let mut out = [1.0f32; 2 * (HOST_CUSHION_FRAMES + 40)];
+        reader.fill(&mut q, &mut out, 2);
+        assert!(
+            out[2 * (HOST_CUSHION_FRAMES + 20)..]
+                .iter()
+                .all(|&s| s == 0.0)
+        );
+        q.extend(ramp(10));
+        let mut again = [1.0f32; 8];
+        reader.fill(&mut q, &mut again, 2);
+        assert!(
+            again.iter().all(|&s| s == 0.0),
+            "a short refill waits for the cushion"
+        );
+        assert_eq!(q.len(), 20);
+        assert_eq!(reader.underruns, 1);
     }
 
     #[test]

@@ -602,6 +602,12 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
         println!("Fallback {op}: {n}");
     }
     println!("XMA context kicks: {}", rt.audio.apu.kicks());
+    println!(
+        "Host audio gaps: {}",
+        rt.audio
+            .host_underruns
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
     println!("VFS file opens:  {} attempts", files.len());
     for (p, ok) in files.iter().take(30) {
         println!("  [{}] {p}", if *ok { "OK" } else { "MISS" });

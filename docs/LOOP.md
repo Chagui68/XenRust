@@ -165,3 +165,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   signo, `vperm`, `lvsl`/`lvsr`, `vsel`, `stvlx`/`stvrx`, trampas sin efecto). Fallbacks de ~2,800
   a ~60 millones por corrida y 99.64% nativo. Video de "Happy" a ~10 cuadros/s (2,151 subidas de
   planos en 70 s de canción, contra 270 en los menús). Música XMA2: ver "Necesita al usuario".
+- 2026-12-08: música de inicio trabada (reporte del usuario). La producción iba a tiempo real; la
+  salida del host no guardaba reserva. ADR-022: colchón de 40 ms y conteo de cortes. 15 cortes por
+  minuto antes, 1 en 200 s después.
+

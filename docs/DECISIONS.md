@@ -304,3 +304,17 @@ Consequences: Mismo script de 200 s: fallbacks de ~2,800 millones a ~60 millones
 nativa de 99.07% a 99.64%, subidas de planos Bink de 444 a 2,421. En la canción, el video pasa de
 ~1.4 a ~10 cuadros/s. El ejecutable no arranca en CPUs x86-64 anteriores a 2008. Para llegar a 30
 cuadros/s hace falta perfilar el código nativo: los fallbacks ya no dominan.
+
+## ADR-022: Colchón de 40 ms en la salida de audio del host
+Status: accepted (2026-12-08)
+Context: El juego entrega un cuadro XAudio de 256 muestras cada 5.3 ms, a tiempo real (187.5 por
+segundo). WASAPI pide ~10 ms por llamada. La salida del host leía la cola sin reserva: la cola
+vivía cerca de 0 y cada llamada que la encontraba vacía metía silencio. La música de inicio sonaba
+trabada.
+Decision: La salida del host espera 40 ms de audio en la cola antes de sonar, y otra vez después de
+cada vaciado. Si el dispositivo no usa 48 kHz, remuestrea en forma lineal. El resumen del runner
+cuenta los cortes ("Host audio gaps").
+Consequences: Mismo arranque de 60 s: 15 cortes sin colchón; con colchón, 1 corte en 200 s. El
+audio sale 40 ms más tarde. El reloj del hilo de audio sigue siendo el de pared (ADR del hilo de
+audio): una deriva grande todavía puede vaciar la cola.
+
