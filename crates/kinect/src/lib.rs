@@ -82,6 +82,39 @@ pub fn standing_player(phase: f32) -> SkeletonFrame {
     Tracker::default().frame(&[joints::synthetic(2.5, 2.2 * phase.sin())], 0.033)
 }
 
+/// One line on what the game gets from the camera (`--webcam` runs): distance, floor, and where
+/// each hand is from its shoulder in Kinect space; the menu cursor needs a hand well in front.
+pub fn describe(f: &SkeletonFrame) -> String {
+    use frame::joint::{HAND_L, HAND_R, SHOULDER_L, SHOULDER_R};
+    let Some(s) = f.skeletons.iter().find(|s| s.state == 2) else {
+        return "nobody in view".into();
+    };
+    let floor = if f.floor[3] > 0.0 {
+        format!("floor {:.2} m below the camera", f.floor[3])
+    } else {
+        "no floor (feet not seen)".into()
+    };
+    let hand = |name: &str, h: usize, sh: usize| {
+        let (hj, sj) = (s.joints[h], s.joints[sh]);
+        let seen = if s.joint_states[h] == 2 {
+            ""
+        } else {
+            " (guessed)"
+        };
+        format!(
+            "{name} hand {:+.2} m in front, {:+.2} m above its shoulder{seen}",
+            sj[2] - hj[2],
+            hj[1] - sj[1]
+        )
+    };
+    format!(
+        "player {:.1} m away, {floor}; {}; {}",
+        s.position[2],
+        hand("right", HAND_R, SHOULDER_R),
+        hand("left", HAND_L, SHOULDER_L)
+    )
+}
+
 /// The standing player with the right hand up in front of the chest, circling once per
 /// `2 * PI` of `phase` (`XENRUST_FAKE_PLAYER=hand`): the gesture that takes the menu cursor.
 pub fn hand_up_player(phase: f32) -> SkeletonFrame {
@@ -123,6 +156,20 @@ mod tests {
             |phase: f32| standing_player(phase).skeletons[0].joints[frame::joint::HIP_CENTER][0];
         let sway = (x(std::f32::consts::FRAC_PI_2) - x(-std::f32::consts::FRAC_PI_2)).abs();
         assert!((0.01..0.05).contains(&sway), "sway {sway} m");
+    }
+
+    #[test]
+    fn describe_says_where_each_hand_is_from_its_shoulder() {
+        let line = describe(&hand_up_player(0.0));
+        assert!(
+            line.starts_with("player 2.5 m away, floor 0.85 m below"),
+            "{line}"
+        );
+        assert!(
+            line.contains("right hand +0.33 m in front, +0.03 m above"),
+            "{line}"
+        );
+        assert_eq!(describe(&SkeletonFrame::default()), "nobody in view");
     }
 
     #[test]

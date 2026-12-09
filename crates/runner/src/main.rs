@@ -262,8 +262,34 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
         Ok(mut kinect) => {
             println!("Native webcam Kinect active (ADR-003/ADR-007)");
             std::thread::spawn(move || {
-                while let Ok(frame) = kinect.next_frame() {
-                    rt_cam.update_skeleton(frame.skeletons);
+                let (mut since, mut frames) = (Instant::now(), 0u32);
+                loop {
+                    match kinect.next_frame() {
+                        Ok(frame) => {
+                            frames += 1;
+                            if since.elapsed() >= Duration::from_secs(2) {
+                                let fps = frames as f32 / since.elapsed().as_secs_f32();
+                                let seen = xenrust_kinect::describe(&frame.skeletons);
+                                // Mean brightness: a dark room or a covered lens shows here.
+                                let light = frame.rgb.iter().map(|&v| u64::from(v)).sum::<u64>()
+                                    / frame.rgb.len().max(1) as u64;
+                                let dark = if light < 30 {
+                                    " (too dark: open the lens cover or turn on a light)"
+                                } else {
+                                    ""
+                                };
+                                println!(
+                                    "[kinect] {fps:.0} fps, brightness {light}/255{dark}, {seen}"
+                                );
+                                (since, frames) = (Instant::now(), 0);
+                            }
+                            rt_cam.update_skeleton(frame.skeletons);
+                        }
+                        Err(e) => {
+                            eprintln!("[kinect] {e}");
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                    }
                 }
             });
         }

@@ -56,10 +56,12 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   `xenrust recompile` + `xenrust link`) para abrir la ventana nativa `wgpu` 1280x720 con el Kinect por webcam.
   Teclas: Enter = A, Esc = B, Espacio = Start, flechas = cruceta (en Welcome: derecha y luego A).
   Con la webcam, ponerse delante en "Step in!" de una canción y decir si arranca y sigue el baile.
-- Cursor de la cámara: con `--webcam`, en Welcome levantar la mano derecha delante del pecho.
-  Debe salir la mano blanca y seguir a la mano real. Bailar una canción entera y decir si se
-  pausa sola. Si se pausa bailando, el siguiente paso son imágenes de profundidad con índice
-  de jugador sintéticas (ADR-016 las dejó fuera).
+- Cursor de la cámara: con `--webcam`, lente destapada y luz, a ~2 m. En Welcome, empujar la
+  mano derecha hacia la pantalla a la altura del pecho o del estómago (por encima del hombro el
+  juego pone la mano roja arriba y no deja controlar). Debe salir la mano blanca y seguirla.
+  Cada 2 s la terminal imprime `[kinect] ... fps, brightness .../255, ...`: pegar esas líneas
+  si no funciona. Bailar una canción entera y decir si se pausa sola; si se pausa bailando, el
+  siguiente paso son imágenes de profundidad con índice de jugador sintéticas (ADR-016).
 
 ## Registro
 
@@ -209,3 +211,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   del pecho). Con el esqueleto derecho, el juego pausa la canción si el bailarín falla todos los
   pasos y la reanuda solo: el jugador falso quieto pausaba a los 4 s. Ahora se balancea 1 cm y
   pausa a los ~24 s. Un bailarín real puntúa pasos; queda para probar con la cámara.
+- 2026-12-09: con la webcam real la mano no tomaba el cursor. Medido: la cámara entregaba 10 fps
+  con brillo 8/255 (lente tapada o cuarto oscuro) y el detector no veía a nadie; el detector sí
+  encuentra al bailarín en cuadros del propio juego. Con la mano falsa: por encima del hombro el
+  juego muestra la mano roja arriba y no deja controlar, a cualquier distancia al frente; la mano
+  blanca aparece entre 10 y 40 cm por debajo del hombro. `--webcam` ahora imprime cada 2 s fps,
+  brillo (avisa si está oscuro), distancia, suelo y dónde está cada mano respecto a su hombro, y
+  el hilo de la cámara ya no muere callado en el primer error.
