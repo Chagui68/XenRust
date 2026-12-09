@@ -878,6 +878,14 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             for (i, &w) in pkts.iter().enumerate() {
                 mem.write_be_u32(a0 + (i as u32) * 4, w);
             }
+            let wait = rt
+                .swap_pacer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delay(std::time::Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
             0
         }
         0x01D5 => {

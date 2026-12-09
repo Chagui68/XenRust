@@ -43,6 +43,24 @@ pub struct PresentedFrame {
     pub frame_index: u64,
 }
 
+/// Holds `VdSwap` to the console's 60 Hz display, like `D3DPRESENT_INTERVAL_ONE`: a swap comes
+/// no sooner than one vblank after the previous one. A late swap goes at once and banks nothing.
+#[derive(Debug, Default)]
+pub struct SwapPacer {
+    next: Option<Instant>,
+}
+
+impl SwapPacer {
+    const FRAME: Duration = Duration::from_nanos(16_666_667);
+
+    /// How long the swap at `now` must wait for its slot.
+    pub fn delay(&mut self, now: Instant) -> Duration {
+        let due = self.next.filter(|&n| n > now).unwrap_or(now);
+        self.next = Some(due + Self::FRAME);
+        due - now
+    }
+}
+
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
 pub struct XenRuntime {
     pub memory: GuestMemory,
@@ -100,6 +118,7 @@ pub struct XenRuntime {
     /// Draw count per Xenos primitive type.
     prim_histogram: Mutex<BTreeMap<u8, u64>>,
     swap_count: AtomicU64,
+    pub swap_pacer: Mutex<SwapPacer>,
     debug_log: Mutex<Vec<String>>,
     unhandled_imports: Mutex<Vec<(String, u16)>>,
     missing_targets: Mutex<BTreeSet<u32>>,
@@ -162,6 +181,7 @@ impl XenRuntime {
             shader_dump_dir: OnceLock::new(),
             prim_histogram: Mutex::new(BTreeMap::new()),
             swap_count: AtomicU64::new(0),
+            swap_pacer: Mutex::new(SwapPacer::default()),
             debug_log: Mutex::new(Vec::new()),
             unhandled_imports: Mutex::new(Vec::new()),
             missing_targets: Mutex::new(BTreeSet::new()),

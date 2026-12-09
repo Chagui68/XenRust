@@ -39,13 +39,13 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 6.1 | GPU: ring buffer y paquetes PM4 | done (`crates/gpu`: `CommandProcessor`, MMIO `0x7FC80000`, ring buffer + writeback + 73 paquetes PM4 reales procesados en JD2015) |
 | 6.2 | GPU: shaders Xenos a WGSL | in progress (decoder `ucode.rs` y traductor `translate.rs` usados por el renderer; faltan memexport: ~70 draws de un punto por frame con máscara de color 0) |
 | 6.3 | GPU: texturas, EDRAM y resolves | in progress (texturas 2D, render targets por base de EDRAM, alias `mode 5` D24S8->RGBA8 (ADR-019) y resolves en GPU (ADR-018) funcionan; faltan mips, 3D/cube y resolves de depth) |
-| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` con slicing de vertex buffers, arenas reutilizables, batching por `RenderPass`, caché de `BindGroup`, `PipelineKey` normalizado, CP asíncrono y lectura de vuelta doble buffer (ADR-019): 20-34 swaps/s en "Happy" incluso con sync y >60 swaps/s en menús; falta limitar swaps en menús al vblank de 60 Hz) |
+| 6.4 | GPU: dibujo con wgpu y presentación en ventana | in progress (`xenos.rs` con slicing de vertex buffers, arenas reutilizables, batching por `RenderPass`, caché de `BindGroup`, `PipelineKey` normalizado, CP asíncrono y lectura de vuelta doble buffer (ADR-019): 20-34 swaps/s en "Happy" incluso con sync; `VdSwap` espera al vblank de 60 Hz (ADR-020): menús a 56-62 swaps/s en vez de 82) |
 | 6.0 | GPU: `--dump-frames` a PNG y conteo de draws por frame | done (20 s: 927 swaps, 71,013 draws, ~77 por frame; todos los PNG negros) |
 | 5.5 | Kernel: dispatcher NT único (WaitAny/WaitAll, mutants, threads) e interrupciones de GPU | done (`crates/kernel/src/dispatcher.rs`; JD2015 pasa de 0 a 721 `VdSwap` en 30 s, 312,427 paquetes PM4) |
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; falta re-verificar pictogramas en vivo dentro de "Happy" con script de pulsaciones actualizado, música XMA2 etapa B, VMX128 nativo para Bink a 30 fps, aviso de guardado y prueba del usuario con webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps, aviso de guardado y prueba del usuario con webcam) |
 
 ## Necesita al usuario
 
@@ -145,3 +145,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
     `Mtmsrd` 2.6 M no-op), inspeccionado `happy.wav.ckd` (XMA2 tag `0x166`, 48 kHz estéreo, 1
     stream, encVer 4, 1945 bloques) y verificado que ninguno de los 37 shaders volcados usa
     memexport (`prim 1` con `vs 87c022b9` y `mask = 0` es un flush dummy de D3D).
+- 2026-12-08: verificados en vivo los pictogramas dentro de "Happy" tras ADR-019 (script de
+  `ESTADO.md`, 200 s): un pictograma por posición, sin estelas, y letras con la línea siguiente en
+  gris como en la consola. `VdSwap` espera al vblank de 60 Hz (ADR-020, `SwapPacer` con test):
+  la misma corrida pasa de 16,483 a 10,412 swaps, con máximo de 62 por segundo y la canción igual.

@@ -29,6 +29,24 @@ mod tests {
     use xenrust_xex::XexImage;
 
     #[test]
+    fn swaps_wait_for_the_next_60hz_slot_and_late_swaps_never_wait() {
+        use std::time::{Duration, Instant};
+        let ms = |n: f64| Duration::from_secs_f64(n / 1000.0);
+        let t0 = Instant::now();
+        let mut p = runtime::SwapPacer::default();
+        assert_eq!(p.delay(t0), Duration::ZERO);
+        // A swap 1 ms later waits out the rest of the frame; so does the next one.
+        let d = p.delay(t0 + ms(1.0));
+        assert!(d > ms(15.6) && d < ms(15.7), "{d:?}");
+        let d = p.delay(t0 + ms(17.0));
+        assert!(d > ms(16.2) && d < ms(16.4), "{d:?}");
+        // Late swaps go at once and do not bank the time they missed.
+        assert_eq!(p.delay(t0 + ms(80.0)), Duration::ZERO);
+        let d = p.delay(t0 + ms(81.0));
+        assert!(d > ms(15.6) && d < ms(15.7), "{d:?}");
+    }
+
+    #[test]
     fn covers_all_388_jd2015_imports_with_zero_gaps() {
         assert_eq!(JD2015_XBOXKRNL_ORDINALS.len(), 207);
         assert_eq!(JD2015_XAM_ORDINALS.len(), 181);

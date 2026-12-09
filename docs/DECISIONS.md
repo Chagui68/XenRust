@@ -269,3 +269,16 @@ raíz sin hacks específicos del juego. El juego mantiene su cadencia nativa (vb
 amplio margen de CPU/GPU (~50-60 swaps/s en menús, >30 swaps/s en canción, espera a la GPU en
 decenas de ms y compilación de shaders <1 s). La decodificación de video Bink2 sigue acotada por
 las instrucciones VMX128 aún en el intérprete (siguiente paso).
+
+## ADR-020: `VdSwap` espera al vblank de 60 Hz
+Status: accepted (2026-12-08)
+Context: Con el CP asíncrono (ADR-019) los menús llegaron a ~82 swaps/s (16,483 swaps en 200 s).
+En la consola el cambio de frontbuffer espera al vblank y D3D no deja que el juego se adelante, así
+que nunca pasa de 60 swaps/s. El usuario pidió mantener el ritmo nativo. Opciones: frenar el hilo
+del CP en `XE_SWAP` (los fences del ring se escriben antes y el juego no se entera), o frenar la
+llamada `VdSwap` del hilo de render del juego, como `D3DPRESENT_INTERVAL_ONE`.
+Decision: `VdSwap` duerme hasta su turno: un swap no llega antes de 16.67 ms después del turno del
+anterior (`SwapPacer` en `crates/kernel/src/runtime.rs`). Un swap tarde sale ya y no acumula el
+tiempo perdido, así que no hay ráfagas después de una carga.
+Consequences: Menús a 56-62 swaps/s (antes 82). La canción, que va por debajo de 60, no cambia.
+Los scripts de `XENRUST_PRESS` miden tiempo real y siguen sirviendo.
