@@ -379,3 +379,27 @@ Consequences: Los dos botones no se ven y la mano no llega a ellos; A en una can
 y "Step in!". Con el mando, DOWN en la lista lleva el cursor al sitio del botón oculto y A ahí no
 hace nada; UP vuelve. Otra edición del juego tiene otros bytes y queda sin parchear. Los avisos
 del "JD Wall" que invitan a conectarse siguen saliendo.
+
+
+## ADR-026: Música XMA2 con el decodificador `xma2` de FFmpeg cargado como DLL
+Status: accepted (2026-12-09)
+Context: Con la etapa A de ADR-017 los contextos XMA escriben silencio: no suena la música del
+menú, de la lista de canciones ni de la elección de jugadores. XMA2 es WMA Pro y solo FFmpeg lo
+decodifica (`wmaprodec.c`, LGPL-2.1). ADR-017 prohíbe copiar código de FFmpeg. El usuario eligió
+la opción (b) de "Necesita al usuario".
+Decision: `crates/audio/src/ffmpeg.rs` carga `avutil-60.dll` y `avcodec-62.dll` en tiempo de
+ejecución con `libloading`, desde `XENRUST_FFMPEG_DIR` o la carpeta del ejecutable. Cada contexto
+XMA tiene su decodificador `xma2` (una corriente, la frecuencia y los canales del contexto). El APU
+lee cada paquete de 2048 bytes, el decodificador da PCM de 16 bits big-endian con los canales
+intercalados, y el APU lo copia en bloques de 256 bytes al anillo de salida, como el hardware. Al
+volver al inicio de un bucle el decodificador se vacía (`avcodec_flush_buffers`). Solo se tocan
+los primeros campos de `AVPacket`, `AVFrame` y `AVCodecParameters`, que no cambian desde FFmpeg 4.
+Sin las DLL el APU sigue escribiendo silencio, como en la etapa A, y lo dice al arrancar. Se
+descartó portar el decodificador a Rust: el repo tendría que pasar a LGPL-2.1.
+Consequences: Las DLL no van al repo. Sirven las de OBS Studio (`bin4bit`: `avcodec-62.dll`,
+`avutil-60.dll`, `swresample-6.dll`, `libx264-164.dll`, `zlib.dll`); van junto a
+`jd2015_native.exe`. Esa compilación de FFmpeg lleva libx264 (GPL): vale para uso local, no para
+repartir el ejecutable con ellas. El resumen de cada corrida da los bytes de PCM decodificados y
+el pico de la mezcla en cada segundo; `XENRUST_MIX_WAV=archivo.wav` guarda la mezcla del juego.
+Un cambio de versión mayor de FFmpeg (otros nombres de DLL) apaga la música hasta ajustar los
+nombres.

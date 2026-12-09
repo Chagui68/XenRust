@@ -1,6 +1,7 @@
 //! Xbox 360 XMA hardware: the APU registers at `0x7FEA_0000` and the 64-byte `XMA_CONTEXT_DATA`
 //! contexts they kick (ADR-017).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +15,31 @@ const BITS_PER_PACKET_HEADER: u32 = 32;
 const BYTES_PER_OUTPUT_BLOCK: usize = 256;
 /// Output blocks one frame fills per channel: 512 samples x 2 bytes / 256.
 const BLOCKS_PER_FRAME_CHANNEL: u32 = 4;
+/// Hz of each `XMA_CONTEXT_DATA.sample_rate` value.
+const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+/// Turns a context's 2048-byte packets into the PCM the hardware writes: 16-bit big-endian
+/// samples, channels interleaved (ADR-026).
+pub trait PacketDecoder: Send + std::fmt::Debug {
+    /// Appends the PCM decoded from `packet`.
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<u8>);
+    /// Forgets the stream so far, after a loop back to an earlier packet.
+    fn reset(&mut self);
+}
+
+/// Makes a context's decoder from its sample rate (Hz) and stereo flag; `None` keeps it silent.
+pub type DecoderFactory = fn(u32, bool) -> Option<Box<dyn PacketDecoder>>;
+
+/// What a context keeps between kicks.
+#[derive(Debug, Default)]
+struct Stream {
+    /// Silent output blocks still owed by the frame being emitted, when there is no decoder.
+    pending: u32,
+    /// Decoded PCM not yet in the output ring.
+    pcm: VecDeque<u8>,
+    /// The decoder and the sample rate and stereo flag it was made for.
+    decoder: Option<(u32, bool, Box<dyn PacketDecoder>)>,
+}
 
 /// APU register indexes (byte offset / 4).
 mod reg {
@@ -145,11 +171,12 @@ impl XmaContextData {
         self.input_buffer_read_offset = BITS_PER_PACKET_HEADER;
     }
 
-    /// Moves past one input packet and returns how many frames start in it (`packet[0] >> 2`).
-    fn next_packet(&mut self, mem: &GuestMemory) -> u32 {
-        if self.loop_count != 0
-            && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER)
-        {
+    /// Moves past one input packet and returns its address, `None` when a buffer ran out, and
+    /// whether the read went back to the loop start first.
+    fn next_packet(&mut self, mem: &GuestMemory) -> (Option<u32>, bool) {
+        let looped = self.loop_count != 0
+            && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER);
+        if looped {
             self.input_buffer_read_offset = self.loop_start.max(BITS_PER_PACKET_HEADER);
             if self.loop_count != 255 {
                 self.loop_count -= 1;
@@ -157,7 +184,7 @@ impl XmaContextData {
         }
         if !self.input_valid(self.current_buffer) {
             self.swap_input_buffer();
-            return 0;
+            return (None, looped);
         }
         let (ptr, count) = if self.current_buffer == 0 {
             (self.input_buffer_0_ptr, self.input_buffer_0_packet_count)
@@ -167,21 +194,27 @@ impl XmaContextData {
         let index = self.input_buffer_read_offset / BITS_PER_PACKET;
         if index >= count {
             self.swap_input_buffer();
-            return 0;
+            return (None, looped);
         }
-        let header = mem.read_bytes(mem.physical_to_virtual(ptr) + index * BYTES_PER_PACKET, 1)[0];
+        let packet = mem.physical_to_virtual(ptr) + index * BYTES_PER_PACKET;
         if index + 1 >= count {
             self.swap_input_buffer();
         } else {
             self.input_buffer_read_offset = (index + 1) * BITS_PER_PACKET + BITS_PER_PACKET_HEADER;
         }
-        u32::from(header >> 2)
+        (Some(packet), looped)
     }
 }
 
-/// Fills a kicked context's output ring with its frames.
-// shortcut: stage A of ADR-017 writes each frame as silence; stage B decodes XMA2 to PCM.
-fn work(mem: &GuestMemory, c: &mut XmaContextData, pending: &mut u32) {
+/// Fills a kicked context's output ring with its decoded frames, or with silence when there is
+/// no decoder (stage A of ADR-017). `decoded` counts the PCM bytes decoded.
+fn work(
+    mem: &GuestMemory,
+    c: &mut XmaContextData,
+    s: &mut Stream,
+    factory: DecoderFactory,
+    decoded: &AtomicU64,
+) {
     let cap = c.output_buffer_block_count;
     if !c.output_buffer_valid || cap == 0 {
         return;
@@ -198,23 +231,59 @@ fn work(mem: &GuestMemory, c: &mut XmaContextData, pending: &mut u32) {
     let min_free = per_pass + c.output_buffer_padding;
     let blocks_per_frame = BLOCKS_PER_FRAME_CHANNEL << u32::from(c.is_stereo);
     let out = mem.physical_to_virtual(c.output_buffer_ptr);
-    let silence = [0u8; BYTES_PER_OUTPUT_BLOCK];
+    let format = (SAMPLE_RATES[c.sample_rate as usize & 3], c.is_stereo);
+    if s.decoder.as_ref().is_none_or(|d| (d.0, d.1) != format) {
+        s.decoder = factory(format.0, format.1).map(|d| (format.0, format.1, d));
+        s.pcm.clear();
+    }
+    let mut block = [0u8; BYTES_PER_OUTPUT_BLOCK];
+    let mut fresh = Vec::new();
     let mut empty_packets = 0;
     while free >= min_free {
-        if *pending == 0 {
-            if !c.input_buffer_0_valid && !c.input_buffer_1_valid || empty_packets > 1024 {
-                break;
+        let ready = if s.decoder.is_some() {
+            (s.pcm.len() / BYTES_PER_OUTPUT_BLOCK) as u32
+        } else {
+            s.pending
+        };
+        if ready > 0 {
+            // A frame is delivered whole: the game only kicks again for new input.
+            for _ in 0..ready.min(per_pass).min(free) {
+                if s.decoder.is_some() {
+                    for (b, v) in block.iter_mut().zip(s.pcm.drain(..BYTES_PER_OUTPUT_BLOCK)) {
+                        *b = v;
+                    }
+                } else {
+                    block = [0; BYTES_PER_OUTPUT_BLOCK];
+                    s.pending -= 1;
+                }
+                let _ = mem.write_bytes(out + write * BYTES_PER_OUTPUT_BLOCK as u32, &block);
+                write = (write + 1) % cap;
+                free -= 1;
             }
-            *pending = c.next_packet(mem) * blocks_per_frame;
-            empty_packets += u32::from(*pending == 0);
             continue;
         }
-        // A frame is delivered whole: the game only kicks again for new input.
-        for _ in 0..(*pending).min(per_pass).min(free) {
-            let _ = mem.write_bytes(out + write * BYTES_PER_OUTPUT_BLOCK as u32, &silence);
-            write = (write + 1) % cap;
-            free -= 1;
-            *pending -= 1;
+        if !c.input_buffer_0_valid && !c.input_buffer_1_valid || empty_packets > 1024 {
+            break;
+        }
+        let (packet, looped) = c.next_packet(mem);
+        let Some(packet) = packet else {
+            empty_packets += 1;
+            continue;
+        };
+        let bytes = mem.read_bytes(packet, BYTES_PER_PACKET as usize);
+        if let Some((_, _, d)) = &mut s.decoder {
+            if looped {
+                d.reset();
+            }
+            fresh.clear();
+            d.decode(&bytes, &mut fresh);
+            decoded.fetch_add(fresh.len() as u64, Ordering::Relaxed);
+            empty_packets += u32::from(fresh.is_empty());
+            s.pcm.extend(&fresh);
+        } else {
+            // Stage A: as many silent frames as start in the packet (`packet[0] >> 2`).
+            s.pending = u32::from(bytes[0] >> 2) * blocks_per_frame;
+            empty_packets += u32::from(s.pending == 0);
         }
     }
     c.output_buffer_write_offset = write;
@@ -227,25 +296,42 @@ fn work(mem: &GuestMemory, c: &mut XmaContextData, pending: &mut u32) {
 #[derive(Debug)]
 pub struct Apu {
     regs: Mutex<Vec<u32>>,
-    /// Output blocks still owed by the frame each context is emitting.
-    pending_blocks: Mutex<Vec<u32>>,
+    streams: Mutex<Vec<Stream>>,
     kicks: AtomicU64,
+    decoded: AtomicU64,
+    decoder: DecoderFactory,
 }
 
 impl Default for Apu {
+    /// Decodes with FFmpeg when its DLLs are found (ADR-026).
     fn default() -> Self {
-        Self {
-            regs: Mutex::new(vec![0; 0x4000]),
-            pending_blocks: Mutex::new(vec![0; crate::MAX_XMA_CONTEXTS]),
-            kicks: AtomicU64::new(0),
-        }
+        Self::with_decoder(crate::ffmpeg::xma2_decoder)
     }
 }
 
 impl Apu {
+    pub fn with_decoder(decoder: DecoderFactory) -> Self {
+        Self {
+            regs: Mutex::new(vec![0; 0x4000]),
+            streams: Mutex::new(
+                (0..crate::MAX_XMA_CONTEXTS)
+                    .map(|_| Stream::default())
+                    .collect(),
+            ),
+            kicks: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
+            decoder,
+        }
+    }
+
     /// Contexts kicked so far.
     pub fn kicks(&self) -> u64 {
         self.kicks.load(Ordering::Relaxed)
+    }
+
+    /// PCM bytes decoded so far.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded.load(Ordering::Relaxed)
     }
 
     /// A register read; `contexts` is the guest block of `XMA_CONTEXT_DATA` slots. Values are
@@ -280,16 +366,13 @@ impl Apu {
         let Some(first) = kick.or(clear) else {
             return;
         };
-        let mut pending = self
-            .pending_blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         for id in (0..32).filter(|b| v & (1 << b) != 0).map(|b| first + b) {
             let va = contexts + id as u32 * 64;
             let mut c = XmaContextData::load(mem, va);
             if kick.is_some() {
                 self.kicks.fetch_add(1, Ordering::Relaxed);
-                work(mem, &mut c, &mut pending[id]);
+                work(mem, &mut c, &mut streams[id], self.decoder, &self.decoded);
             } else {
                 c.input_buffer_0_valid = false;
                 c.input_buffer_1_valid = false;
@@ -297,7 +380,7 @@ impl Apu {
                 c.input_buffer_read_offset = BITS_PER_PACKET_HEADER;
                 c.output_buffer_read_offset = 0;
                 c.output_buffer_write_offset = 0;
-                pending[id] = 0;
+                streams[id] = Stream::default();
             }
             c.store(mem, va);
         }
@@ -390,7 +473,7 @@ mod tests {
         let ctx1 = contexts + 64;
         store(&mem, ctx1, &w);
 
-        let apu = Apu::default();
+        let apu = Apu::with_decoder(|_, _| None);
         assert_eq!(
             apu.mmio_read32(0x7FEA_1800, contexts).swap_bytes(),
             phys(contexts)
@@ -431,6 +514,82 @@ mod tests {
         let c = XmaContextData::load(&mem, ctx1);
         assert_eq!(c.output_buffer_write_offset, 8);
         assert!(!c.output_buffer_valid);
+    }
+
+    /// Emits 640 numbered bytes (2.5 output blocks) per packet and counts resets.
+    #[derive(Debug, Default)]
+    struct Counter {
+        next: u8,
+    }
+    static RESETS: AtomicU64 = AtomicU64::new(0);
+
+    impl PacketDecoder for Counter {
+        fn decode(&mut self, _packet: &[u8], out: &mut Vec<u8>) {
+            for _ in 0..640 {
+                out.push(self.next);
+                self.next = self.next.wrapping_add(1);
+            }
+        }
+        fn reset(&mut self) {
+            RESETS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counter(_rate: u32, _stereo: bool) -> Option<Box<dyn PacketDecoder>> {
+        Some(Box::new(Counter::default()))
+    }
+
+    fn mono_context(mem: &GuestMemory, packets: u32, blocks: u32) -> (u32, u32, u32) {
+        let phys = GuestMemory::virtual_to_physical;
+        let contexts = mem.alloc_physical(64, 256).unwrap();
+        let input = mem.alloc_physical(packets * 2048, 2048).unwrap();
+        let output = mem.alloc_physical(blocks * 256, 256).unwrap();
+        let mut w = [0u32; 16];
+        w[0] = packets | (1 << 20) | (blocks << 22); // buffer 0 valid
+        w[1] = (1 << 20) | (3 << 27) | (1 << 31); // 1 subframe per pass, 48 kHz, mono
+        w[2] = 32;
+        w[5] = phys(input);
+        w[7] = phys(output);
+        store(mem, contexts, &w);
+        (contexts, input, output)
+    }
+
+    #[test]
+    fn decoded_pcm_fills_the_ring_in_order_across_kicks() {
+        let mem = GuestMemory::new().unwrap();
+        let (ctx, _, output) = mono_context(&mem, 3, 4);
+        let apu = Apu::with_decoder(counter);
+        apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx); // kick context 0
+        // Two packets give 1280 bytes: four blocks fill the ring, 256 bytes wait.
+        let ring = mem.read_bytes(output, 4 * 256);
+        assert!(ring.iter().enumerate().all(|(i, &b)| b == i as u8));
+        let mut c = XmaContextData::load(&mem, ctx);
+        assert_eq!(
+            (c.output_buffer_write_offset, c.output_buffer_valid),
+            (0, false)
+        );
+
+        // The game plays two blocks: the waiting bytes, then packet 2, refill them.
+        c.output_buffer_read_offset = 2;
+        c.output_buffer_valid = true;
+        c.store(&mem, ctx);
+        apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+        let ring = mem.read_bytes(output, 2 * 256);
+        assert!(ring.iter().enumerate().all(|(i, &b)| b == (1024 + i) as u8));
+        assert_eq!(apu.decoded_bytes(), 3 * 640);
+    }
+
+    #[test]
+    fn a_loop_back_resets_the_decoder() {
+        let mem = GuestMemory::new().unwrap();
+        let (ctx, _, _) = mono_context(&mem, 2, 4);
+        let mut c = XmaContextData::load(&mem, ctx);
+        (c.loop_count, c.loop_start, c.loop_end) = (1, 32, 2048 * 8 + 32);
+        c.input_buffer_read_offset = c.loop_end;
+        c.store(&mem, ctx);
+        let before = RESETS.load(Ordering::Relaxed);
+        Apu::with_decoder(counter).mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+        assert_eq!(RESETS.load(Ordering::Relaxed), before + 1);
     }
 
     #[test]

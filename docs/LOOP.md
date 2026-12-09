@@ -45,15 +45,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: video de ~1.4 a ~10 cuadros/s), partidas guardadas en `saves/` junto al ejecutable (ADR-023, ADR-024) y prueba del usuario con webcam; botones en línea "World Dance Floor" y Uplay ocultos, ADR-025) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; música XMA2 con FFmpeg como DLL (ADR-026); falta VMX128 nativo para Bink a 30 fps (en curso, ADR-021: video de ~1.4 a ~10 cuadros/s), partidas guardadas en `saves/` junto al ejecutable (ADR-023, ADR-024) y prueba del usuario con webcam; botones en línea "World Dance Floor" y Uplay ocultos, ADR-025) |
 
 ## Necesita al usuario
-
-- Paso 7.1 etapa B (música XMA2): XMA2 es WMA Pro y no hay especificación pública. Las tablas de
-  Huffman y el algoritmo solo están en FFmpeg (`wmaprodec.c`, LGPL-2.1). ADR-017 prohíbe código de
-  FFmpeg. Opciones: (a) portar ese decodificador a Rust y aceptar LGPL-2.1 para `crates/audio`;
-  (b) cargar FFmpeg como DLL en tiempo de ejecución (LGPL con enlace dinámico); (c) dejar el juego
-  sin música. Recomendado: (b), porque no cambia la licencia del repo.
 
 - Paso 1: con buena luz y de pie a 2 m, correr `target\release\kinect-view.exe` desde la carpeta de
   XenRust. Debe marcar unos 30 esqueletos/s, el punto cian debe seguir la mano izquierda y debe
@@ -183,3 +177,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   A en "Happy" abre su ficha y "Step in!", y DOWN, DOWN, A en la lista no abre nada. Visto en las
   corridas: con partida guardada y el jugador falso, "Step in!" no avanza en 40 s (igual sin los
   parches). Siguiente: ver por qué el jugador falso ya no entra con la partida cargada.
+- 2026-12-09: música XMA2 (ADR-026). El APU decodifica cada paquete con el `xma2` de FFmpeg,
+  cargado de `avcodec-62.dll` junto al ejecutable (las DLL de OBS Studio). En 130 s se
+  decodificaron 22 MB de PCM y la mezcla del juego nunca queda en silencio desde la pantalla
+  Welcome (pico 0.10-0.31 por segundo); sin las DLL queda en 0.00. El jingle del logo de Ubisoft
+  no es XMA: es el video `ubilogojd_pal.x360.webm` (VP8 + Vorbis, 5.3 s), que decodifica el
+  propio juego. En la mezcla grabada tiene seis huecos de 0.25-0.5 s. Siguiente: ver por qué.

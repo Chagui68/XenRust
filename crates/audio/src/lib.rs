@@ -1,6 +1,7 @@
 //! Native XAudio2 render driver, XMA2 hardware context decoder, and song video frame
 //! converter for XenRust (Steps 7.1 & 7.2).
 
+pub mod ffmpeg;
 pub mod xma;
 
 use std::collections::VecDeque;
@@ -104,6 +105,11 @@ pub struct AudioSystem {
     pub apu: xma::Apu,
     /// Gaps in the host output (`HostReader::underruns`).
     pub host_underruns: Arc<AtomicU64>,
+    /// Samples mixed so far in the current second and their peak, then the peak of each
+    /// second, to check a run's sound without listening.
+    mix_meter: Mutex<(usize, f32, Vec<f32>)>,
+    /// The mix as 16-bit stereo, once `record_mix` turns it on.
+    mix_recording: Mutex<Option<Vec<i16>>>,
 }
 
 impl Default for AudioSystem {
@@ -123,7 +129,29 @@ impl AudioSystem {
             speaker_config: 0x0001_0001, // Stereo
             apu: xma::Apu::default(),
             host_underruns: Arc::new(AtomicU64::new(0)),
+            mix_meter: Mutex::new((0, 0.0, Vec::new())),
+            mix_recording: Mutex::new(None),
         }
+    }
+
+    /// Starts keeping the game's stereo mix, for `XENRUST_MIX_WAV`.
+    pub fn record_mix(&self) {
+        *self.mix_recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+    }
+
+    /// The mix kept so far (interleaved 16-bit stereo at 48 kHz); empty when not recording.
+    pub fn take_mix_recording(&self) -> Vec<i16> {
+        let mut r = self.mix_recording.lock().unwrap_or_else(|e| e.into_inner());
+        r.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The loudest stereo sample of each second the game mixed.
+    pub fn mix_peaks(&self) -> Vec<f32> {
+        self.mix_meter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .2
+            .clone()
     }
 
     pub const fn speaker_config(&self) -> u32 {
@@ -186,6 +214,8 @@ impl AudioSystem {
             .pcm_stereo_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut peak = 0.0f32;
+        let mut recording = self.mix_recording.lock().unwrap_or_else(|e| e.into_inner());
         // Cap latency at ~200 ms (48000 * 2 * 0.2 = 19200 floats).
         while q.len() > 19_200 {
             let _ = q.pop_front();
@@ -201,6 +231,18 @@ impl AudioSystem {
             let right = (fr + 0.707 * c + 0.5 * br).clamp(-1.0, 1.0);
             q.push_back(left);
             q.push_back(right);
+            peak = peak.max(left.abs()).max(right.abs());
+            if let Some(r) = recording.as_mut() {
+                r.extend([(left * 32767.0) as i16, (right * 32767.0) as i16]);
+            }
+        }
+        let mut m = self.mix_meter.lock().unwrap_or_else(|e| e.into_inner());
+        m.0 += XAUDIO_FRAME_SAMPLES;
+        m.1 = m.1.max(peak);
+        if m.0 >= 48_000 {
+            let second_peak = m.1;
+            m.2.push(second_peak);
+            (m.0, m.1) = (m.0 - 48_000, 0.0);
         }
 
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,6 +400,36 @@ mod tests {
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] - 0.25).abs() < 1e-6);
         assert!(audio.unregister_client(id));
+    }
+
+    #[test]
+    fn the_mix_peak_is_kept_for_each_second() {
+        let audio = AudioSystem::new();
+        let silent = vec![0u8; XAUDIO_FRAME_BYTES];
+        let mut loud = silent.clone();
+        loud[..4].copy_from_slice(&(-0.5f32).to_be_bytes());
+        // 188 frames of 256 samples pass one second at 48 kHz.
+        for _ in 0..188 {
+            audio.submit_render_frame(1, &silent);
+        }
+        for _ in 0..188 {
+            audio.submit_render_frame(1, &loud);
+        }
+        assert_eq!(audio.mix_peaks(), [0.0, 0.5]);
+    }
+
+    #[test]
+    fn a_recorded_mix_is_16_bit_stereo() {
+        let audio = AudioSystem::new();
+        let mut frame = vec![0u8; XAUDIO_FRAME_BYTES];
+        frame[..4].copy_from_slice(&0.5f32.to_be_bytes());
+        audio.submit_render_frame(1, &frame);
+        assert!(audio.take_mix_recording().is_empty(), "off by default");
+        audio.record_mix();
+        audio.submit_render_frame(1, &frame);
+        let pcm = audio.take_mix_recording();
+        assert_eq!(pcm.len(), 2 * XAUDIO_FRAME_SAMPLES);
+        assert_eq!(&pcm[..3], &[16383, 0, 0]);
     }
 
     fn ramp(frames: usize) -> VecDeque<f32> {

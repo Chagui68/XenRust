@@ -602,6 +602,14 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
         println!("Fallback {op}: {n}");
     }
     println!("XMA context kicks: {}", rt.audio.apu.kicks());
+    println!("XMA PCM decoded: {} bytes", rt.audio.apu.decoded_bytes());
+    let peaks: Vec<String> = rt
+        .audio
+        .mix_peaks()
+        .iter()
+        .map(|p| format!("{p:.2}"))
+        .collect();
+    println!("Game mix peak per second: {}", peaks.join(" "));
     println!(
         "Host audio gaps: {}",
         rt.audio
@@ -813,6 +821,10 @@ fn cmd_run(
         Err(e) => eprintln!("No Xenos renderer, draws are not rendered: {e}"),
     }
     let _audio_stream = rt.audio.start_host_output();
+    let mix_wav = std::env::var_os("XENRUST_MIX_WAV").map(PathBuf::from);
+    if mix_wav.is_some() {
+        rt.audio.record_mix();
+    }
 
     let rt = Arc::new(rt);
     #[cfg(windows)]
@@ -893,7 +905,33 @@ fn cmd_run(
     }
 
     print_runtime_summary(&rt, t0.elapsed());
+    if let Some(path) = mix_wav {
+        write_wav(&path, &rt.audio.take_mix_recording())?;
+        println!("Game mix written to {}", path.display());
+    }
     Ok(())
+}
+
+/// Writes interleaved 16-bit stereo PCM at 48 kHz as a WAV file.
+fn write_wav(path: &Path, pcm: &[i16]) -> std::io::Result<()> {
+    let data = u32::try_from(pcm.len() * 2).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(44 + pcm.len() * 2);
+    out.extend(b"RIFF");
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes()); // PCM
+    out.extend(2u16.to_le_bytes());
+    out.extend(48_000u32.to_le_bytes());
+    out.extend((48_000u32 * 4).to_le_bytes());
+    out.extend(4u16.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    for s in pcm {
+        out.extend(s.to_le_bytes());
+    }
+    std::fs::write(path, out)
 }
 
 /// Saves a presented frame as `frame_NNNNN.png`, numbered by swap, for checking output offline.
