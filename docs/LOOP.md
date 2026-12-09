@@ -45,7 +45,7 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 | 7.1 | Audio: XMA y XAudio2 | done (`crates/audio`: driver XAudio2 6ch BE -> estéreo `cpal` WASAPI registrado por JD2015 en vivo + 256 contextos XMA2) |
 | 7.2 | Video de las canciones | done (`crates/audio`: detector Bink1/Bink2/WMV y conversor YUV420p -> RGBA8) |
 | 9.1 | Controles: XInput | done (`crates/input`: Windows XInput nativo + respaldo de teclado consultado 1,886 veces en vivo por JD2015) |
-| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: video de ~1.4 a ~10 cuadros/s), partidas guardadas en disco del host (ADR-023: ya no salen los avisos de dispositivo) y prueba del usuario con webcam) |
+| 10 | Just Dance 2015 nativo con Kinect por webcam | en curso (ruta rápida GPU + CP asíncrono + fix de alias EDRAM `mode 5` implementados; pictogramas verificados en vivo en "Happy": uno por posición y sin estelas; falta música XMA2 etapa B, VMX128 nativo para Bink a 30 fps (en curso, ADR-021: video de ~1.4 a ~10 cuadros/s), partidas guardadas en `saves/` junto al ejecutable (ADR-023, ADR-024) y prueba del usuario con webcam) |
 
 ## Necesita al usuario
 
@@ -173,4 +173,8 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   su `XEnumerate` por tarea y mensaje `0x2000E`, y `XamContentGetDeviceData` vacío. "Happy" corre
   completa hasta "Congratulations!" sin diálogos de guardado; queda un aviso breve "Save failed"
   porque `save:` aún no existe en el host. El script de botones ya no lleva `60:DOWN,62:A`.
+- 2026-12-09: partidas guardadas en `saves/` junto al ejecutable (ADR-024). Ya no sale "Save
+  failed": el juego escribe `slot_0/savedata` (9,995 bytes). En el segundo arranque carga la partida
+  y va directo a la lista de canciones. El aviso "Connection Error" de Xbox Live solo sale al elegir
+  "World Dance Floor" (modo en línea); en las pruebas lo activaba la mano del jugador falso.
 

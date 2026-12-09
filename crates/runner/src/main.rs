@@ -782,6 +782,10 @@ fn cmd_run(
         rt.vfs.mount_iso(iso)?;
         println!("Mounted ISO VFS: {}", iso.display());
     }
+    // Saved games live in `saves/` next to the executable (ADR-024).
+    let saves = std::env::current_exe()?.with_file_name("saves");
+    println!("Saves: {}", saves.display());
+    rt.vfs.set_save_root(saves);
     rt.set_trace_imports(trace);
     if let Some(dir) = shader_dir {
         rt.set_shader_dump_dir(dir);

@@ -1,5 +1,6 @@
 //! Native Xbox 360 Kernel, XAM, ISO-backed VFS, and Kinect bridge for XenRust (Steps 5.1–5.4).
 
+pub mod content;
 pub mod dispatcher;
 pub mod objects;
 pub mod runtime;
@@ -163,6 +164,231 @@ mod tests {
         assert_eq!(ctx.r[3], 997, "ERROR_IO_PENDING");
         assert_eq!(rt.memory.read_be_u32(dev), 1, "the HDD device id");
         assert_eq!(rt.memory.read_be_u32(ov), 0, "XAM_OVERLAPPED.result");
+    }
+
+    /// An empty folder under `target/` for one test's saves.
+    fn test_save_root(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-saves")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A runtime whose saves go to `root`, with a zeroed stack so stack arguments read 0.
+    fn runtime_with_saves(root: &Path) -> (XenRuntime, CpuContext) {
+        let mut rt = XenRuntime::new().expect("create runtime");
+        rt.vfs.set_save_root(root.to_path_buf());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let stack = rt.memory.alloc_system(0x100, 16).unwrap();
+        let _ = rt.memory.write_bytes(stack, &[0; 0x100]);
+        ctx.r[1] = u64::from(stack);
+        (rt, ctx)
+    }
+
+    fn guest_bytes(rt: &XenRuntime, bytes: &[u8]) -> u32 {
+        let p = rt
+            .memory
+            .alloc_system(bytes.len().max(4) as u32, 8)
+            .unwrap();
+        let _ = rt.memory.write_bytes(p, bytes);
+        p
+    }
+
+    /// A guest `OBJECT_ATTRIBUTES` naming `path`.
+    fn guest_object_attributes(rt: &XenRuntime, path: &str) -> u32 {
+        let text = guest_bytes(rt, path.as_bytes());
+        let ansi = guest_bytes(rt, &[0; 8]);
+        rt.memory.write_be_u16(ansi, path.len() as u16);
+        rt.memory.write_be_u16(ansi + 2, path.len() as u16);
+        rt.memory.write_be_u32(ansi + 4, text);
+        let attr = guest_bytes(rt, &[0; 0xC]);
+        rt.memory.write_be_u32(attr + 4, ansi);
+        attr
+    }
+
+    /// A saved-game `XCONTENT_DATA` on the hard drive (device 1) named `file_name`.
+    fn guest_content_data(rt: &XenRuntime, file_name: &str) -> u32 {
+        let d = guest_bytes(rt, &[0; 0x134]);
+        rt.memory.write_be_u32(d, 1);
+        rt.memory.write_be_u32(d + 4, 1);
+        for (i, c) in "Just Dance 2015".encode_utf16().enumerate() {
+            rt.memory.write_be_u16(d + 8 + 2 * i as u32, c);
+        }
+        let _ = rt.memory.write_bytes(d + 0x108, file_name.as_bytes());
+        d
+    }
+
+    /// XamContentCreateEx(user 0, root_name, content_data, flags, disposition_ptr, 0, 0, size).
+    fn content_create(
+        rt: &XenRuntime,
+        ctx: &mut CpuContext,
+        root: u32,
+        data: u32,
+        flags: u64,
+    ) -> (u64, u32) {
+        let disposition = guest_bytes(rt, &[0; 4]);
+        let args = [0, root, data, 0, disposition, 0, 0, 0x62_9000].map(u64::from);
+        ctx.r[3..11].copy_from_slice(&args);
+        ctx.r[6] = flags;
+        rt.handle_import(ctx, 1, 0x0259);
+        (ctx.r[3], rt.memory.read_be_u32(disposition))
+    }
+
+    #[test]
+    fn content_paths_stay_inside_their_save_folder() {
+        let vfs = vfs::VirtualFs::new();
+        let dir = PathBuf::from("saves").join("pkg");
+        vfs.mount_content("save", dir.clone());
+        assert_eq!(vfs.host_path("save:\\savedata"), Some(dir.join("savedata")));
+        assert_eq!(
+            vfs.host_path("\\??\\SAVE:\\a\\b"),
+            Some(dir.join("a").join("b"))
+        );
+        assert_eq!(vfs.host_path("save:\\..\\..\\outside"), None);
+        assert_eq!(vfs.host_path("game:\\default.xex"), None);
+        vfs.unmount_content("SAVE");
+        assert_eq!(vfs.host_path("save:\\savedata"), None);
+    }
+
+    #[test]
+    fn content_create_mounts_a_host_save_folder_the_game_writes_and_reads() {
+        let root = test_save_root("create");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        // CREATE_ALWAYS | 0x10, as JD2015 saves.
+        assert_eq!(
+            content_create(&rt, &mut ctx, save, data, 0x12),
+            (0, 1),
+            "created"
+        );
+        let package = root
+            .join(format!("{:08X}", rt.title_id()))
+            .join("00000001")
+            .join("savegame");
+        assert!(package.is_dir(), "{}", package.display());
+
+        // NtCreateFile(handle_ptr, access, obj_attr, io_status, alloc, attributes, share, FILE_OPEN_IF)
+        let (handle, io) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        let open = |ctx: &mut CpuContext, disposition: u32| {
+            let attr = guest_object_attributes(&rt, "save:\\savedata");
+            let args = [handle, 0x4010_0080, attr, io, 0, 0x80, 0, disposition].map(u64::from);
+            ctx.r[3..11].copy_from_slice(&args);
+            rt.handle_import(ctx, 0, 0x00D2);
+            ctx.r[3]
+        };
+        assert_eq!(open(&mut ctx, 3), 0);
+        assert_eq!(m.read_be_u32(io + 4), 2, "FILE_CREATED");
+        let h = m.read_be_u32(handle);
+        // NtWriteFile(handle, event, apc, apc_context, io_status, buffer, length, byte_offset)
+        let text = guest_bytes(&rt, b"dancer");
+        ctx.r[3..11].copy_from_slice(&[h, 0, 0, 0, io, text, 6, 0].map(u64::from));
+        rt.handle_import(&mut ctx, 0, 0x00FF);
+        assert_eq!((ctx.r[3], m.read_be_u32(io + 4)), (0, 6));
+        assert_eq!(std::fs::read(package.join("savedata")).unwrap(), b"dancer");
+        // NtReadFile from byte 2.
+        let (offset, out) = (guest_bytes(&rt, &[0; 8]), guest_bytes(&rt, &[0; 8]));
+        m.write_be_u64(offset, 2);
+        ctx.r[3..11].copy_from_slice(&[h, 0, 0, 0, io, out, 4, offset].map(u64::from));
+        rt.handle_import(&mut ctx, 0, 0x00F0);
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(m.read_bytes(out, 4), b"ncer");
+        assert_eq!(open(&mut ctx, 3), 0);
+        assert_eq!(m.read_be_u32(io + 4), 1, "FILE_OPENED");
+
+        // XamContentClose(root_name, overlapped): `save:` is gone, the files stay.
+        ctx.r[3..5].copy_from_slice(&[u64::from(save), 0]);
+        rt.handle_import(&mut ctx, 1, 0x025A);
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(open(&mut ctx, 3), 0xC000_0034, "OBJECT_NAME_NOT_FOUND");
+        assert!(package.join("savedata").is_file());
+
+        assert_eq!(
+            content_create(&rt, &mut ctx, save, data, 3),
+            (0, 2),
+            "OPEN_EXISTING"
+        );
+        assert_eq!(
+            content_create(&rt, &mut ctx, save, data, 1).0,
+            0xB7,
+            "CREATE_NEW: exists"
+        );
+        let bad = guest_content_data(&rt, "..");
+        assert_eq!(
+            content_create(&rt, &mut ctx, save, bad, 2).0,
+            0x7B,
+            "ERROR_INVALID_NAME"
+        );
+    }
+
+    #[test]
+    fn content_get_creator_says_the_local_profile_made_its_saves() {
+        let root = test_save_root("creator");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        let (is_creator, xuid) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        let creator = |ctx: &mut CpuContext, data: u32| {
+            // XamContentGetCreator(user, content_data, is_creator_ptr, creator_xuid_ptr, overlapped)
+            ctx.r[3..8].copy_from_slice(&[0, data, is_creator, xuid, 0].map(u64::from));
+            rt.handle_import(ctx, 1, 0x0262);
+            ctx.r[3]
+        };
+        assert_eq!(
+            creator(&mut ctx, data),
+            3,
+            "ERROR_PATH_NOT_FOUND before it is saved"
+        );
+        assert_eq!(content_create(&rt, &mut ctx, save, data, 0x12).0, 0);
+        assert_eq!(creator(&mut ctx, data), 0);
+        assert_eq!(m.read_be_u32(is_creator), 1);
+        assert_eq!(m.read_be_u64(xuid), 0xE000_0000_0000_0001);
+    }
+
+    #[test]
+    fn aggregate_enumeration_lists_the_saves_found_on_disk() {
+        let root = test_save_root("enumerate");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        assert_eq!(content_create(&rt, &mut ctx, save, data, 0x12).0, 0);
+
+        // XamContentAggregateCreateEnumerator(xuid, device, content_type, title, handle_out)
+        let handle = guest_bytes(&rt, &[0; 4]);
+        ctx.r[3..8].copy_from_slice(&[0xE000_0000_0000_0001, 1, 1, 0, u64::from(handle)]);
+        rt.handle_import(&mut ctx, 1, 0x0279);
+        let out = guest_bytes(&rt, &[0; 4]);
+        ctx.r[3..5].copy_from_slice(&[u64::from(m.read_be_u32(handle)), u64::from(out)]);
+        rt.handle_import(&mut ctx, 1, 0x024F);
+        let private = m.read_be_u32(out);
+        // X_ENUMERATE_PARAM { user, flags, private + 0x18, buffer, size, items, items_returned_ptr }
+        let (buffer, returned) = (guest_bytes(&rt, &[0; 0x200]), guest_bytes(&rt, &[0; 4]));
+        let param = guest_bytes(&rt, &[0; 0x1C]);
+        for (i, v) in [0, 0, private + 0x18, buffer, 0x200, 1, returned]
+            .into_iter()
+            .enumerate()
+        {
+            m.write_be_u32(param + 4 * i as u32, v);
+        }
+        let next = |ctx: &mut CpuContext| {
+            ctx.r[3..7].copy_from_slice(&[0xFE, 0x2_000E, u64::from(param), 0]);
+            rt.handle_import(ctx, 1, 0x01F4);
+            (ctx.r[3], m.read_be_u32(returned))
+        };
+        assert_eq!(next(&mut ctx), (0, 1));
+        // XCONTENT_AGGREGATE_DATA { XCONTENT_DATA, xuid @0x138, title_id @0x140 }
+        assert_eq!(m.read_bytes(buffer + 0x108, 9), b"savegame\0");
+        assert_eq!(m.read_bytes(buffer, 0x134), m.read_bytes(data, 0x134));
+        assert_eq!(m.read_be_u64(buffer + 0x138), 0xE000_0000_0000_0001);
+        assert_eq!(m.read_be_u32(buffer + 0x140), rt.title_id());
+        assert_eq!(next(&mut ctx), (0x8007_0012, 0), "no more saves");
     }
 
     #[test]

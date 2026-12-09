@@ -481,7 +481,40 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x00D2 | 0x00DF => {
             // NtCreateFile / NtOpenFile(handle_ptr, access, obj_attr_ptr, io_status_ptr, ...)
             let path = read_object_attr_path(mem, a2);
-            if let Some((disc_path, is_dir, size)) = rt.vfs.stat(&path) {
+            if let Some(host) = rt.vfs.host_path(&path) {
+                // NtCreateFile: disposition in r10, options at r1+0x54; NtOpenFile: FILE_OPEN, r8.
+                let (disposition, options) = if ordinal == 0x00D2 {
+                    (ctx.r[10] as u32, mem.read_be_u32(ctx.r[1] as u32 + 0x54))
+                } else {
+                    (1, ctx.r[8] as u32)
+                };
+                let opened = crate::vfs::open_host(&host, disposition, options & 1 != 0);
+                rt.record_file_open(path.clone(), opened.is_ok());
+                match opened {
+                    Ok((is_dir, size, info)) => {
+                        let kf = KernelFile {
+                            guest_path: path,
+                            iso_path: None,
+                            is_dir,
+                            size,
+                            cursor: 0,
+                            dir_entries: Vec::new(),
+                            dir_cursor: 0,
+                            host_path: Some(host),
+                        };
+                        let h = rt.insert_object(KernelObject::File(Arc::new(Mutex::new(kf))));
+                        if a0 != 0 {
+                            mem.write_be_u32(a0, h);
+                        }
+                        if a3 != 0 {
+                            mem.write_be_u32(a3, status::SUCCESS);
+                            mem.write_be_u32(a3 + 4, info);
+                        }
+                        u64::from(status::SUCCESS)
+                    }
+                    Err(e) => u64::from(e),
+                }
+            } else if let Some((disc_path, is_dir, size)) = rt.vfs.stat(&path) {
                 rt.record_file_open(path.clone(), true);
                 let dir_entries = if is_dir {
                     rt.vfs.list_dir(&path)
@@ -496,6 +529,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     cursor: 0,
                     dir_entries,
                     dir_cursor: 0,
+                    host_path: None,
                 };
                 let h = rt.insert_object(KernelObject::File(Arc::new(Mutex::new(kf))));
                 if a0 != 0 {
@@ -535,7 +569,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                         f.guest_path, f.size
                     );
                 }
-                if offset >= f.size {
+                if offset >= f.current_size() {
                     if io_status != 0 {
                         mem.write_be_u32(io_status, status::END_OF_FILE);
                         mem.write_be_u32(io_status + 4, 0);
@@ -543,11 +577,14 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     u64::from(status::END_OF_FILE)
                 } else {
                     let mut tmp = vec![0u8; len];
-                    let read_n = f
-                        .iso_path
-                        .as_deref()
-                        .and_then(|p| rt.vfs.read_at(p, offset, &mut tmp))
-                        .unwrap_or(0);
+                    let read_n = match &f.host_path {
+                        Some(p) => crate::vfs::read_host_at(p, offset, &mut tmp),
+                        None => f
+                            .iso_path
+                            .as_deref()
+                            .and_then(|p| rt.vfs.read_at(p, offset, &mut tmp)),
+                    }
+                    .unwrap_or(0);
                     let _ = mem.write_bytes(buf_addr, &tmp[..read_n]);
                     f.cursor = offset + read_n as u64;
                     if io_status != 0 {
@@ -563,6 +600,46 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 }
             } else {
                 u64::from(status::INVALID_HANDLE)
+            }
+        }
+        0x00FF => {
+            // NtWriteFile(handle, event, apc, apc_ctx, io_status_ptr, buffer, length, byte_offset_ptr)
+            // Only host save files take writes; any other handle keeps the old silent success.
+            let (len, off_ptr) = (ctx.r[9] as u32, ctx.r[10] as u32);
+            let file = rt.get_file(a0);
+            let mut f = file
+                .as_ref()
+                .map(|f| f.lock().unwrap_or_else(|e| e.into_inner()));
+            match f.as_mut().and_then(|f| f.host_path.clone().map(|p| (f, p))) {
+                Some((f, host)) => {
+                    let raw = if off_ptr != 0 {
+                        mem.read_be_u64(off_ptr)
+                    } else {
+                        u64::MAX - 1
+                    };
+                    let offset = match raw {
+                        u64::MAX => f.current_size(), // FILE_WRITE_TO_END_OF_FILE
+                        r if (r as i64) < 0 => f.cursor,
+                        r => r,
+                    };
+                    let data = mem.read_bytes(a5, len as usize);
+                    if crate::vfs::write_host_at(&host, offset, &data).is_ok() {
+                        f.cursor = offset + u64::from(len);
+                        if a4 != 0 {
+                            mem.write_be_u32(a4, status::SUCCESS);
+                            mem.write_be_u32(a4 + 4, len);
+                        }
+                        if a1 != 0
+                            && let Some(ev) = handle_object(rt, mem, ctx, a1)
+                        {
+                            rt.dispatcher.set(mem, ev);
+                        }
+                        u64::from(status::SUCCESS)
+                    } else {
+                        u64::from(status::UNSUCCESSFUL)
+                    }
+                }
+                None => u64::from(status::SUCCESS),
             }
         }
         0x00E7 => {
@@ -586,6 +663,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // NtQueryInformationFile(handle, io_status, info_ptr, length, info_class)
             if let Some(f_mtx) = rt.get_file(a0) {
                 let f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let size = f.current_size();
                 let mut written = 0u32;
                 if a2 != 0 && a3 > 0 {
                     let clear_len = (a3 as usize).min(4096);
@@ -601,8 +679,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                         5 => {
                             // FileStandardInformation (0x18 bytes)
                             if a3 >= 0x18 {
-                                mem.write_be_u64(a2, f.size);
-                                mem.write_be_u64(a2 + 8, f.size);
+                                mem.write_be_u64(a2, size);
+                                mem.write_be_u64(a2 + 8, size);
                                 mem.write_be_u32(a2 + 16, 1);
                                 mem.write_u8(a2 + 21, u8::from(f.is_dir));
                                 written = 0x18;
@@ -618,8 +696,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                         34 => {
                             // FileNetworkOpenInformation (0x38 bytes)
                             if a3 >= 0x38 {
-                                mem.write_be_u64(a2 + 0x20, f.size);
-                                mem.write_be_u64(a2 + 0x28, f.size);
+                                mem.write_be_u64(a2 + 0x20, size);
+                                mem.write_be_u64(a2 + 0x28, size);
                                 mem.write_be_u32(a2 + 0x30, if f.is_dir { 0x10 } else { 0x80 });
                                 written = 0x38;
                             }
@@ -640,12 +718,20 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x00F7 => {
             // NtSetInformationFile(handle, io_status, info_ptr, length, info_class)
-            if a4 == 14
-                && a2 != 0
+            if a2 != 0
                 && let Some(f_mtx) = rt.get_file(a0)
             {
                 let mut f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                f.cursor = mem.read_be_u64(a2);
+                match (a4, &f.host_path) {
+                    (14, _) => f.cursor = mem.read_be_u64(a2), // FilePositionInformation
+                    (20, Some(p)) => {
+                        // FileEndOfFileInformation: a save file shrinks or grows to this size.
+                        let len = mem.read_be_u64(a2);
+                        let file = std::fs::OpenOptions::new().write(true).open(p);
+                        let _ = file.and_then(|file| file.set_len(len));
+                    }
+                    _ => {}
+                }
             }
             u64::from(status::SUCCESS)
         }
@@ -666,8 +752,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(status::SUCCESS)
         }
         0x0021 | 0x0034 | 0x0035 | 0x0037 | 0x0039 | 0x003B | 0x003C | 0x0041 | 0x0045 | 0x0047
-        | 0x00D9 | 0x00DB | 0x00E0 | 0x00EC | 0x00EF | 0x00F1 | 0x00FF | 0x0100 | 0x0102
-        | 0x0105 | 0x0109 | 0x010F | 0x0259 | 0x025A => u64::from(status::SUCCESS),
+        | 0x00D9 | 0x00DB | 0x00E0 | 0x00EC | 0x00EF | 0x00F1 | 0x0100 | 0x0102 | 0x0105
+        | 0x0109 | 0x010F | 0x0259 | 0x025A => u64::from(status::SUCCESS),
         0x0110 => {
             // ObReferenceObjectByHandle(handle, object_type_ptr, out_object_ptr)
             let obj = handle_object(rt, mem, ctx, a0);

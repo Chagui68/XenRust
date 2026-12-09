@@ -20,6 +20,7 @@ pub mod status {
     pub const NOT_SUPPORTED: u32 = 0xC000_00BB;
     pub const NO_MEMORY: u32 = 0xC000_0017;
     pub const OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+    pub const OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
     pub const OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
     pub const CANCELLED: u32 = 0xC000_0120;
 }
@@ -135,6 +136,18 @@ pub struct KernelFile {
     pub cursor: u64,
     pub dir_entries: Vec<String>,
     pub dir_cursor: usize,
+    /// Set for a file in a host save folder (`save:\...`), which the game may also write.
+    pub host_path: Option<std::path::PathBuf>,
+}
+
+impl KernelFile {
+    /// The size now: a host save file may have grown since it was opened.
+    pub fn current_size(&self) -> u64 {
+        self.host_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(self.size, |m| m.len())
+    }
 }
 
 /// Notification listener (`XamNotifyCreateListener`).

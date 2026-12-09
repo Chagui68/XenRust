@@ -44,6 +44,10 @@ pub struct VirtualFs {
     iso: Option<Mutex<Xdvdfs<File>>>,
     host_game_dir: Option<PathBuf>,
     symlinks: Mutex<BTreeMap<String, String>>,
+    /// Host folder holding saved content (`<root>/<title>/<type>/<file_name>/`), if any.
+    save_root: Option<PathBuf>,
+    /// Content roots (`save:`) that `XamContentCreateEx` opened, mapped to their host folder.
+    content_mounts: Mutex<BTreeMap<String, PathBuf>>,
 }
 
 impl Default for VirtualFs {
@@ -63,6 +67,8 @@ impl VirtualFs {
             iso: None,
             host_game_dir: None,
             symlinks: Mutex::new(symlinks),
+            save_root: None,
+            content_mounts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -76,6 +82,54 @@ impl VirtualFs {
     /// Mounts a host directory as a fallback game root if no `.iso` is mounted.
     pub fn mount_host_dir(&mut self, path: PathBuf) {
         self.host_game_dir = Some(path);
+    }
+
+    /// Saved content goes under `dir` (ADR-024).
+    pub fn set_save_root(&mut self, dir: PathBuf) {
+        self.save_root = Some(dir);
+    }
+
+    pub fn save_root(&self) -> Option<&Path> {
+        self.save_root.as_deref()
+    }
+
+    /// Makes `<root>:\...` paths open files under the host folder `dir`.
+    pub fn mount_content(&self, root: &str, dir: PathBuf) {
+        let mut map = self
+            .content_mounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(root.to_ascii_lowercase(), dir);
+    }
+
+    pub fn unmount_content(&self, root: &str) {
+        let mut map = self
+            .content_mounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&root.to_ascii_lowercase());
+    }
+
+    /// The host path of a guest path under a mounted content root (`save:\savedata`). `None` when
+    /// the root is not mounted or the path climbs out of its folder.
+    pub fn host_path(&self, guest_path: &str) -> Option<PathBuf> {
+        let path = guest_path.strip_prefix("\\??\\").unwrap_or(guest_path);
+        let (root, rest) = path.split_once(':')?;
+        let map = self
+            .content_mounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut host = map.get(&root.to_ascii_lowercase())?.clone();
+        for part in rest
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty() && *p != ".")
+        {
+            if part == ".." {
+                return None;
+            }
+            host.push(part);
+        }
+        Some(host)
     }
 
     pub fn create_symlink(&self, name: &str, target: &str) {
@@ -120,6 +174,14 @@ impl VirtualFs {
 
     /// Looks up file/directory metadata inside the mounted ISO (or host directory).
     pub fn stat(&self, guest_path: &str) -> Option<(String, bool, u64)> {
+        if let Some(host) = self.host_path(guest_path) {
+            let meta = std::fs::metadata(&host).ok()?;
+            return Some((
+                host.to_string_lossy().into_owned(),
+                meta.is_dir(),
+                meta.len(),
+            ));
+        }
         let rel = self.resolve_to_disc_path(guest_path);
         if let Some(iso_mtx) = &self.iso {
             let iso = iso_mtx.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,11 +232,55 @@ impl VirtualFs {
             return iso.read_entry_at(&entry, offset, buf).ok();
         }
         if let Some(dir) = &self.host_game_dir {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = File::open(dir.join(disc_path)).ok()?;
-            f.seek(SeekFrom::Start(offset)).ok()?;
-            return f.read(buf).ok();
+            return read_host_at(&dir.join(disc_path), offset, buf);
         }
         None
     }
+}
+
+/// Reads bytes of a host file from `offset`.
+pub fn read_host_at(path: &Path, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    f.read(buf).ok()
+}
+
+/// Writes `data` into a host file at `offset`, growing it as needed.
+pub fn write_host_at(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.write_all(data)
+}
+
+/// `NtCreateFile` on a host save file: applies the NT create `disposition` (0 supersede, 1 open,
+/// 2 create, 3 open if, 4 overwrite, 5 overwrite if). Returns (is a folder, size, the
+/// `IO_STATUS_BLOCK` information: 0 superseded, 1 opened, 2 created, 3 overwritten) or an NTSTATUS.
+pub fn open_host(path: &Path, disposition: u32, directory: bool) -> Result<(bool, u64, u32), u32> {
+    use crate::objects::status;
+    let exists = path.exists();
+    let created = |_| status::OBJECT_PATH_NOT_FOUND;
+    let info = match (disposition, exists) {
+        (2, true) => return Err(status::OBJECT_NAME_COLLISION),
+        (1 | 4, false) => return Err(status::OBJECT_NAME_NOT_FOUND),
+        (1 | 3, true) => 1,
+        (0 | 4 | 5, true) => {
+            if path.is_file() {
+                File::create(path).map_err(created)?;
+            }
+            if disposition == 0 { 0 } else { 3 }
+        }
+        (0 | 2 | 3 | 5, false) => {
+            if directory {
+                std::fs::create_dir(path).map_err(created)?;
+            } else {
+                File::create(path).map_err(created)?;
+            }
+            2
+        }
+        _ => return Err(status::INVALID_PARAMETER),
+    };
+    let meta = std::fs::metadata(path).map_err(|_| status::OBJECT_PATH_NOT_FOUND)?;
+    Ok((meta.is_dir(), meta.len(), info))
 }

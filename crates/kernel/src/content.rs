@@ -1,0 +1,99 @@
+//! Saved content (XContent packages) as host folders (ADR-024):
+//! `<save root>/<title id>/<content type>/<file name>/` holds the package's files, and
+//! `<file name>.header` next to it keeps the title's 0x134-byte `XCONTENT_DATA` for enumeration.
+
+use std::path::{Path, PathBuf};
+
+/// Size of `XCONTENT_DATA`: device, type, display name (128 UTF-16), file name (42 bytes), pad.
+pub const CONTENT_DATA_SIZE: usize = 0x134;
+
+pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_INVALID_PARAMETER: u32 = 0x57;
+pub const ERROR_INVALID_NAME: u32 = 0x7B;
+pub const ERROR_ALREADY_EXISTS: u32 = 0xB7;
+
+fn type_dir(root: &Path, title_id: u32, content_type: u32) -> PathBuf {
+    root.join(format!("{title_id:08X}"))
+        .join(format!("{content_type:08X}"))
+}
+
+/// The `file_name` of an `XCONTENT_DATA`, if it is a plain folder name.
+pub fn file_name(data: &[u8; CONTENT_DATA_SIZE]) -> Option<String> {
+    let raw = &data[0x108..0x132];
+    let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+    let name = std::str::from_utf8(name).ok()?;
+    let plain = !name.is_empty() && name != "." && name != "..";
+    (plain && !name.contains(['/', '\\', ':'])).then(|| name.to_owned())
+}
+
+/// Whether the package an `XCONTENT_DATA` names is on disk.
+pub fn exists(root: &Path, title_id: u32, data: &[u8; CONTENT_DATA_SIZE]) -> bool {
+    let content_type = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    file_name(data).is_some_and(|n| type_dir(root, title_id, content_type).join(n).is_dir())
+}
+
+/// `XamContentCreateEx` on the host: makes or opens the package folder as `mode`
+/// (`flags & 0xF`: 1 create new, 2 create always, 3 open existing, 4 open always,
+/// 5 truncate existing). Returns the folder and the disposition (1 created, 2 opened).
+pub fn create(
+    root: &Path,
+    title_id: u32,
+    data: &[u8; CONTENT_DATA_SIZE],
+    mode: u32,
+) -> Result<(PathBuf, u32), u32> {
+    let name = file_name(data).ok_or(ERROR_INVALID_NAME)?;
+    let content_type = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    let types = type_dir(root, title_id, content_type);
+    let dir = types.join(&name);
+    let exists = dir.is_dir();
+    let recreate = match (mode, exists) {
+        (1, true) => return Err(ERROR_ALREADY_EXISTS),
+        (3 | 5, false) => return Err(ERROR_PATH_NOT_FOUND),
+        (3 | 4, true) => return Ok((dir, 2)),
+        (2 | 5, true) => true,
+        (1 | 2 | 4, false) => false,
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    let io = |_| ERROR_PATH_NOT_FOUND;
+    if recreate {
+        std::fs::remove_dir_all(&dir).map_err(io)?;
+    }
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    std::fs::write(types.join(format!("{name}.header")), data).map_err(io)?;
+    Ok((dir, 1))
+}
+
+/// The `XCONTENT_DATA` of every package of `content_type`, by file name.
+pub fn list(root: &Path, title_id: u32, content_type: u32) -> Vec<[u8; CONTENT_DATA_SIZE]> {
+    let types = type_dir(root, title_id, content_type);
+    let Ok(entries) = std::fs::read_dir(&types) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let header = std::fs::read(types.join(format!("{name}.header")));
+            header
+                .ok()
+                .and_then(|h| <[u8; CONTENT_DATA_SIZE]>::try_from(h).ok())
+                .unwrap_or_else(|| {
+                    // A folder copied in by hand: its name stands in for the display name.
+                    let mut d = [0u8; CONTENT_DATA_SIZE];
+                    d[..4].copy_from_slice(&1u32.to_be_bytes());
+                    d[4..8].copy_from_slice(&content_type.to_be_bytes());
+                    for (i, c) in name.encode_utf16().take(127).enumerate() {
+                        d[8 + 2 * i..10 + 2 * i].copy_from_slice(&c.to_be_bytes());
+                    }
+                    let n = name.len().min(42);
+                    d[0x108..0x108 + n].copy_from_slice(&name.as_bytes()[..n]);
+                    d
+                })
+        })
+        .collect()
+}

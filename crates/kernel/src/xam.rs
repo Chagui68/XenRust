@@ -3,8 +3,14 @@ use std::sync::{Arc, Mutex};
 use xenrust_cpu::CpuContext;
 use xenrust_input::gamepad_capabilities_be;
 
+use crate::content;
 use crate::objects::KernelObject;
 use crate::runtime::XenRuntime;
+
+/// The local profile's XUID (offline, so the top nibble is 0xE).
+const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
+/// `XCONTENT_AGGREGATE_DATA`: `XCONTENT_DATA`, then xuid at 0x138 and title id at 0x140.
+const AGGREGATE_DATA_SIZE: u32 = 0x148;
 
 /// Complete list of all 181 `xam.xex` ordinals imported by Just Dance 2015.
 pub const JD2015_XAM_ORDINALS: &[u16] = &[
@@ -278,16 +284,19 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     0x0002_B004 => rt.set_nui_streaming(false),
                     0x0002_C00C => return ctx.r[3] = 0x8000_4005, // E_FAIL (no biometric profiles)
                     0x0002_000E => {
-                        // XEnumerateCrossTitle(X_ENUMERATE_PARAM): no saves on the hard drive yet.
+                        // XEnumerateCrossTitle(X_ENUMERATE_PARAM { user, flags, private + 0x18,
+                        // buffer, size, items, items_returned_ptr }): the next saves on disk.
+                        let n = if a2 != 0 { next_saves(rt, a2) } else { 0 };
                         let items_returned = if a2 != 0 {
                             mem.read_be_u32(a2 + 0x18)
                         } else {
                             0
                         };
                         if items_returned != 0 {
-                            mem.write_be_u32(items_returned, 0);
+                            mem.write_be_u32(items_returned, n);
                         }
-                        return ctx.r[3] = 0x8007_0012; // HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)
+                        // HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) once every save was listed.
+                        return ctx.r[3] = if n > 0 { 0 } else { 0x8007_0012 };
                     }
                     _ => {}
                 }
@@ -374,11 +383,12 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let private = Arc::new(Mutex::new(0));
             let h = rt.insert_object(KernelObject::Enumerator(Arc::clone(&private)));
             if ordinal == 0x0279
-                && let Ok(p) = mem.alloc_system(0x20, 4)
+                && let Ok(p) = mem.alloc_system(0x28, 4)
             {
                 // X_KENUMERATOR { app 0xFE, open/close messages, user any, 1 item, flags }, then
-                // { "XEN" signature, handle }: the title's XEnumerate sends its open message to app 0xFE.
-                for (i, v) in [0xFE, 0x2_000E, 0x2_0010, 0xFF, 1, 0, 0x5845_4E00, h]
+                // { "XEN" signature, handle, content type, next save }: the title's XEnumerate
+                // sends its open message to app 0xFE.
+                for (i, v) in [0xFE, 0x2_000E, 0x2_0010, 0xFF, 1, 0, 0x5845_4E00, h, a2, 0]
                     .into_iter()
                     .enumerate()
                 {
@@ -455,9 +465,79 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(next.is_some())
         }
         0x02EC => 0, // XamIsUIActive -> false
-        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x0259 | 0x025A | 0x025B
-        | 0x025F | 0x0262 | 0x0269 | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7
-        | 0x02BC | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        0x0259 => {
+            // XamContentCreateEx(user, root_name, content_data, flags, disposition_ptr,
+            //                    license_mask_ptr, cache_size, content_size, overlapped)
+            let overlapped = mem.read_be_u32(ctx.r[1] as u32 + 0x54);
+            let (result, disposition) = match rt.vfs.save_root() {
+                Some(root) => {
+                    let mut data = [0u8; content::CONTENT_DATA_SIZE];
+                    mem.read_bytes_into(a2, &mut data);
+                    match content::create(root, rt.title_id(), &data, a3 & 0xF) {
+                        Ok((dir, d)) => {
+                            rt.vfs.mount_content(&mem.read_c_string(a1, 64), dir);
+                            (0, d)
+                        }
+                        Err(e) => (e, 0),
+                    }
+                }
+                None => (0, 0), // no save folder: nothing is mounted and writes fail
+            };
+            let (a4, a5) = (ctx.r[7] as u32, ctx.r[8] as u32);
+            if a4 != 0 {
+                mem.write_be_u32(a4, disposition);
+            }
+            if a5 != 0 && result == 0 {
+                mem.write_be_u32(a5, 0); // license mask
+            }
+            if overlapped != 0 {
+                let extended = if result == 0 { 0 } else { 0x8007_0000 | result };
+                complete_overlapped_ex(rt, ctx, overlapped, result, extended, disposition)
+            } else {
+                u64::from(result)
+            }
+        }
+        0x0262 => {
+            // XamContentGetCreator(user, content_data, is_creator_ptr, creator_xuid_ptr, overlapped)
+            // The local profile made every save on disk.
+            let mut data = [0u8; content::CONTENT_DATA_SIZE];
+            mem.read_bytes_into(a1, &mut data);
+            let found = rt
+                .vfs
+                .save_root()
+                .is_some_and(|root| content::exists(root, rt.title_id(), &data));
+            let saved_game = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) == 1;
+            if found && a2 != 0 {
+                mem.write_be_u32(a2, u32::from(saved_game));
+            }
+            if found && a3 != 0 {
+                mem.write_be_u64(a3, if saved_game { LOCAL_XUID } else { 0 });
+            }
+            let result = if found {
+                0
+            } else {
+                content::ERROR_PATH_NOT_FOUND
+            };
+            let overlapped = ctx.r[7] as u32;
+            if overlapped != 0 {
+                let extended = if found { 0 } else { 0x8007_0000 | result };
+                complete_overlapped_ex(rt, ctx, overlapped, result, extended, 0)
+            } else {
+                u64::from(result)
+            }
+        }
+        0x025A => {
+            // XamContentClose(root_name, overlapped): the files stay in the save folder.
+            rt.vfs.unmount_content(&mem.read_c_string(a0, 64));
+            if a1 != 0 {
+                complete_overlapped(rt, ctx, a1, 0)
+            } else {
+                0
+            }
+        }
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269
+        | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1
+        | 0x02C7 | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
@@ -515,6 +595,42 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
     };
 
     ctx.r[3] = ret;
+}
+
+/// Writes the saves after the aggregate enumerator's cursor into an `X_ENUMERATE_PARAM`'s buffer
+/// as `XCONTENT_AGGREGATE_DATA` and moves the cursor. Returns how many it wrote.
+fn next_saves(rt: &XenRuntime, param: u32) -> u32 {
+    let mem = &rt.memory;
+    let Some(root) = rt.vfs.save_root() else {
+        return 0;
+    };
+    // `private + 0x18` points at our signature; the content type and cursor follow the handle.
+    let sig = mem.read_be_u32(param + 8);
+    if sig < 0x18 || mem.read_be_u32(sig) != 0x5845_4E00 {
+        return 0;
+    }
+    let (content_type, cursor) = (mem.read_be_u32(sig + 8), mem.read_be_u32(sig + 0xC));
+    let (buffer, size, items) = (
+        mem.read_be_u32(param + 0xC),
+        mem.read_be_u32(param + 0x10),
+        mem.read_be_u32(param + 0x14),
+    );
+    let saves = content::list(root, rt.title_id(), content_type);
+    let next = saves.iter().skip(cursor as usize);
+    let n = next
+        .clone()
+        .count()
+        .min(items as usize)
+        .min((size / AGGREGATE_DATA_SIZE) as usize);
+    for (i, data) in next.take(n).enumerate() {
+        let p = buffer + i as u32 * AGGREGATE_DATA_SIZE;
+        let _ = mem.write_bytes(p, &[0; AGGREGATE_DATA_SIZE as usize]);
+        let _ = mem.write_bytes(p, data);
+        mem.write_be_u64(p + 0x138, LOCAL_XUID);
+        mem.write_be_u32(p + 0x140, rt.title_id());
+    }
+    mem.write_be_u32(sig + 0xC, cursor + n as u32);
+    n as u32
 }
 
 /// Executes a native NUI/Kinect hook override installed at recompile time (ADR-007).

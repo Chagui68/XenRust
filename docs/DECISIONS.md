@@ -342,3 +342,21 @@ hasta "Congratulations!". El juego crea su partida (`XamContentCreateEx`) y abre
 Falta montar `save:` en una carpeta del host con escritura. Una tarea XAM que no termina dejaría
 colgado al hilo que la pidió.
 
+## ADR-024: Partidas guardadas en una carpeta del host
+Status: accepted (2026-12-09)
+Context: Con ADR-023 el juego ya creaba su partida (`XamContentCreateEx` con "save"), pero abría
+`save:\savedata` y el VFS solo leía el disco del juego: salía "Save failed" y nada se guardaba.
+Decision: Las partidas van a `saves/` junto al ejecutable, como
+`saves/<title id>/<tipo>/<nombre>/`, con `<nombre>.header` al lado (los 0x134 bytes de
+`XCONTENT_DATA`, para listarlas con su nombre). `XamContentCreateEx` sigue las reglas de Xenia
+(crear nueva, crear siempre, abrir existente, abrir siempre, truncar) y monta su raíz (`save:`) en
+esa carpeta; `XamContentClose` la desmonta y deja los archivos. `NtCreateFile`/`NtOpenFile`,
+`NtReadFile`, `NtWriteFile`, `NtSetInformationFile` (fin de archivo) y `NtQueryInformationFile`
+trabajan sobre los archivos del host. El enumerador agregado (`0x2000E`) lista las partidas de la
+carpeta y `XamContentGetCreator` dice que el perfil local las creó. Una ruta con `..` no sale de su
+carpeta. Se descartó guardar paquetes STFS como la consola: más trabajo y nadie los necesita.
+Consequences: "Save failed" ya no sale. En el segundo arranque el juego carga la partida y salta la
+creación de la Dancer Card. "Crear siempre" borra la carpeta de la partida antes de rehacerla, como
+en la consola: si el juego se cierra en ese momento, la partida se pierde. `NtQueryDirectoryFile`
+todavía no lista carpetas del host.
+
