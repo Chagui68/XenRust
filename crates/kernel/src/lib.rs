@@ -496,6 +496,19 @@ mod tests {
     }
 
     #[test]
+    fn unseeded_indirect_targets_are_counted_most_called_first() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        rt.handle_indirect(&mut ctx, 0xFFFF_FFF0);
+        rt.handle_indirect(&mut ctx, 0);
+        rt.handle_indirect(&mut ctx, 0);
+        assert_eq!(rt.missing_targets(), [(0, 2), (0xFFFF_FFF0, 1)]);
+    }
+
+    #[test]
     fn xam_procedures_looked_up_at_run_time_are_called_like_imports() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(

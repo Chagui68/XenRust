@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -121,7 +121,8 @@ pub struct XenRuntime {
     pub swap_pacer: Mutex<SwapPacer>,
     debug_log: Mutex<Vec<String>>,
     unhandled_imports: Mutex<Vec<(String, u16)>>,
-    missing_targets: Mutex<BTreeSet<u32>>,
+    /// Calls to each indirect target with no compiled code.
+    missing_targets: Mutex<BTreeMap<u32, u64>>,
     /// Guest addresses `XexGetProcedureAddress` handed out, by the xam ordinal they call.
     xam_procedures: Mutex<BTreeMap<u32, u16>>,
     spawned_threads: Mutex<Vec<(u32, u32, u32)>>,
@@ -186,7 +187,7 @@ impl XenRuntime {
             swap_pacer: Mutex::new(SwapPacer::default()),
             debug_log: Mutex::new(Vec::new()),
             unhandled_imports: Mutex::new(Vec::new()),
-            missing_targets: Mutex::new(BTreeSet::new()),
+            missing_targets: Mutex::new(BTreeMap::new()),
             xam_procedures: Mutex::new(BTreeMap::new()),
             spawned_threads: Mutex::new(Vec::new()),
             opened_files: Mutex::new(Vec::new()),
@@ -1067,13 +1068,17 @@ impl XenRuntime {
         self.import_call_count.load(Ordering::Relaxed)
     }
 
-    pub fn missing_targets(&self) -> Vec<u32> {
-        self.missing_targets
+    /// `(target, calls)` of each indirect target with no compiled code, most called first.
+    pub fn missing_targets(&self) -> Vec<(u32, u64)> {
+        let mut v: Vec<(u32, u64)> = self
+            .missing_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .copied()
-            .collect()
+            .map(|(&a, &n)| (a, n))
+            .collect();
+        v.sort_by_key(|&(a, n)| (std::cmp::Reverse(n), a));
+        v
     }
 
     /// Drains queued PM4 `GpuCommand`s from `CommandProcessor`, updating the live RGBA8
@@ -1258,17 +1263,21 @@ impl XenRuntime {
         if target == 0 || target == 0xFFFF_FFF0 || !self.memory.is_committed(target) {
             ctx.pc = target;
             ctx.halted = 1;
-            self.missing_targets
+            *self
+                .missing_targets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(target);
+                .entry(target)
+                .or_default() += 1;
             INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
             return;
         }
-        self.missing_targets
+        *self
+            .missing_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(target);
+            .entry(target)
+            .or_default() += 1;
         self.execute_interpreted_until_return(ctx, target);
         INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
     }

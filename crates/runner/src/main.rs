@@ -12,6 +12,12 @@
 //! - `xenrust boot [xex-or-iso] [--steps N] [--webcam] [--trace]`: runs the reference interpreter
 //!   boot verifier for step-by-step diagnostics.
 
+#[cfg_attr(
+    not(xenrust_linked_game),
+    expect(dead_code, reason = "only a build with the linked game samples it")
+)]
+mod sampler;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -188,6 +194,7 @@ fn register_linked_game_table(rt: &XenRuntime) -> (usize, u32) {
         let ptr = std::ptr::addr_of!(XENRUST_FUNC_TABLE);
         let slice = std::slice::from_raw_parts(ptr, count);
         rt.register_function_table(slice);
+        sampler::start(slice.iter().map(|e| (e.guest_addr, e.host_fn as usize)));
         (count, entry)
     }
 }
@@ -418,6 +425,11 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
         std::fs::create_dir_all(parent)?;
     }
     std::fs::copy(&built, out_exe)?;
+    // Symbols for crash reports and `XENRUST_SAMPLE_CPU`; the executable names `xenrust.pdb`.
+    let _ = std::fs::copy(
+        built.with_extension("pdb"),
+        out_exe.with_file_name("xenrust.pdb"),
+    );
     let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);
     println!(
         "Linked native executable {} ({:.2} MiB) in {:.2}s",
@@ -681,8 +693,8 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
             missing.len(),
             missing
                 .iter()
-                .take(16)
-                .map(|a| format!("0x{a:08X}"))
+                .take(24)
+                .map(|(a, n)| format!("0x{a:08X} x{n}"))
                 .collect::<Vec<_>>()
         );
     }

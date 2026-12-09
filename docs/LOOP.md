@@ -183,3 +183,13 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   Welcome (pico 0.10-0.31 por segundo); sin las DLL queda en 0.00. El jingle del logo de Ubisoft
   no es XMA: es el video `ubilogojd_pal.x360.webm` (VP8 + Vorbis, 5.3 s), que decodifica el
   propio juego. En la mezcla grabada tiene seis huecos de 0.25-0.5 s. Siguiente: ver por qué.
+- 2026-12-09: el jingle del logo de Ubisoft suena entero (ADR-027). La mezcla grabada con
+  `XENRUST_MIX_WAV`, alineada con el audio del `.webm`, mostraba que el reproductor saltaba de
+  1.0 s a 2.0 s y de 2.5 s a 3.4 s. Nuevo muestreador `XENRUST_SAMPLE_CPU=13-18`: lee el puntero
+  de instrucción de cada hilo cada 1 ms y da las funciones del juego y del runtime (con el PDB, que
+  `link` ahora copia junto al ejecutable). Causa: funciones que solo alcanzan punteros iban por el
+  intérprete con un mutex por instrucción. Ahora se siembran desde datos y desde `lis`+`addi`
+  (+8716 funciones) y `is_committed` no toma el mutex. Hilos del video: de 25-29% a 67-80% en
+  código del juego; el jingle se oye de 0.4 s a 4.1 s sin huecos. Corrida larga: Welcome, título,
+  lista, ficha de "Happy", "Step in!" y la canción con música, sin fallos.
+

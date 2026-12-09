@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use xenrust_xex::XexImage;
 
-use crate::decode::decode;
+use crate::decode::{Instruction, decode};
 use crate::opcode::Opcode;
 
 /// One 8-byte entry from the Xbox 360 `.pdata` unwind table (big-endian).
@@ -174,6 +174,17 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         }
     }
 
+    if let Some(text_bytes) = xex.section_bytes(".text") {
+        let data: Vec<&[u8]> = xex
+            .pe_info
+            .sections
+            .iter()
+            .filter(|sec| sec.name != ".text")
+            .filter_map(|sec| xex.section_bytes(&sec.name))
+            .collect();
+        seeds.extend(pointer_seeds(&data, text_start, text_bytes, &pdata_ranges));
+    }
+
     // Build ordered boundaries so non-.pdata functions stop cleanly at the next known start,
     // while mid-function entries inside a `.pdata` range (e.g., `__savegprlr_15..31`) compile
     // straight through to the enclosing `.pdata` end.
@@ -246,6 +257,75 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
 }
 
 /// Finds the enclosing `.pdata` `[begin, end)` range containing `addr`, if any.
+/// Function starts that only function pointers reach (vtables, callback tables), which `.pdata`
+/// and `bl` miss: aligned data words, and addresses code builds with `lis` then `addi` or `ori`,
+/// that point into `.text` outside every `.pdata` function, right after code that cannot fall
+/// through (an unconditional branch or zero padding).
+fn pointer_seeds(
+    data: &[&[u8]],
+    text_start: u32,
+    text: &[u8],
+    pdata_ranges: &[(u32, u32)],
+) -> BTreeSet<u32> {
+    let words = text.as_chunks::<4>().0;
+    let text_end = text_start.saturating_add(words.len() as u32 * 4);
+    // `lis` value of each register and where it was set. Compilers hoist the `lis` of a table
+    // fill to the top of the function, so an `addi`/`ori` up to 512 words on still uses it.
+    // Short of registers, compilers spill those values to the stack and reload them, so the
+    // values follow `stw`/`lwz` through stack slots too.
+    let mut lis: [Option<(u32, usize)>; 32] = [None; 32];
+    let mut stack: BTreeMap<i16, (u32, usize)> = BTreeMap::new();
+    let mut built = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let insn = decode(u32::from_be_bytes(*w));
+        let (src, low): (u8, fn(u32, Instruction) -> u32) = match insn.opcode {
+            Opcode::Addis if insn.ra() == 0 => {
+                lis[usize::from(insn.rt())] = Some((u32::from(insn.uimm()) << 16, i));
+                continue;
+            }
+            Opcode::Stw if insn.ra() == 1 => {
+                match lis[usize::from(insn.rt())] {
+                    Some(v) => stack.insert(insn.simm(), v),
+                    None => stack.remove(&insn.simm()),
+                };
+                continue;
+            }
+            Opcode::Lwz => {
+                let slot = (insn.ra() == 1).then(|| stack.get(&insn.simm()).copied());
+                lis[usize::from(insn.rt())] = slot.flatten();
+                continue;
+            }
+            Opcode::Addi => (insn.ra(), |hi, x| hi.wrapping_add(x.simm() as i32 as u32)),
+            // `ori rA, rS, UIMM`: the source sits where `addi` keeps its target.
+            Opcode::Ori => (insn.rt(), |hi, x| hi | u32::from(x.uimm())),
+            _ => continue,
+        };
+        if let Some((hi, at)) = lis[usize::from(src)]
+            && src != 0
+            && i - at <= 512
+        {
+            built.push(low(hi, insn));
+        }
+        // `addi r11, r11, lo` leaves r11 holding the full address, not the `lis` value.
+        let dest = if insn.opcode == Opcode::Ori {
+            insn.ra()
+        } else {
+            insn.rt()
+        };
+        lis[usize::from(dest)] = None;
+    }
+    let ends_code = |t: u32| {
+        let w = u32::from_be_bytes(words[((t - text_start) / 4 - 1) as usize]);
+        w == 0 || decode(w).is_unconditional_terminator()
+    };
+    data.iter()
+        .flat_map(|d| d.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)))
+        .chain(built)
+        .filter(|&t| t > text_start && t < text_end && t & 3 == 0)
+        .filter(|&t| enclosing_pdata_range(pdata_ranges, t).is_none() && ends_code(t))
+        .collect()
+}
+
 fn enclosing_pdata_range(sorted_ranges: &[(u32, u32)], addr: u32) -> Option<(u32, u32)> {
     let idx = sorted_ranges.partition_point(|&(s, _)| s <= addr);
     if idx == 0 {
@@ -604,4 +684,82 @@ pub fn find_address_xrefs(
     out.into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_pointers_seed_functions_that_only_tables_reach() {
+        let text: Vec<u8> = [
+            0x4E80_0020u32, // 0x00 blr
+            0x7C64_1B78,    // 0x04 mr r4, r3: starts after blr
+            0x4800_0010,    // 0x08 b
+            0x3860_0001,    // 0x0C li r3, 1: starts after b
+            0x3860_0002,    // 0x10 li r3, 2: inside a .pdata function
+            0x4E80_0420,    // 0x14 bctr
+            0x0000_0000,    // 0x18 padding
+            0x3860_0003,    // 0x1C li r3, 3: starts after padding
+        ]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+        let data: Vec<u8> = [
+            0x8200_0004u32,
+            0x8200_000C,
+            0x8200_0008, // after `mr`, mid-code
+            0x8200_0010, // inside .pdata
+            0x8200_0006, // unaligned
+            0x9000_0000, // outside .text
+            0x8200_001C,
+            0x8200_0004, // twice
+        ]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+        let seeds = pointer_seeds(&[&data], 0x8200_0000, &text, &[(0x8200_0010, 0x8200_0018)]);
+        assert_eq!(
+            seeds.into_iter().collect::<Vec<_>>(),
+            [0x8200_0004, 0x8200_000C, 0x8200_001C]
+        );
+    }
+
+    #[test]
+    fn addresses_built_with_lis_seed_functions_too() {
+        let text: Vec<u8> = [
+            0x4E80_0020u32, // 0x00 blr
+            0x3860_0003,    // 0x04 li r3, 3
+            0x3D60_8200,    // 0x08 lis r11, 0x8200
+            0x394B_0004,    // 0x0C addi r10, r11, 4: 0x8200_0004
+            0x4E80_0020,    // 0x10 blr
+            0x7C64_1B78,    // 0x14 mr r4, r3
+            0x3D20_8200,    // 0x18 lis r9, 0x8200
+            0x6129_0014,    // 0x1C ori r9, r9, 0x14: 0x8200_0014
+            0x3D00_8200,    // 0x20 lis r8, 0x8200
+            0x3908_0010,    // 0x24 addi r8, r8, 0x10: after `addi`, mid-code
+            0x4E80_0020,    // 0x28 blr
+            0x3860_0004,    // 0x2C li r3, 4
+            0x3CE0_8200,    // 0x30 lis r7, 0x8200, hoisted far above its use
+        ]
+        .into_iter()
+        .chain([0x6000_0000; 40]) // nop
+        .chain([0x38C7_002C]) // addi r6, r7, 0x2C: 0x8200_002C
+        .chain([
+            0x4E80_0020, // 0xD8 blr
+            0x3860_0005, // 0xDC li r3, 5
+            0x3CC0_8200, // lis r6, 0x8200
+            0x90C1_FF00, // stw r6, -0x100(r1): spilled
+            0x38C9_0004, // addi r6, r9, 4: r6 reused
+            0x80C1_FF00, // lwz r6, -0x100(r1): reloaded
+            0x3926_00DC, // addi r9, r6, 0xDC: 0x8200_00DC
+        ])
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        let seeds = pointer_seeds(&[], 0x8200_0000, &text, &[]);
+        assert_eq!(
+            seeds.into_iter().collect::<Vec<_>>(),
+            [0x8200_0004, 0x8200_0014, 0x8200_002C, 0x8200_00DC]
+        );
+    }
 }

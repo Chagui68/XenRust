@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -47,7 +48,6 @@ impl std::error::Error for MemoryError {}
 /// Tracks virtual/physical heap bump allocations and committed 64 KiB granules inside
 /// the reserved 4 GiB Xbox 360 address space.
 struct MemoryBookkeeping {
-    committed_granules: Vec<bool>,
     /// Maps 4 KiB physical page index (`pa >> 12`, `0..0x20000`) -> virtual base address
     /// where that physical page is mapped (`0xA000_0000`, `0xC000_0000`, or `0xE000_0000`).
     phys_to_va: Vec<u32>,
@@ -70,6 +70,9 @@ pub struct GuestMemory {
     base: *mut u8,
     /// The physical RAM section mapped at every `PHYSICAL_VIEWS` address (0 when borrowed).
     section: usize,
+    /// Whether each 64 KiB granule is committed; outside `book` so `is_committed` never waits.
+    /// Empty for a borrowed view, which treats everything as committed.
+    committed: Vec<AtomicBool>,
     book: Mutex<MemoryBookkeeping>,
 }
 
@@ -86,8 +89,8 @@ impl GuestMemory {
         Ok(Self {
             base,
             section,
+            committed: (0..granules).map(|_| AtomicBool::new(false)).collect(),
             book: Mutex::new(MemoryBookkeeping {
-                committed_granules: vec![false; granules],
                 phys_to_va: vec![0; 0x2_0000],
                 next_virt_4k: 0x0002_0000,
                 next_virt_64k: 0x4000_0000,
@@ -104,8 +107,8 @@ impl GuestMemory {
         Self {
             base,
             section: 0,
+            committed: Vec::new(),
             book: Mutex::new(MemoryBookkeeping {
-                committed_granules: Vec::new(),
                 phys_to_va: Vec::new(),
                 next_virt_4k: 0,
                 next_virt_64k: 0,
@@ -125,11 +128,12 @@ impl GuestMemory {
     /// Returns `true` if the 64 KiB granule containing `guest_addr` has been committed.
     pub fn is_committed(&self, guest_addr: u32) -> bool {
         let g = (guest_addr / COMMIT_GRANULE) as usize;
-        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.committed_granules.is_empty() {
+        if self.committed.is_empty() {
             return true;
         }
-        book.committed_granules.get(g).copied().unwrap_or(false)
+        self.committed
+            .get(g)
+            .is_some_and(|c| c.load(Ordering::Acquire))
     }
 
     /// Commits `[guest_addr, guest_addr + size)` as readable and writable guest memory.
@@ -141,22 +145,24 @@ impl GuestMemory {
         let end_addr = u64::from(guest_addr) + u64::from(size);
         let end_g = end_addr.div_ceil(u64::from(COMMIT_GRANULE)).min(0x1_0000) as usize;
 
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.committed_granules.is_empty() {
+        // Held so two commits of one granule do not both map it.
+        let _book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        if self.committed.is_empty() {
             return Ok(());
         }
+        let done = |g: usize| self.committed[g].load(Ordering::Acquire);
         let mut g = start_g;
         while g < end_g {
-            if !book.committed_granules[g] {
+            if !done(g) {
                 let run_start = g;
-                while g < end_g && !book.committed_granules[g] {
+                while g < end_g && !done(g) {
                     g += 1;
                 }
                 let run_off = run_start * (COMMIT_GRANULE as usize);
                 let run_len = (g - run_start) * (COMMIT_GRANULE as usize);
                 commit_range(self.base, run_off, run_len)?;
-                for slot in &mut book.committed_granules[run_start..g] {
-                    *slot = true;
+                for slot in &self.committed[run_start..g] {
+                    slot.store(true, Ordering::Release);
                 }
             } else {
                 g += 1;
@@ -660,6 +666,21 @@ fn release_4gib(base: *mut u8, section: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_committed_does_not_wait_for_the_bookkeeping_lock() {
+        let mem = std::sync::Arc::new(GuestMemory::new().unwrap());
+        mem.commit(0x4000_0000, 0x1_0000).unwrap();
+        let held = mem.book.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = std::sync::Arc::clone(&mem);
+        std::thread::spawn(move || {
+            let _ = tx.send((m.is_committed(0x4000_0000), m.is_committed(0x5000_0000)));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        assert_eq!(answer, Ok((true, false)));
+    }
 
     #[test]
     fn physical_memory_reads_the_same_through_its_a_and_c_views() {

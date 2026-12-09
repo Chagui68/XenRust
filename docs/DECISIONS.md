@@ -403,3 +403,27 @@ repartir el ejecutable con ellas. El resumen de cada corrida da los bytes de PCM
 el pico de la mezcla en cada segundo; `XENRUST_MIX_WAV=archivo.wav` guarda la mezcla del juego.
 Un cambio de versión mayor de FFmpeg (otros nombres de DLL) apaga la música hasta ajustar los
 nombres.
+
+
+## ADR-027: Funciones que solo alcanzan punteros, sembradas en el análisis estático
+Status: accepted (2026-12-09)
+Context: El jingle del logo de Ubisoft (`ubilogojd_pal.x360.webm`, VP8 + Vorbis que decodifica el
+juego) se cortaba: el reproductor descartaba audio que llegaba tarde. El muestreador
+(`XENRUST_SAMPLE_CPU`) mostró que sus tres hilos solo pasaban 25-29% del tiempo en código del
+juego. El resto se iba en el intérprete de respaldo y en esperar el mutex de
+`GuestMemory::is_committed`, que el intérprete tomaba en cada instrucción. Las funciones que solo
+se llaman por puntero (vtables, tablas de funciones del decodificador) no tienen `.pdata` ni un `bl`
+que las nombre, así que no se compilaban: 1763 destinos indirectos sin código, el primero llamado
+1.17 millones de veces en 20 s.
+Decision: `analysis::pointer_seeds` añade como inicio de función cada dirección de `.text` a la
+que apunta una palabra de una sección de datos o que el código arma con `lis` y luego `addi`/`ori`
+(hasta 512 instrucciones después, siguiendo el valor por las ranuras de pila con `stw`/`lwz` en
+`r1`). Solo cuenta si cae fuera de toda función de `.pdata` y justo después de un salto
+incondicional o de relleno en cero. Un inicio falso solo parte una función sin `.pdata` en dos que
+siguen una a la otra, y eso ya funciona. Además `is_committed` lee los granulos de átomos y no
+toma el mutex. Se descartó un archivo de destinos vistos al correr el juego: no cubre lo que aún
+no se jugó y hace que el objeto dependa de una corrida.
+Consequences: 56317 funciones en lugar de 47601; los hilos del video pasan 67-80% en código del
+juego y el jingle suena entero y a tiempo. Quedan unos 80-160 destinos sin código (brazos de
+`switch` dentro de funciones y punteros que se calculan de otra forma); siguen por el intérprete.
+
