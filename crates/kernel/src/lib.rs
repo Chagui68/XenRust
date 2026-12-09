@@ -239,6 +239,42 @@ mod tests {
     }
 
     #[test]
+    fn data_patches_change_only_matching_bytes_even_across_reads() {
+        let p = [vfs::DataPatch {
+            path: "Bundle_X360.ipk",
+            offset: 10,
+            original: b"abcd",
+            replacement: b"ABCD",
+        }];
+        let mut whole = *b"0123456789abcdef";
+        vfs::apply_patches(&p, "bundle_x360.ipk", 0, &mut whole);
+        assert_eq!(&whole, b"0123456789ABCDef");
+        // A read that ends inside the patch, then the read that follows it.
+        let (mut head, mut tail) = (*b"89ab", *b"cdef");
+        vfs::apply_patches(&p, "Bundle_X360.ipk", 8, &mut head);
+        vfs::apply_patches(&p, "Bundle_X360.ipk", 12, &mut tail);
+        assert_eq!((&head, &tail), (b"89AB", b"CDef"));
+        // Other bytes there (another edition of the game) and other files stay as they are.
+        let mut other = *b"89xbcd";
+        vfs::apply_patches(&p, "Bundle_X360.ipk", 8, &mut other);
+        assert_eq!(&other, b"89xbcd");
+        let mut file = *b"abcd";
+        vfs::apply_patches(&p, "Song_X360.ipk", 10, &mut file);
+        assert_eq!(&file, b"abcd");
+        // The shipped patches only shrink a scale, the last 8 bytes of an actor's position,
+        // depth, angle and scale, to 0.001. A scale of 0 made the hand's hit test pick the
+        // hidden button, so A on a song opened the online mode.
+        let tiny = 0.001f32.to_be_bytes();
+        for patch in vfs::JD2015_DATA_PATCHES {
+            assert_eq!(patch.original.len(), 24);
+            assert_eq!(patch.replacement.len(), 24);
+            assert_eq!(patch.replacement[16..20], tiny);
+            assert_eq!(patch.replacement[20..], tiny);
+            assert_eq!(patch.original[..16], patch.replacement[..16]);
+        }
+    }
+
+    #[test]
     fn content_paths_stay_inside_their_save_folder() {
         let vfs = vfs::VirtualFs::new();
         let dir = PathBuf::from("saves").join("pkg");

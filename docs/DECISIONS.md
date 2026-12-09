@@ -360,3 +360,22 @@ creación de la Dancer Card. "Crear siempre" borra la carpeta de la partida ante
 en la consola: si el juego se cierra en ese momento, la partida se pierde. `NtQueryDirectoryFile`
 todavía no lista carpetas del host.
 
+
+## ADR-025: Botones en línea ocultos con parches de datos al leer el disco
+Status: accepted (2026-12-09)
+Context: XenRust no tiene Xbox Live. El botón "World Dance Floor" de la lista de canciones abre
+el aviso "Connection Error" y el logo de Uplay de la pantalla de título no lleva a nada. El
+usuario pidió ocultarlos.
+Decision: `vfs::JD2015_DATA_PATCHES` cambia bytes de `Bundle_X360.ipk` cuando el juego los lee
+del ISO (las entradas de ese IPK no están comprimidas). Cada parche tiene archivo, offset, bytes
+originales y bytes nuevos; solo se aplica si los bytes leídos coinciden, también cuando una
+lectura trae solo una parte del parche. Los parches ponen en 0.001 la escala de `btn_wdf`
+(`coverflow.isc.ckd`) y de `logo_uplay` (`title.isc.ckd`), en la transformación que la escena da
+al actor después de la ruta de su plantilla. La transformación antes del nombre del actor no es la
+que usa la pantalla. Se descartó la escala 0: con ella la prueba de la mano daba por buena la
+posición sobre el botón y A en una canción abría el modo en línea. Se descartó parchear el código
+del juego: hay cinco sitios que buscan `btn_wdf` y el cambio de datos basta.
+Consequences: Los dos botones no se ven y la mano no llega a ellos; A en una canción abre su ficha
+y "Step in!". Con el mando, DOWN en la lista lleva el cursor al sitio del botón oculto y A ahí no
+hace nada; UP vuelve. Otra edición del juego tiene otros bytes y queda sin parchear. Los avisos
+del "JD Wall" que invitan a conectarse siguen saliendo.

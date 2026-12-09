@@ -229,12 +229,68 @@ impl VirtualFs {
         if let Some(iso_mtx) = &self.iso {
             let mut iso = iso_mtx.lock().unwrap_or_else(|e| e.into_inner());
             let entry: IsoEntry = iso.find(disc_path)?.clone();
-            return iso.read_entry_at(&entry, offset, buf).ok();
+            let n = iso.read_entry_at(&entry, offset, buf).ok()?;
+            apply_patches(JD2015_DATA_PATCHES, disc_path, offset, &mut buf[..n]);
+            return Some(n);
         }
         if let Some(dir) = &self.host_game_dir {
             return read_host_at(&dir.join(disc_path), offset, buf);
         }
         None
+    }
+}
+
+/// Bytes of the game's data that XenRust changes as they are read (ADR-025).
+pub struct DataPatch {
+    /// Disc file, e.g. `Bundle_X360.ipk`.
+    pub path: &'static str,
+    pub offset: u64,
+    /// The bytes there in the edition the patch was made for; other bytes are left alone.
+    pub original: &'static [u8],
+    pub replacement: &'static [u8],
+}
+
+/// Just Dance 2015 (Europe): the online buttons, World Dance Floor on the song list
+/// (`coverflow.isc.ckd`) and Uplay on the title screen (`title.isc.ckd`), get a scale of 0.001
+/// so they are too small to see or to reach with the hand. A scale of 0 made the hand's hit
+/// test pick the hidden button. Each patch is the transform the scene gives the actor after
+/// its template path: position, depth, angle, scale. The transform before the actor's name is
+/// not the one the screen uses.
+pub const JD2015_DATA_PATCHES: &[DataPatch] = &[
+    DataPatch {
+        path: "Bundle_X360.ipk",
+        offset: 0x30_8811,
+        original: b"\x44\x20\0\x04\xc3\xb4\0\x05\x3d\xcc\x9d\x9d\0\0\0\0\x3f\x80\0\0\x3f\x80\0\0",
+        replacement:
+            b"\x44\x20\0\x04\xc3\xb4\0\x05\x3d\xcc\x9d\x9d\0\0\0\0\x3a\x83\x12\x6f\x3a\x83\x12\x6f",
+    },
+    DataPatch {
+        path: "Bundle_X360.ipk",
+        offset: 0x30_3656,
+        original: b"\xc4\x02\xaf\x65\x43\x95\xbb\xb0\x40\xa0\0\0\0\0\0\0\x3f\0\0\0\x3f\0\0\0",
+        replacement:
+            b"\xc4\x02\xaf\x65\x43\x95\xbb\xb0\x40\xa0\0\0\0\0\0\0\x3a\x83\x12\x6f\x3a\x83\x12\x6f",
+    },
+];
+
+/// Applies the `patches` of disc file `path` to `buf`, read from `offset`. A read may hold
+/// only part of a patch; that part changes only if it matches the patch's original bytes.
+pub fn apply_patches(patches: &[DataPatch], path: &str, offset: u64, buf: &mut [u8]) {
+    let path = path.trim_start_matches(['/', '\\']);
+    for p in patches.iter().filter(|p| p.path.eq_ignore_ascii_case(path)) {
+        let start = p.offset.max(offset);
+        let end = (p.offset + p.original.len() as u64).min(offset + buf.len() as u64);
+        if start >= end {
+            continue;
+        }
+        let (b, o, n) = (
+            (start - offset) as usize,
+            (start - p.offset) as usize,
+            (end - start) as usize,
+        );
+        if buf[b..b + n] == p.original[o..o + n] {
+            buf[b..b + n].copy_from_slice(&p.replacement[o..o + n]);
+        }
     }
 }
 
