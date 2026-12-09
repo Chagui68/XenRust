@@ -192,4 +192,10 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   (+8716 funciones) y `is_committed` no toma el mutex. Hilos del video: de 25-29% a 67-80% en
   código del juego; el jingle se oye de 0.4 s a 4.1 s sin huecos. Corrida larga: Welcome, título,
   lista, ficha de "Happy", "Step in!" y la canción con música, sin fallos.
+- 2026-12-09: el icono de espera ("Identifying", carga) muestra los 3 cuadros dentro del rombo.
+  Los cuadros toman el color de `grad_color_0`, un DXT1 de 128x16 con `packed_mips`: su nivel base
+  vive en la cola de mips, 16 texeles abajo (4 bloques), como en `GetPackedMipOffset` de Xenia.
+  El decodificador leía la fila 0, toda en cero, y el dibujo aditivo de negro no se veía.
+  `TextureFetch` lee `packed_mips` (palabra 5, bit 11) y `to_rgba8` suma el desplazamiento.
+  `XENOS_TRACE_DRAWS` ahora también lista las texturas con su modo de borde.
 

@@ -1047,7 +1047,8 @@ impl XenosRenderer {
         let mut bound = Vec::with_capacity(program.textures.len());
         let mut bound_fetch = Vec::new();
         let mut bg_tex_key = Vec::with_capacity(program.textures.len());
-        let want_trace = self.tracing() && trace_vs().is_none_or(|h| h == vs_hash);
+        let want_trace = (self.tracing() && trace_vs().is_none_or(|h| h == vs_hash))
+            || trace_draws_range().is_some_and(|(a, b)| (a..b).contains(&self.stats.draws));
         for &(k, dim) in &program.textures {
             let f: [u32; 6] = std::array::from_fn(|i| regs[FETCH_CONSTS + 6 * k as usize + i]);
             let (view, view_id) = self.texture_view(mem, f, dim);
@@ -1209,8 +1210,14 @@ impl XenosRenderer {
                 .map(|f| {
                     let t = TextureFetch::decode(*f);
                     format!(
-                        "t(fmt {} {}x{} swz {:03X} base {:08X})",
-                        t.format, t.width, t.height, t.swizzle, t.base
+                        "t(fmt {} {}x{} swz {:03X} base {:08X} clamp {:03o} tiled {})",
+                        t.format,
+                        t.width,
+                        t.height,
+                        t.swizzle,
+                        t.base,
+                        (f[0] >> 10) & 0x1FF,
+                        t.tiled
                     )
                 })
                 .collect();
@@ -2171,6 +2178,7 @@ fn resolve_swizzle(info: u32, t: &TextureFetch) -> [u8; 4] {
     let one = TextureFetch {
         width: 1,
         height: 1,
+        packed_mips: false,
         ..*t
     };
     texture::to_rgba8(&guest, &one)

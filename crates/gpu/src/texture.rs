@@ -34,6 +34,8 @@ pub struct TextureFetch {
     pub dimension: u32,
     /// Four 3-bit selectors (0-3 = XYZW, 4 = 0, 5 = 1).
     pub swizzle: u32,
+    /// Small mip levels share one packed tail tile; see `base_offset`.
+    pub packed_mips: bool,
 }
 
 impl TextureFetch {
@@ -54,6 +56,24 @@ impl TextureFetch {
             height,
             dimension,
             swizzle: (d[3] >> 1) & 0xFFF,
+            packed_mips: (d[5] >> 11) & 1 != 0,
+        }
+    }
+
+    /// Block offset of the base level: with packed mips and a side of 16 texels or less it sits
+    /// in the tail tile, 16 texels down when wider than tall, else 16 right (Xenia's
+    /// `GetPackedMipOffset` for mip 0).
+    fn base_offset(&self, bw: u32) -> (u32, u32) {
+        let (lw, lh) = (
+            self.width.next_power_of_two().ilog2(),
+            self.height.next_power_of_two().ilog2(),
+        );
+        if !self.packed_mips || lw.min(lh) > 4 {
+            (0, 0)
+        } else if lw > lh {
+            (0, 16 / bw)
+        } else {
+            (16 / bw, 0)
         }
     }
 
@@ -74,7 +94,7 @@ impl TextureFetch {
     /// Bytes of guest memory the base level spans, from `base`.
     pub fn guest_extent(&self) -> Option<usize> {
         let (bw, bpb_log2) = self.block()?;
-        let rows = self.height.div_ceil(bw);
+        let rows = self.height.div_ceil(bw) + self.base_offset(bw).1;
         let pitch = self.pitch.max(self.width).div_ceil(bw);
         Some(if self.tiled {
             ((pitch.next_multiple_of(32) * rows.next_multiple_of(32)) << bpb_log2) as usize
@@ -96,8 +116,8 @@ pub fn read_rgba8(mem: &xenrust_cpu::GuestMemory, t: &TextureFetch) -> Option<Ve
 
 /// Converts the base level stored in `data` (guest bytes from `base`) to RGBA8, row by row.
 /// `None` for formats the decoder does not handle yet.
-// shortcut: base level only, signed and gamma formats read as unsigned, packed mip tails
-// ignored; upgrade when a texture shows wrong.
+// shortcut: base level only, signed and gamma formats read as unsigned; upgrade when a texture
+// shows wrong.
 pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     let (bw, bpb_log2) = t.block()?;
     let bpb = 1usize << bpb_log2;
@@ -106,12 +126,14 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     let row_bytes = ((pitch as usize) << bpb_log2).next_multiple_of(256);
     let mut out = vec![0u8; w * h * 4];
     let mut block = [0u8; 16];
+    let (ox, oy) = t.base_offset(bw);
     for by in 0..t.height.div_ceil(bw) {
         for bx in 0..t.width.div_ceil(bw) {
+            let (gx, gy) = (bx + ox, by + oy);
             let off = if t.tiled {
-                tiled_2d(bx, by, pitch.next_multiple_of(32), bpb_log2) as usize
+                tiled_2d(gx, gy, pitch.next_multiple_of(32), bpb_log2) as usize
             } else {
-                by as usize * row_bytes + ((bx as usize) << bpb_log2)
+                gy as usize * row_bytes + ((gx as usize) << bpb_log2)
             };
             let Some(src) = data.get(off..off + bpb) else {
                 continue;
@@ -392,6 +414,7 @@ mod tests {
                 height: 720,
                 dimension: 1,
                 swizzle: 2 | (1 << 3) | (5 << 9),
+                packed_mips: false,
             }
         );
     }
@@ -408,6 +431,7 @@ mod tests {
             dimension: 1,
             // D3D A8R8G8B8: X = B, Y = G, Z = R, W = A after the 8in32 swap.
             swizzle: 2 | (1 << 3) | (3 << 9),
+            packed_mips: false,
         }
     }
 
@@ -478,6 +502,33 @@ mod tests {
         let rgba = to_rgba8(&data, &t).expect("DXT1 decodes");
         assert_eq!(rgba[0..4], [255, 0, 0, 255]);
         assert_eq!(rgba[4..8], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_packed_base_level_is_read_from_the_mip_tail() {
+        // The loading spinner's 128x16 DXT1 gradient: tiled, packed mips, 8in16. Wider than tall,
+        // so its base level starts 16 texels (4 blocks) down the tail tile, as in Xenia.
+        let t = TextureFetch::decode([0x8100_0002, 0x52, 0x0001_E07F, 0xD10, 0, 0xA00]);
+        let red_8in16: [u8; 8] = [0xF8, 0x00, 0x00, 0xF8, 0, 0, 0, 0];
+        let mut data = vec![0u8; t.guest_extent().expect("DXT1 extent")];
+        let off = tiled_2d(0, 4, 32, 3) as usize;
+        data[off..off + 8].copy_from_slice(&red_8in16);
+        let rgba = to_rgba8(&data, &t).expect("DXT1 decodes");
+        assert_eq!(rgba[0..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_square_packed_base_level_sits_16_texels_right() {
+        let mut t = argb_fetch(true, 16, 16);
+        t.packed_mips = true;
+        let mut data = vec![0u8; t.guest_extent().expect("8888 extent")];
+        let off = tiled_2d(16, 0, 32, 2) as usize;
+        data[off..off + 4].copy_from_slice(&texel(0, 0).to_be_bytes());
+        let rgba = to_rgba8(&data, &t).expect("8888 decodes");
+        assert_eq!(
+            rgba[0..4],
+            to_rgba8(&texel(0, 0).to_be_bytes(), &argb_fetch(false, 1, 1)).unwrap()[..]
+        );
     }
 
     #[test]
