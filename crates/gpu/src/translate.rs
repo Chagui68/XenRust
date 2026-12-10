@@ -378,7 +378,35 @@ impl Gen<'_> {
                         }
                         "uv".to_string()
                     }
-                    _ => format!("vec3<f32>({src}.{}, {src}.{}, {src}.{})", c(0), c(1), c(2)),
+                    2 => {
+                        self.line(&format!(
+                            "var uvw = vec3<f32>({src}.{}, {src}.{}, {src}.{});",
+                            c(0),
+                            c(1),
+                            c(2)
+                        ));
+                        if t.unnormalized || t.offset != [0, 0, 0] {
+                            self.line(&format!("let tsz = vec3<f32>(textureDimensions({tex}));"));
+                        }
+                        if t.unnormalized {
+                            self.line("uvw = uvw / tsz;");
+                        }
+                        if t.offset != [0, 0, 0] {
+                            self.line(&format!(
+                                "uvw = uvw + vec3<f32>({:.1}, {:.1}, {:.1}) / tsz;",
+                                t.offset[0] as f32 * 0.5,
+                                t.offset[1] as f32 * 0.5,
+                                t.offset[2] as f32 * 0.5
+                            ));
+                        }
+                        "uvw".to_string()
+                    }
+                    _ => format!(
+                        "cube_dir(vec3<f32>({src}.{}, {src}.{}, {src}.{}))",
+                        c(0),
+                        c(1),
+                        c(2)
+                    ),
                 };
                 let sample = if self.is_pixel() {
                     format!("textureSample({tex}, {smp}, {coord})")
@@ -880,6 +908,19 @@ fn cube(d: vec3<f32>) -> vec4<f32> {
   }
   return vec4<f32>(-d.y, select(-d.z, d.z, d.x < 0.0), 2.0 * d.x, select(0.0, 1.0, d.x < 0.0));
 }
+// Inverse of Xenos `cube` + `mad 1.5`: maps `(s + 1, t + 1, face_id)` back to a cube direction.
+fn cube_dir(c: vec3<f32>) -> vec3<f32> {
+  let s = (c.x - 1.5) * 2.0;
+  let t = (c.y - 1.5) * 2.0;
+  switch u32(clamp(floor(c.z), 0.0, 5.0)) {
+    case 0u: { return vec3<f32>(1.0, -t, -s); }
+    case 1u: { return vec3<f32>(-1.0, -t, s); }
+    case 2u: { return vec3<f32>(s, 1.0, t); }
+    case 3u: { return vec3<f32>(s, -1.0, -t); }
+    case 4u: { return vec3<f32>(s, -t, 1.0); }
+    default: { return vec3<f32>(-s, -t, -1.0); }
+  }
+}
 fn alpha_pass(a: f32) -> bool {
   let r = bitcast<f32>(draw.alpha.y);
   switch draw.alpha.x {
@@ -1076,6 +1117,38 @@ mod tests {
                 fetch_const: 3,
                 dimension: 1
             }]
+        );
+    }
+
+    #[test]
+    fn a_pixel_shader_samples_3d_and_cube_textures() {
+        // tfetch3D r0, r0.xyz, tf1; tfetchCube r1, r0.xyz, tf2; oC0 = r0.
+        let tfetch3d = [1 | 1 << 20 | (0b10_01_00 << 26), 0b011_010_001_000, 2 << 14];
+        let tfetch_cube = [
+            1 | (1 << 12) | 2 << 20 | (0b10_01_00 << 26),
+            0b011_010_001_000,
+            3 << 14,
+        ];
+        let t = translate(
+            ShaderStage::Pixel,
+            &shader(3, 0b00_01_01, &[tfetch3d, tfetch_cube, mov(0, 0, true)]),
+        );
+        validate(&t);
+        assert!(t.wgsl.contains("var t1: texture_3d<f32>;"), "{}", t.wgsl);
+        assert!(t.wgsl.contains("var t2: texture_cube<f32>;"), "{}", t.wgsl);
+        assert!(t.wgsl.contains("cube_dir("), "{}", t.wgsl);
+        assert_eq!(
+            t.textures,
+            vec![
+                TextureUse {
+                    fetch_const: 1,
+                    dimension: 2
+                },
+                TextureUse {
+                    fetch_const: 2,
+                    dimension: 3
+                },
+            ]
         );
     }
 

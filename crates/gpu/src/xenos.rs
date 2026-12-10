@@ -460,6 +460,8 @@ pub struct XenosRenderer {
     sync_swap: bool,
     /// Channel blits from a resolve to a fetch, by [`resolve_swizzle`].
     blits: HashMap<[u8; 4], wgpu::RenderPipeline>,
+    /// Extracts `(depth_f32_bits, stencil_u8)` from `Depth24PlusStencil8` into `Rg32Uint`.
+    depth_extract_pipeline: Option<wgpu::RenderPipeline>,
     /// `XENRUST_READBACK_RESOLVE=1`: every resolve goes to guest memory at once.
     readback_resolves: bool,
     /// Shaders whose WGSL a trace printed already.
@@ -556,6 +558,7 @@ impl XenosRenderer {
             swap_hits: 0,
             sync_swap: std::env::var_os("XENRUST_SYNC_SWAP").is_some(),
             blits: HashMap::new(),
+            depth_extract_pipeline: None,
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
             traced_shaders: Default::default(),
             stats: RenderStats::default(),
@@ -1574,14 +1577,13 @@ impl XenosRenderer {
                     pitch,
                     RT_HEIGHT,
                     DEPTH_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 )
             })
             .clone()
     }
 
     /// A guest texture as a host view and unique texture id: uploaded again only when its bytes changed.
-    // shortcut: base level of 2D textures only; 3D and cube fetches sample a white placeholder.
     fn texture_view(
         &mut self,
         mem: &GuestMemory,
@@ -1593,13 +1595,6 @@ impl XenosRenderer {
             let (lo, hi) = r.range();
             base >= lo && base < hi
         });
-        if !hits_resolve
-            && let Some(c) = self.textures.get(&f)
-            && c.epoch == self.cpu_epoch
-            && c.source == 0
-        {
-            return (c.target.view.clone(), c.target.id);
-        }
         let t = TextureFetch::decode(f);
         let fallback = |s: &mut Self| {
             *s.stats
@@ -1608,17 +1603,39 @@ impl XenosRenderer {
                 .or_default() += 1;
             s.placeholders[dim.saturating_sub(1).min(2) as usize].clone()
         };
-        if dim > 1 {
+        let dim_matches = match dim {
+            1 => t.dimension <= 1,
+            2 => t.dimension == 2,
+            3 => t.dimension == 3,
+            _ => false,
+        };
+        if !dim_matches {
             return fallback(self);
         }
-        if let Some(view) = self.resolved_view(f, &t) {
+        if !hits_resolve
+            && let Some(c) = self.textures.get(&f)
+            && c.epoch == self.cpu_epoch
+            && c.source == 0
+        {
+            return (c.target.view.clone(), c.target.id);
+        }
+        if dim == 1
+            && let Some(view) = self.resolved_view(f, &t)
+        {
             return view;
         }
         self.write_pending_resolves(mem, Some(&t));
         let Some(len) = t.guest_extent() else {
             return fallback(self);
         };
-        if t.width == 0 || t.height == 0 || t.width > 8192 || t.height > 8192 {
+        let layers = t.layers();
+        let bad_dims = t.width == 0
+            || t.height == 0
+            || t.width > 8192
+            || t.height > 8192
+            || (dim == 2 && (t.width > 2048 || t.height > 2048 || layers > 2048))
+            || (dim == 3 && (t.width != t.height || layers != 6));
+        if bad_dims {
             return fallback(self);
         }
         self.tex_scratch.resize(len, 0);
@@ -1632,12 +1649,15 @@ impl XenosRenderer {
             return (c.target.view.clone(), c.target.id);
         }
         let start = Instant::now();
-        // k_16 keeps its 16 bits where the device can filter floats (JD2015's Kinect player index).
+        // k_16 and k_24_8/k_24_8_FLOAT keep full precision where the device can filter floats.
         let (format, bpp, pixels) = match self
             .device
             .features()
             .contains(wgpu::Features::FLOAT32_FILTERABLE)
-            .then(|| texture::k16_to_rgba32f(&self.tex_scratch, &t))
+            .then(|| {
+                texture::k16_to_rgba32f(&self.tex_scratch, &t)
+                    .or_else(|| texture::d24_to_rgba32f(&self.tex_scratch, &t))
+            })
             .flatten()
         {
             Some(p) => (wgpu::TextureFormat::Rgba32Float, 16, Some(p)),
@@ -1647,7 +1667,8 @@ impl XenosRenderer {
                 texture::to_rgba8(&self.tex_scratch, &t),
             ),
         };
-        let Some(rgba) = pixels.filter(|p| p.len() == (t.width * t.height * bpp) as usize) else {
+        let Some(rgba) = pixels.filter(|p| p.len() == (t.width * t.height * layers * bpp) as usize)
+        else {
             return fallback(self);
         };
         *self.stats.uploads.entry(t.format).or_default() += 1;
@@ -1658,7 +1679,12 @@ impl XenosRenderer {
         // Same size and format: rewrite the texture in place, so bind groups keep pointing at it and
         // a new one per video frame does not pile up in GPU memory.
         let reuse = self.textures.get(&f).map(|c| c.target.clone()).filter(|d| {
-            (d.tex.width(), d.tex.height(), d.tex.format()) == (t.width, t.height, format)
+            (
+                d.tex.width(),
+                d.tex.height(),
+                d.tex.depth_or_array_layers(),
+                d.tex.format(),
+            ) == (t.width, t.height, layers, format)
                 && d.tex.usage().contains(wgpu::TextureUsages::COPY_DST)
         });
         let tex = match reuse {
@@ -1667,7 +1693,15 @@ impl XenosRenderer {
                 self.submit_encoder();
                 d
             }
-            None => make_texture(&self.device, t.width, t.height, format, usage),
+            None => make_texture_dim(
+                &self.device,
+                t.width,
+                t.height,
+                layers,
+                view_dimension(dim),
+                format,
+                usage,
+            ),
         };
         self.queue.write_texture(
             tex.tex.as_image_copy(),
@@ -1680,7 +1714,7 @@ impl XenosRenderer {
             wgpu::Extent3d {
                 width: t.width,
                 height: t.height,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
         );
         self.textures.insert(
@@ -1982,7 +2016,21 @@ impl XenosRenderer {
                 self.cpu_epoch += 1;
             }
             Some(_) => {}
-            None => self.skip("depth resolve"),
+            None if src == 4 && (cc >> 20) & 3 <= 1 => {
+                self.resolved.remove(&regs[RB_COPY_DEST_BASE]);
+                let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
+                let raw = self.read_back_depth(&depth, hr);
+                let write = Instant::now();
+                let samples = downsample_depth(&raw, hr[2] - hr[0], sx, sy, (cc >> 4) & 7);
+                let ok = write_depth_resolve(mem, regs, rect, &samples);
+                *self.stats.time.entry("resolve write").or_default() += write.elapsed();
+                if !ok {
+                    self.skip("depth resolve format");
+                }
+                self.cpu_epoch += 1;
+            }
+            None if src == 4 => {}
+            None => self.skip("resolve source"),
         }
         if cc & 1 << 8 != 0
             && let Some(target) = &color
@@ -2100,6 +2148,135 @@ impl XenosRenderer {
                 pending: true,
             },
         );
+    }
+
+    /// Extracts `(depth_f32, stencil_u8)` from `Depth24PlusStencil8` into an `Rg32Uint` texture
+    /// (WebGPU forbids direct `DepthOnly` buffer copies from `Depth24PlusStencil8`) and reads it back.
+    fn read_back_depth(&mut self, depth: &Target, r: [u32; 4]) -> Vec<(f32, u8)> {
+        self.encode_pending_draws();
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
+        let device = &self.device;
+        let pipeline = self
+            .depth_extract_pipeline
+            .get_or_insert_with(|| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("xenos depth extract"),
+                    source: wgpu::ShaderSource::Wgsl(DEPTH_EXTRACT_WGSL.into()),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("xenos depth extract"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rg32Uint,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone();
+        let depth_view = depth.tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("xenos depth aspect"),
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        });
+        let stencil_view = depth.tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("xenos stencil aspect"),
+            aspect: wgpu::TextureAspect::StencilOnly,
+            ..Default::default()
+        });
+        let rect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xenos depth rect"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let origin_bytes: [u8; 16] = [
+            (r[0] as i32).to_le_bytes(),
+            (r[1] as i32).to_le_bytes(),
+            [0; 4],
+            [0; 4],
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
+        self.queue.write_buffer(&rect_buf, 0, &origin_bytes);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("xenos depth extract"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&stencil_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: rect_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let extract = make_texture(
+            device,
+            w,
+            h,
+            wgpu::TextureFormat::Rg32Uint,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let encoder = self
+            .encoder
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("xenos depth extract"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &extract.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let (bytes, _) = self.read_back_raw(&extract, [0, 0, w, h]);
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as u8,
+                )
+            })
+            .collect()
     }
 
     /// Waits for the GPU and reads a render target rectangle as linear RGBA floats.
@@ -2249,22 +2426,53 @@ fn make_texture(
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
 ) -> Target {
+    make_texture_dim(
+        device,
+        w,
+        h,
+        1,
+        wgpu::TextureViewDimension::D2,
+        format,
+        usage,
+    )
+}
+
+fn make_texture_dim(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    layers: u32,
+    view_dim: wgpu::TextureViewDimension,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> Target {
+    let dimension = match view_dim {
+        wgpu::TextureViewDimension::D3 => wgpu::TextureDimension::D3,
+        _ => wgpu::TextureDimension::D2,
+    };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("xenos texture"),
         size: wgpu::Extent3d {
             width: w,
             height: h,
-            depth_or_array_layers: 1,
+            depth_or_array_layers: layers,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension,
         format,
         usage,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let view = tex.create_view(&Default::default());
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: if view_dim == wgpu::TextureViewDimension::D2 {
+            None
+        } else {
+            Some(view_dim)
+        },
+        ..Default::default()
+    });
     Target {
         id: alloc_tex_id(),
         tex,
@@ -2443,10 +2651,124 @@ fn dest_bpp_log2(format: u32) -> Option<u32> {
     match format {
         2 | 8 | 9 => Some(0),
         3 | 4 | 10 | 15 | 30 => Some(1),
-        6 | 7 | 14 | 24 | 31 | 36 => Some(2),
+        6 | 7 | 14 | 22 | 23 | 24 | 31 | 36 => Some(2),
         25 | 32 | 37 => Some(3),
         _ => None,
     }
+}
+
+/// Downsamples MSAA depth/stencil samples according to `RB_COPY_CONTROL` `copy_sample_select`.
+fn downsample_depth(
+    samples: &[(f32, u8)],
+    w: u32,
+    sx: u32,
+    sy: u32,
+    sample_sel: u32,
+) -> Vec<(f32, u8)> {
+    if sx * sy == 1 {
+        return samples.to_vec();
+    }
+    let (w, sx, sy) = (w as usize, sx as usize, sy as usize);
+    let h = samples.len() / w.max(1);
+    let mut out = Vec::with_capacity(samples.len() / (sx * sy));
+    for y in (0..h).step_by(sy) {
+        for x in (0..w).step_by(sx) {
+            let pick = |idx: usize| {
+                let dx = idx % sx;
+                let dy = (idx / sx).min(sy - 1);
+                samples[(y + dy) * w + x + dx]
+            };
+            let s = match sample_sel {
+                0..=3 => pick(sample_sel as usize),
+                _ => {
+                    let mut d = 0.0f32;
+                    for j in 0..sy {
+                        for i in 0..sx {
+                            d += samples[(y + j) * w + x + i].0;
+                        }
+                    }
+                    (d / (sx * sy) as f32, samples[y * w + x].1)
+                }
+            };
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Writes resolved depth/stencil samples into the tiled destination texture (`RB_COPY_DEST_*`).
+fn write_depth_resolve(
+    mem: &GuestMemory,
+    regs: &[u32],
+    r: [u32; 4],
+    samples: &[(f32, u8)],
+) -> bool {
+    let info = regs[RB_COPY_DEST_INFO];
+    let (endian, format, swap) = (info & 7, (info >> 7) & 0x3F, (info >> 24) & 1 != 0);
+    let exp_bias = ((info >> 16) as i32) << 26 >> 26;
+    let Some(bpp_log2) = dest_bpp_log2(format) else {
+        return false;
+    };
+    let bpp = 1usize << bpp_log2;
+    let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32);
+    let base = regs[RB_COPY_DEST_BASE];
+    let tile_log2 = 10 + bpp_log2;
+    let phase = (base & 0xFFF) >> tile_log2;
+    let dest_base = base - (phase << tile_log2);
+    let (w, dx0) = (r[2] - r[0], r[0] + (phase << 5));
+    let rows = (samples.len() as u32) / w.max(1);
+    let mut offsets = Vec::with_capacity(samples.len());
+    let (mut lo, mut hi) = (u32::MAX, 0);
+    for y in r[1]..r[1] + rows {
+        for x in dx0..dx0 + w {
+            let o = texture::tiled_2d(x, y, pitch, bpp_log2);
+            (lo, hi) = (lo.min(o), hi.max(o));
+            offsets.push(o);
+        }
+    }
+    if offsets.is_empty() {
+        return true;
+    }
+    let (lo, hi) = (lo as usize, hi as usize);
+    let va = mem.physical_to_virtual(dest_base + lo as u32);
+    let mut buf = mem.read_bytes(va, hi + bpp - lo);
+    let scale = 2f32.powi(exp_bias);
+    let src_is_float = (regs[RB_DEPTH_INFO] >> 16) & 3 == 1;
+    for (i, &(d, s)) in samples.iter().enumerate().take(offsets.len()) {
+        let mut px = [0u8; 16];
+        match format {
+            22 => {
+                let d24 = (d.clamp(0.0, 1.0) * 16_777_215.0).round() as u32;
+                px[..4].copy_from_slice(&((d24 << 8) | u32::from(s)).to_le_bytes());
+                swap_pixel(&mut px, endian, bpp);
+            }
+            23 => {
+                let f24 = texture::f32_to_f24(d);
+                px[..4].copy_from_slice(&((f24 << 8) | u32::from(s)).to_le_bytes());
+                swap_pixel(&mut px, endian, bpp);
+            }
+            6 => {
+                let d24 = if src_is_float {
+                    texture::f32_to_f24(d)
+                } else {
+                    (d.clamp(0.0, 1.0) * 16_777_215.0).round() as u32
+                };
+                px[..4].copy_from_slice(&((d24 << 8) | u32::from(s)).to_le_bytes());
+                swap_pixel(&mut px, endian, bpp);
+            }
+            36 => {
+                px[..4].copy_from_slice(&(d * scale).to_le_bytes());
+                swap_pixel(&mut px, endian, bpp);
+            }
+            _ => {
+                px = dest_pixel(format, [d; 4], scale, swap, endian, bpp);
+            }
+        }
+        let o = offsets[i] as usize - lo;
+        buf[o..o + bpp].copy_from_slice(&px[..bpp]);
+    }
+    let _ = mem.write_bytes(va, &buf);
+    true
 }
 
 fn f32_to_half(f: f32) -> u16 {
@@ -2671,6 +2993,22 @@ fn hash_words(w: &[u32]) -> u64 {
     }
     h
 }
+
+const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<i32>, _pad: vec2<i32> }
+@group(0) @binding(0) var d_tex: texture_depth_2d;
+@group(0) @binding(1) var s_tex: texture_2d<u32>;
+@group(0) @binding(2) var<uniform> rect: DepthRect;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec2<u32> {
+  let coord = vec2<i32>(pos.xy) + rect.origin;
+  let d = textureLoad(d_tex, coord, 0);
+  let s = textureLoad(s_tex, coord, 0).x;
+  return vec2<u32>(bitcast<u32>(d), s & 0xFFu);
+}
+";
 
 #[cfg(test)]
 mod tests {
@@ -3489,6 +3827,468 @@ mod tests {
             texel_at(&mem, phys(dest), 4, 4),
             [0, 0, 0, 255],
             "opaque black D24S8 clear writes RGBA=(0,0,0,255)"
+        );
+    }
+
+    #[test]
+    fn volume_3d_texture_uploads_and_samples_across_depth_slices() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+
+        let colors: [[u8; 4]; 4] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        // 4x4x4 tiled 3D k_8_8_8_8 texture: 32*32*4*4 = 16384 bytes.
+        let tex_va = mem.alloc_physical(0x4000, 0x1000).expect("3d tex");
+        let mut tex_bytes = vec![0u8; 32 * 32 * 4 * 4];
+        for (z, c) in colors.iter().enumerate() {
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let off = texture::tiled_3d(x, y, z as u32, 32, 32, 2) as usize;
+                    tex_bytes[off..off + 4].copy_from_slice(c);
+                }
+            }
+        }
+        mem.write_bytes(tex_va, &tex_bytes).unwrap();
+
+        let rect = mem.alloc_physical(0x1000, 0x1000).expect("rect");
+        for (i, f) in [0.0f32, 0.0, 32.0, 0.0, 32.0, 32.0].iter().enumerate() {
+            mem.write_be_u32(rect + (i * 4) as u32, f.to_bits());
+        }
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
+
+        // VS fetches pos (4 floats) + uvw (4 floats) -> oPos = r1, o0 = r2.
+        let vs = shader(
+            4,
+            0b0101,
+            &[vfetch(1, 8, 0), vfetch(2, 8, 4), mov(62, 1), mov(0, 2)],
+        );
+        // PS: tfetch3D r0, r0.xyz, tf1; oC0 = r0 (tf1 avoids colliding with vf0 at FETCH_CONSTS+0).
+        let tfetch3d = [
+            1 | (1 << 20) | (0b10_01_00 << 26),
+            0b011_010_001_000,
+            2 << 14,
+        ];
+        let ps_3d = shader(2, 0b0001, &[tfetch3d, mov(0, 0)]);
+
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_SURFACE_INFO] = 64;
+        r[RB_COLOR_MASK] = 0xFFFF;
+        r[RB_BLENDCONTROL0] = 1 | (1 << 16);
+        r[PA_SC_WINDOW_SCISSOR_BR] = 64 | (64 << 16);
+        r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | (8192 << 16);
+        r[PA_SU_VTX_CNTL] = 1;
+        r[RB_COLORCONTROL] = 7;
+        let tf1 = [
+            (1 << 31) | (1 << 22), // tiled, pitch = 32
+            phys(tex_va) | 6,      // endian=0, k_8_8_8_8
+            3 | (3 << 11) | (3 << 22),
+            IDENTITY << 1,
+            0,
+            2 << 9, // dimension = 3D
+        ];
+        r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+
+        // Draw 4 strips (x = 0..8, 8..16, 16..24, 24..32), each sampling one Z slice.
+        for (slice, &want) in colors.iter().enumerate() {
+            let x0 = (slice * 8) as f32;
+            let x1 = x0 + 8.0;
+            let z = (slice as f32 + 0.5) / 4.0;
+            let verts = [
+                [x0, 0.0, 0.0, 1.0, 0.5, 0.5, z, 0.0],
+                [x1, 0.0, 0.0, 1.0, 0.5, 0.5, z, 0.0],
+                [x1, 8.0, 0.0, 1.0, 0.5, 0.5, z, 0.0],
+            ];
+            for (i, v) in verts.iter().enumerate() {
+                for (j, f) in v.iter().enumerate() {
+                    mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
+                }
+            }
+            r[RB_MODECONTROL] = 4;
+            r[FETCH_CONSTS] = phys(vb) | 3;
+            r[FETCH_CONSTS + 1] = 2 | (24 << 2);
+            gpu.draw(
+                &r,
+                &mem,
+                &DrawCall {
+                    prim: 8,
+                    count: 3,
+                    index: IndexSource::Auto,
+                },
+                &vs,
+                &ps_3d,
+            );
+            let _ = want;
+        }
+
+        // Resolve and check every slice strip!
+        r[RB_MODECONTROL] = 6;
+        r[FETCH_CONSTS] = phys(rect) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (6 << 2);
+        r[RB_COPY_CONTROL] = 1 << 20;
+        r[RB_COPY_DEST_BASE] = phys(dest);
+        r[RB_COPY_DEST_PITCH] = 64 | (64 << 16);
+        r[RB_COPY_DEST_INFO] = 6 << 7;
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps_3d,
+        );
+        gpu.sync_resolves(&mem);
+        assert!(
+            gpu.stats.fallback_textures.is_empty(),
+            "3D texture must not fall back: {:?}",
+            gpu.stats.fallback_textures
+        );
+        for (slice, &want) in colors.iter().enumerate() {
+            assert_eq!(
+                texel_at(&mem, phys(dest), slice as u32 * 8 + 4, 4),
+                want,
+                "3D slice {slice}"
+            );
+        }
+    }
+
+    #[test]
+    fn cube_texture_uploads_and_samples_all_six_faces() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+
+        let face_colors: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        // 4x4x6 tiled cube k_8_8_8_8: each face is 32*32*4 = 4096 bytes -> 24576 bytes total.
+        let tex_va = mem.alloc_physical(0x6000, 0x1000).expect("cube tex");
+        let mut tex_bytes = vec![0u8; 6 * 4096];
+        for (face, c) in face_colors.iter().enumerate() {
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let off = face * 4096 + texture::tiled_2d(x, y, 32, 2) as usize;
+                    tex_bytes[off..off + 4].copy_from_slice(c);
+                }
+            }
+        }
+        mem.write_bytes(tex_va, &tex_bytes).unwrap();
+
+        let rect = mem.alloc_physical(0x1000, 0x1000).expect("rect");
+        for (i, f) in [0.0f32, 0.0, 32.0, 0.0, 32.0, 32.0].iter().enumerate() {
+            mem.write_be_u32(rect + (i * 4) as u32, f.to_bits());
+        }
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
+
+        let vs = shader(
+            4,
+            0b0101,
+            &[vfetch(1, 8, 0), vfetch(2, 8, 4), mov(62, 1), mov(0, 2)],
+        );
+        // PS: tfetchCube r0, r0.xyz, tf1; oC0 = r0.
+        let tfetch_cube = [
+            1 | (1 << 20) | (0b10_01_00 << 26),
+            0b011_010_001_000,
+            3 << 14,
+        ];
+        let ps = shader(2, 0b0001, &[tfetch_cube, mov(0, 0)]);
+
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_SURFACE_INFO] = 64;
+        r[RB_COLOR_MASK] = 0xFFFF;
+        r[RB_BLENDCONTROL0] = 1 | (1 << 16);
+        r[PA_SC_WINDOW_SCISSOR_BR] = 64 | (64 << 16);
+        r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | (8192 << 16);
+        r[PA_SU_VTX_CNTL] = 1;
+        r[RB_COLORCONTROL] = 7;
+        let tf1 = [
+            (1 << 31) | (1 << 22),
+            phys(tex_va) | 6,
+            3 | (3 << 13) | (5 << 26),
+            IDENTITY << 1,
+            0,
+            3 << 9, // dimension = Cube
+        ];
+        r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+
+        // Draw 6 strips passing Xenos `(1.5, 1.5, face_id)` (center of each cube face).
+        for face in 0..6usize {
+            let x0 = (face * 4) as f32;
+            let x1 = x0 + 4.0;
+            let f_id = face as f32;
+            let verts = [
+                [x0, 0.0, 0.0, 1.0, 1.5, 1.5, f_id, 0.0],
+                [x1, 0.0, 0.0, 1.0, 1.5, 1.5, f_id, 0.0],
+                [x1, 8.0, 0.0, 1.0, 1.5, 1.5, f_id, 0.0],
+            ];
+            for (i, v) in verts.iter().enumerate() {
+                for (j, f) in v.iter().enumerate() {
+                    mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
+                }
+            }
+            r[RB_MODECONTROL] = 4;
+            r[FETCH_CONSTS] = phys(vb) | 3;
+            r[FETCH_CONSTS + 1] = 2 | (24 << 2);
+            gpu.draw(
+                &r,
+                &mem,
+                &DrawCall {
+                    prim: 8,
+                    count: 3,
+                    index: IndexSource::Auto,
+                },
+                &vs,
+                &ps,
+            );
+        }
+
+        r[RB_MODECONTROL] = 6;
+        r[FETCH_CONSTS] = phys(rect) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (6 << 2);
+        r[RB_COPY_CONTROL] = 1 << 20;
+        r[RB_COPY_DEST_BASE] = phys(dest);
+        r[RB_COPY_DEST_PITCH] = 64 | (64 << 16);
+        r[RB_COPY_DEST_INFO] = 6 << 7;
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+        gpu.sync_resolves(&mem);
+        assert!(
+            gpu.stats.fallback_textures.is_empty(),
+            "cube texture must not fall back: {:?}",
+            gpu.stats.fallback_textures
+        );
+        for (face, &want) in face_colors.iter().enumerate() {
+            assert_eq!(
+                texel_at(&mem, phys(dest), face as u32 * 4 + 2, 4),
+                want,
+                "cube face {face}"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_resolve_writes_d24s8_and_d24fs8_to_guest_memory_and_clears() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+
+        let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
+        for (i, p) in [[0.0f32, 0.0], [16.0, 0.0], [0.0, 16.0]].iter().enumerate() {
+            let v = [p[0], p[1], 0.25, 1.0, 1.0, 0.0, 0.0, 1.0f32];
+            for (j, f) in v.iter().enumerate() {
+                mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
+            }
+        }
+        let rect = mem.alloc_physical(0x1000, 0x1000).expect("rect");
+        for (i, f) in [0.0f32, 0.0, 32.0, 0.0, 32.0, 32.0].iter().enumerate() {
+            mem.write_be_u32(rect + (i * 4) as u32, f.to_bits());
+        }
+        let dest_unorm = mem.alloc_physical(0x1_0000, 0x1000).expect("dest_unorm");
+        let dest_float = mem.alloc_physical(0x1_0000, 0x1000).expect("dest_float");
+
+        let vs = shader(
+            4,
+            0b0101,
+            &[vfetch(1, 8, 0), vfetch(2, 8, 4), mov(62, 1), mov(0, 2)],
+        );
+        let ps = shader(1, 0, &[mov(0, 0)]);
+
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_SURFACE_INFO] = 64;
+        r[RB_COLOR_INFO[0]] = 0;
+        r[RB_DEPTH_INFO] = 0x100; // distinct EDRAM base so color/depth don't collide
+        r[RB_COLOR_MASK] = 0xFFFF;
+        r[RB_BLENDCONTROL0] = 1 | (1 << 16);
+        r[PA_SC_WINDOW_SCISSOR_BR] = 64 | (64 << 16);
+        r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | (8192 << 16);
+        r[PA_SU_VTX_CNTL] = 1;
+        r[RB_COLORCONTROL] = 7;
+
+        // 1. Clear depth to 0.75 and stencil to 0x5A using clear-only copy command (kNull = 3).
+        r[RB_MODECONTROL] = 6;
+        r[FETCH_CONSTS] = phys(rect) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (6 << 2);
+        r[RB_COPY_CONTROL] = 4 | (1 << 9) | (3 << 20);
+        r[RB_DEPTH_CLEAR] = (0xC0_0000 << 8) | 0x5A;
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+
+        // 2. Draw triangle at z = 0.25 with z_enable | z_write | zfunc = Less (1).
+        r[RB_MODECONTROL] = 4;
+        r[RB_DEPTHCONTROL] = 2 | 4 | (1 << 4);
+        r[FETCH_CONSTS] = phys(vb) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (24 << 2);
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 4,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+
+        // 3. Resolve depth (src = 4) to k_24_8 (format 22, endian = 2 = 8in32).
+        r[RB_MODECONTROL] = 6;
+        r[FETCH_CONSTS] = phys(rect) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (6 << 2);
+        r[RB_COPY_CONTROL] = 4 | (1 << 20);
+        r[RB_COPY_DEST_BASE] = phys(dest_unorm);
+        r[RB_COPY_DEST_PITCH] = 64 | (64 << 16);
+        r[RB_COPY_DEST_INFO] = 2 | (22 << 7);
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+
+        let read_d24 = |dest_phys: u32, x: u32, y: u32| -> u32 {
+            let off = texture::tiled_2d(x, y, 64, 2);
+            mem.read_be_u32(mem.physical_to_virtual(dest_phys + off))
+        };
+        let cov = read_d24(phys(dest_unorm), 4, 4);
+        let unc = read_d24(phys(dest_unorm), 24, 24);
+        assert_eq!(cov & 0xFF, 0x5A, "covered stencil");
+        assert_eq!(unc & 0xFF, 0x5A, "uncovered stencil");
+        assert!(
+            ((cov >> 8) as f32 / 16_777_215.0 - 0.25).abs() < 1e-4,
+            "covered k_24_8 depth got {:#x}",
+            cov >> 8
+        );
+        assert!(
+            ((unc >> 8) as f32 / 16_777_215.0 - 0.75).abs() < 1e-4,
+            "uncovered k_24_8 depth got {:#x}",
+            unc >> 8
+        );
+        // 3b. Sample the resolved k_24_8 guest texture back through `texture_view` (RGBA32F or RGBA8).
+        let f_d24 = [
+            (1 << 31) | (2 << 22),
+            phys(dest_unorm) | (2 << 6) | 22,
+            31 | (31 << 13),
+            IDENTITY << 1,
+            0,
+            1 << 9,
+        ];
+        let sampled = gpu.texels(&mem, f_d24).expect("k_24_8 samples cleanly");
+        let px_idx = (4 * 32 + 4) as usize;
+        if sampled.len() == 32 * 32 * 16 {
+            let d = f32::from_le_bytes(sampled[px_idx * 16..][..4].try_into().unwrap());
+            assert!((d - 0.25).abs() < 1e-4, "sampled Rgba32Float depth={d}");
+        } else {
+            let d = sampled[px_idx * 4];
+            assert!((i32::from(d) - 64).abs() <= 1, "sampled Rgba8 depth={d}");
+        }
+        assert!(
+            gpu.stats.fallback_textures.is_empty(),
+            "k_24_8 texture must not fall back: {:?}",
+            gpu.stats.fallback_textures
+        );
+
+        // 4. Resolve same depth surface to k_24_8_FLOAT (format 23, endian = 2) AND clear to 1.0/0xAA.
+        r[RB_COPY_CONTROL] = 4 | (1 << 9) | (1 << 20);
+        r[RB_DEPTH_CLEAR] = (0xFF_FFFF << 8) | 0xAA;
+        r[RB_COPY_DEST_BASE] = phys(dest_float);
+        r[RB_COPY_DEST_INFO] = 2 | (23 << 7);
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+        let cov_f = read_d24(phys(dest_float), 4, 4);
+        let unc_f = read_d24(phys(dest_float), 24, 24);
+        assert_eq!(cov_f & 0xFF, 0x5A, "float resolve happens before clear");
+        assert!(
+            (texture::f24_to_f32(cov_f >> 8) - 0.25).abs() < 1e-4,
+            "covered k_24_8_FLOAT depth got {:#x}",
+            cov_f >> 8
+        );
+        assert!(
+            (texture::f24_to_f32(unc_f >> 8) - 0.75).abs() < 1e-4,
+            "uncovered k_24_8_FLOAT depth got {:#x}",
+            unc_f >> 8
+        );
+
+        // 5. Resolve again to confirm the post-resolve depth clear took effect (depth=1.0, stencil=0xAA).
+        r[RB_COPY_CONTROL] = 4 | (1 << 20);
+        r[RB_COPY_DEST_BASE] = phys(dest_unorm);
+        r[RB_COPY_DEST_INFO] = 2 | (22 << 7);
+        gpu.draw(
+            &r,
+            &mem,
+            &DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            },
+            &vs,
+            &ps,
+        );
+        let cleared = read_d24(phys(dest_unorm), 4, 4);
+        assert_eq!(cleared & 0xFF, 0xAA, "cleared stencil");
+        assert!(
+            ((cleared >> 8) as f32 / 16_777_215.0 - 1.0).abs() < 1e-4,
+            "cleared depth got {:#x}",
+            cleared >> 8
+        );
+        assert!(
+            !gpu.stats.skipped.contains_key("depth resolve"),
+            "depth resolve must not be skipped: {:?}",
+            gpu.stats.skipped
         );
     }
 }

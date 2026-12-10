@@ -18,6 +18,67 @@ pub fn tiled_2d(x: u32, y: u32, pitch_aligned: u32, bpb_log2: u32) -> u32 {
         | ((oib >> 8) << 12)
 }
 
+/// Byte offset of block (`x`, `y`, `z`) in a 3D tiled volume (`32x16x4` macro tiles, `32`-block
+/// aligned pitch and height), matching Xenos hardware 3D tiling.
+pub fn tiled_3d(
+    x: u32,
+    y: u32,
+    z: u32,
+    pitch_aligned: u32,
+    height_aligned: u32,
+    bpb_log2: u32,
+) -> u32 {
+    let outer =
+        (((z >> 2) * (height_aligned >> 4) + (y >> 4)) * (pitch_aligned >> 5) + (x >> 5)) << 7;
+    let inner = ((z & 3) << 5) | (((y >> 1) & 3) << 3) | (x & 7);
+    let oib = (outer | inner) << bpb_log2;
+    let bank = ((y >> 3) ^ (z >> 2)) & 1;
+    let pipe = ((x >> 3) & 3) ^ ((((y >> 3) ^ (z >> 2)) & 1) << 1);
+    ((y & 1) << 4)
+        | (pipe << 6)
+        | (bank << 11)
+        | (oib & 0xF)
+        | (((oib >> 4) & 1) << 5)
+        | (((oib >> 5) & 7) << 8)
+        | ((oib >> 8) << 12)
+}
+
+/// Converts IEEE `f32` to Xenos 20e4 unsigned 24-bit depth float (`k_24_8_FLOAT`, range `[0, 2)`).
+pub fn f32_to_f24(v: f32) -> u32 {
+    if v.is_nan() || v <= 0.0 {
+        return 0;
+    }
+    if v >= f24_to_f32(0xFF_FFFF) {
+        return 0xFF_FFFF;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let man = bits & 0x7F_FFFF;
+    if exp <= 0 {
+        let shift = (1 - exp + 3) as u32;
+        if shift >= 25 {
+            return 0;
+        }
+        let sig = man | 0x80_0000;
+        let round = 1u32 << (shift - 1);
+        ((sig + round) >> shift).min(0xFF_FFFF)
+    } else {
+        (((exp as u32) << 20) + ((man + 4) >> 3)).min(0xFF_FFFF)
+    }
+}
+
+/// Converts Xenos 20e4 unsigned 24-bit depth float (`k_24_8_FLOAT`) to IEEE `f32`.
+pub fn f24_to_f32(v: u32) -> f32 {
+    let v = v & 0xFF_FFFF;
+    let e = v >> 20;
+    let m = v & 0xF_FFFF;
+    if e == 0 {
+        (m as f32) * 2f32.powi(-34)
+    } else {
+        f32::from_bits(((e + 112) << 23) | (m << 3))
+    }
+}
+
 /// The fields of a 6-dword texture fetch constant that the decoder needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextureFetch {
@@ -30,6 +91,8 @@ pub struct TextureFetch {
     pub pitch: u32,
     pub width: u32,
     pub height: u32,
+    /// Depth slices for 3D (`dimension == 2`), `6` for cube (`dimension == 3`), `1` for 1D/2D.
+    pub depth: u32,
     /// 0 = 1D, 1 = 2D, 2 = 3D, 3 = cube.
     pub dimension: u32,
     /// Four 3-bit selectors (0-3 = XYZW, 4 = 0, 5 = 1).
@@ -43,10 +106,15 @@ pub struct TextureFetch {
 impl TextureFetch {
     pub fn decode(d: [u32; 6]) -> Self {
         let dimension = (d[5] >> 9) & 3;
-        let (width, height) = match dimension {
-            0 => ((d[2] & 0xFF_FFFF) + 1, 1),
-            2 => ((d[2] & 0x7FF) + 1, ((d[2] >> 11) & 0x7FF) + 1),
-            _ => ((d[2] & 0x1FFF) + 1, ((d[2] >> 13) & 0x1FFF) + 1),
+        let (width, height, depth) = match dimension {
+            0 => ((d[2] & 0xFF_FFFF) + 1, 1, 1),
+            2 => (
+                (d[2] & 0x7FF) + 1,
+                ((d[2] >> 11) & 0x7FF) + 1,
+                ((d[2] >> 22) & 0x3FF) + 1,
+            ),
+            3 => ((d[2] & 0x1FFF) + 1, ((d[2] >> 13) & 0x1FFF) + 1, 6),
+            _ => ((d[2] & 0x1FFF) + 1, ((d[2] >> 13) & 0x1FFF) + 1, 1),
         };
         Self {
             format: d[1] & 0x3F,
@@ -56,10 +124,20 @@ impl TextureFetch {
             pitch: ((d[0] >> 22) & 0x1FF) << 5,
             width,
             height,
+            depth,
             dimension,
             swizzle: (d[3] >> 1) & 0xFFF,
             packed_mips: (d[5] >> 11) & 1 != 0,
             integer: d[3] & 1 != 0,
+        }
+    }
+
+    /// Number of 2D slices or cube faces stored in the base level.
+    pub fn layers(&self) -> u32 {
+        match self.dimension {
+            2 => self.depth.max(1),
+            3 => 6,
+            _ => 1,
         }
     }
 
@@ -85,7 +163,7 @@ impl TextureFetch {
         Some(match self.format {
             2 | 8 | 9 => (1, 0),
             3 | 4 | 5 | 10 | 15 | 24 | 30 => (1, 1),
-            6 | 7 | 14 | 16 | 17 | 25 | 31 | 36 => (1, 2),
+            6 | 7 | 14 | 16 | 17 | 22 | 23 | 25 | 31 | 36 => (1, 2),
             26 | 32 | 37 => (1, 3),
             38 => (1, 4),
             18 => (4, 3),
@@ -94,16 +172,44 @@ impl TextureFetch {
         })
     }
 
+    /// Byte stride between slices for cube maps (4 KiB aligned per face) and linear 3D volumes.
+    pub fn slice_stride(&self) -> Option<usize> {
+        let (bw, bpb_log2) = self.block()?;
+        let rows = (self.height.div_ceil(bw) + self.base_offset(bw).1).next_multiple_of(32);
+        let pitch = self.pitch.max(self.width).div_ceil(bw);
+        let raw = if self.tiled {
+            ((pitch.next_multiple_of(32) * rows) << bpb_log2) as usize
+        } else {
+            ((pitch << bpb_log2).next_multiple_of(256) * rows) as usize
+        };
+        Some(if self.dimension == 3 {
+            raw.next_multiple_of(4096)
+        } else {
+            raw
+        })
+    }
+
     /// Bytes of guest memory the base level spans, from `base`.
     pub fn guest_extent(&self) -> Option<usize> {
         let (bw, bpb_log2) = self.block()?;
         let rows = self.height.div_ceil(bw) + self.base_offset(bw).1;
         let pitch = self.pitch.max(self.width).div_ceil(bw);
-        Some(if self.tiled {
-            ((pitch.next_multiple_of(32) * rows.next_multiple_of(32)) << bpb_log2) as usize
-        } else {
-            ((pitch << bpb_log2).next_multiple_of(256) * rows) as usize
-        })
+        match self.dimension {
+            2 => Some(if self.tiled {
+                ((pitch.next_multiple_of(32)
+                    * rows.next_multiple_of(32)
+                    * self.layers().next_multiple_of(4))
+                    << bpb_log2) as usize
+            } else {
+                self.slice_stride()? * self.layers() as usize
+            }),
+            3 => Some(self.slice_stride()? * 6),
+            _ => Some(if self.tiled {
+                ((pitch.next_multiple_of(32) * rows.next_multiple_of(32)) << bpb_log2) as usize
+            } else {
+                ((pitch << bpb_log2).next_multiple_of(256) * rows) as usize
+            }),
+        }
     }
 }
 
@@ -122,11 +228,11 @@ pub fn read_rgba8(mem: &xenrust_cpu::GuestMemory, t: &TextureFetch) -> Option<Ve
 // shortcut: base level only, signed and gamma formats read as unsigned; upgrade when a texture
 // shows wrong.
 pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
-    let (w, h) = (t.width as usize, t.height as usize);
-    let mut out = vec![0u8; w * h * 4];
+    let (w, h, layers) = (t.width as usize, t.height as usize, t.layers() as usize);
+    let mut out = vec![0u8; w * h * layers * 4];
     if t.block()? == (1, 0) {
         // One byte per texel (e.g. 1280x720 Y and 640x360 U/V video planes):
-        // in both linear and `tiled_2d` (bpb_log2 = 0), every 8 horizontally aligned pixels
+        // in linear, `tiled_2d`, and `tiled_3d` (bpb_log2 = 0), every 8 horizontally aligned pixels
         // `(x8..x8+8, y)` are 8 contiguous bytes in guest RAM, so compute the address once per 8 px.
         let lut: [[u8; 4]; 256] =
             std::array::from_fn(|v| swizzle(texel(t.format, &[v as u8]), t.swizzle, 0, 255));
@@ -134,35 +240,48 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
         let pitch_aligned = pitch.next_multiple_of(32);
         let row_bytes = (pitch as usize).next_multiple_of(256);
         let (ox, oy) = t.base_offset(1);
+        let height_aligned = (t.height + oy).next_multiple_of(32);
+        let slice_stride = t.slice_stride().unwrap_or(0);
         debug_assert!(ox.is_multiple_of(8));
-        for y in 0..h {
-            let gy = y as u32 + oy;
-            let row_out = &mut out[y * w * 4..(y + 1) * w * 4];
-            let mut x = 0usize;
-            while x < w {
-                let gx = x as u32 + ox;
-                let off = if t.tiled {
-                    tiled_2d(gx, gy, pitch_aligned, 0) as usize
-                } else {
-                    gy as usize * row_bytes + gx as usize
-                };
-                let count = (w - x).min(8);
-                if let Some(src) = data.get(off..off + count) {
-                    let dst = &mut row_out[x * 4..(x + count) * 4];
-                    for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                        *px = lut[usize::from(b)];
+        for z in 0..layers {
+            let slice_out = &mut out[z * h * w * 4..(z + 1) * h * w * 4];
+            let face_base = if t.dimension >= 2 {
+                z * slice_stride
+            } else {
+                0
+            };
+            for y in 0..h {
+                let gy = y as u32 + oy;
+                let row_out = &mut slice_out[y * w * 4..(y + 1) * w * 4];
+                let mut x = 0usize;
+                while x < w {
+                    let gx = x as u32 + ox;
+                    let off = match (t.dimension, t.tiled) {
+                        (2, true) => {
+                            tiled_3d(gx, gy, z as u32, pitch_aligned, height_aligned, 0) as usize
+                        }
+                        (_, true) => face_base + tiled_2d(gx, gy, pitch_aligned, 0) as usize,
+                        (_, false) => face_base + gy as usize * row_bytes + gx as usize,
+                    };
+                    let count = (w - x).min(8);
+                    if let Some(src) = data.get(off..off + count) {
+                        let dst = &mut row_out[x * 4..(x + count) * 4];
+                        for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                            *px = lut[usize::from(b)];
+                        }
                     }
+                    x += 8;
                 }
-                x += 8;
             }
         }
         return Some(out);
     }
-    let bw = for_each_block(data, t, |bx, by, block| {
+    let bw = for_each_block(data, t, |bx, by, z, block| {
+        let slice = z * h * w;
         // Uncompressed formats skip the 16-texel block: most of the time on video frames.
         if bx.1 == 1 {
             if bx.0 < w && by < h {
-                let o = (by * w + bx.0) * 4;
+                let o = (slice + by * w + bx.0) * 4;
                 out[o..o + 4].copy_from_slice(&swizzle(texel(t.format, block), t.swizzle, 0, 255));
             }
             return;
@@ -171,7 +290,7 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
         for (i, c) in texels.iter().enumerate().take(bx.1 * bx.1) {
             let (x, y) = (bx.0 + i % bx.1, by + i / bx.1);
             if x < w && y < h {
-                let o = (y * w + x) * 4;
+                let o = (slice + y * w + x) * 4;
                 out[o..o + 4].copy_from_slice(&swizzle(*c, t.swizzle, 0, 255));
             }
         }
@@ -182,54 +301,92 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
 /// k_16 at full precision as RGBA32 floats (little-endian): the value itself for an integer
 /// fetch, else value / 65535, where `to_rgba8` keeps only the high byte. JD2015's Kinect
 /// silhouette samples k_16 as integers and reads the player index from the low 3 bits.
-// shortcut: k_16 only; other 16-bit formats still go through RGBA8 until one shows wrong.
 pub fn k16_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     if t.format != 24 {
         return None;
     }
     let scale = if t.integer { 1.0 } else { 1.0 / 65535.0 };
-    let w = t.width as usize;
-    let mut out = vec![0u8; w * t.height as usize * 16];
-    for_each_block(data, t, |(x, _), y, b| {
+    let (w, h, layers) = (t.width as usize, t.height as usize, t.layers() as usize);
+    let mut out = vec![0u8; w * h * layers * 16];
+    for_each_block(data, t, |(x, _), y, z, b| {
         let v = f32::from(u16::from_le_bytes([b[0], b[1]])) * scale;
         let px = swizzle([v; 4], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
-        out[(y * w + x) * 16..][..16].copy_from_slice(px.as_flattened());
+        out[((z * h + y) * w + x) * 16..][..16].copy_from_slice(px.as_flattened());
     })?;
     Some(out)
 }
 
-/// Calls `f((x, block width), y, little-endian bytes)` for each block of the base level of `t`
+/// `k_24_8` (format 22) and `k_24_8_FLOAT` (format 23) at full 24-bit depth precision as
+/// RGBA32 floats (little-endian), keeping depth in X and normalized stencil in Y before swizzle.
+pub fn d24_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
+    if !matches!(t.format, 22 | 23) {
+        return None;
+    }
+    let (w, h, layers) = (t.width as usize, t.height as usize, t.layers() as usize);
+    let mut out = vec![0u8; w * h * layers * 16];
+    for_each_block(data, t, |(x, _), y, z, b| {
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let d = if t.format == 22 {
+            (v >> 8) as f32 / 16_777_215.0
+        } else {
+            f24_to_f32(v >> 8)
+        };
+        let s = f32::from(b[0]) / 255.0;
+        let px = swizzle([d, s, d, d], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
+        out[((z * h + y) * w + x) * 16..][..16].copy_from_slice(px.as_flattened());
+    })?;
+    Some(out)
+}
+
+/// Calls `f((x, block width), y, z, little-endian bytes)` for each block of the base level of `t`
 /// inside `data`; `None` for formats without a known block size.
 fn for_each_block(
     data: &[u8],
     t: &TextureFetch,
-    mut f: impl FnMut((usize, usize), usize, &[u8]),
+    mut f: impl FnMut((usize, usize), usize, usize, &[u8]),
 ) -> Option<()> {
     let (bw, bpb_log2) = t.block()?;
     let bpb = 1usize << bpb_log2;
     let pitch = t.pitch.max(t.width).div_ceil(bw);
+    let pitch_aligned = pitch.next_multiple_of(32);
     let row_bytes = ((pitch as usize) << bpb_log2).next_multiple_of(256);
     let mut block = [0u8; 16];
     let (ox, oy) = t.base_offset(bw);
-    for by in 0..t.height.div_ceil(bw) {
-        for bx in 0..t.width.div_ceil(bw) {
-            let (gx, gy) = (bx + ox, by + oy);
-            let off = if t.tiled {
-                tiled_2d(gx, gy, pitch.next_multiple_of(32), bpb_log2) as usize
-            } else {
-                gy as usize * row_bytes + ((gx as usize) << bpb_log2)
-            };
-            let Some(src) = data.get(off..off + bpb) else {
-                continue;
-            };
-            let bytes = if t.endian == 0 {
-                src
-            } else {
-                block[..bpb].copy_from_slice(src);
-                swap_endian(&mut block[..bpb], t.endian);
-                &block[..bpb]
-            };
-            f(((bx * bw) as usize, bw as usize), (by * bw) as usize, bytes);
+    let height_aligned = (t.height.div_ceil(bw) + oy).next_multiple_of(32);
+    let slice_stride = t.slice_stride().unwrap_or(0);
+    for z in 0..t.layers() {
+        let face_base = if t.dimension >= 2 {
+            z as usize * slice_stride
+        } else {
+            0
+        };
+        for by in 0..t.height.div_ceil(bw) {
+            for bx in 0..t.width.div_ceil(bw) {
+                let (gx, gy) = (bx + ox, by + oy);
+                let off = match (t.dimension, t.tiled) {
+                    (2, true) => {
+                        tiled_3d(gx, gy, z, pitch_aligned, height_aligned, bpb_log2) as usize
+                    }
+                    (_, true) => face_base + tiled_2d(gx, gy, pitch_aligned, bpb_log2) as usize,
+                    (_, false) => face_base + gy as usize * row_bytes + ((gx as usize) << bpb_log2),
+                };
+                let Some(src) = data.get(off..off + bpb) else {
+                    continue;
+                };
+                let bytes = if t.endian == 0 {
+                    src
+                } else {
+                    block[..bpb].copy_from_slice(src);
+                    swap_endian(&mut block[..bpb], t.endian);
+                    &block[..bpb]
+                };
+                f(
+                    ((bx * bw) as usize, bw as usize),
+                    (by * bw) as usize,
+                    z as usize,
+                    bytes,
+                );
+            }
         }
     }
     Some(())
@@ -329,6 +486,16 @@ fn texel(format: u32, b: &[u8]) -> [u8; 4] {
             let y = expand((v >> bits[0]) & ((1 << bits[1]) - 1), bits[1]);
             let z = expand(v >> (bits[0] + bits[1]), bits[2]);
             [x, y, z, z]
+        }
+        22 => {
+            let v = u32_at(0);
+            let d = unit((v >> 8) as f32 / 16_777_215.0);
+            [d, b[0], d, d]
+        }
+        23 => {
+            let v = u32_at(0);
+            let d = unit(f24_to_f32(v >> 8));
+            [d, b[0], d, d]
         }
         24 => [b[1]; 4],
         25 => [b[1], b[3], b[3], b[3]],
@@ -498,6 +665,7 @@ mod tests {
                 pitch: 1280,
                 width: 1280,
                 height: 720,
+                depth: 1,
                 dimension: 1,
                 swizzle: 2 | (1 << 3) | (5 << 9),
                 packed_mips: false,
@@ -550,6 +718,7 @@ mod tests {
             pitch: w,
             width: w,
             height: h,
+            depth: 1,
             dimension: 1,
             // D3D A8R8G8B8: X = B, Y = G, Z = R, W = A after the 8in32 swap.
             swizzle: 2 | (1 << 3) | (3 << 9),
@@ -699,7 +868,7 @@ mod tests {
             let data: Vec<u8> = (0..ext).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
             let fast = to_rgba8(&data, &t).expect("fast k8");
             let mut slow = vec![0u8; (w * h * 4) as usize];
-            for_each_block(&data, &t, |(x, _), y, b| {
+            for_each_block(&data, &t, |(x, _), y, _z, b| {
                 if x < w as usize && y < h as usize {
                     slow[(y * w as usize + x) * 4..][..4].copy_from_slice(&swizzle(
                         super::texel(t.format, b),
@@ -714,6 +883,228 @@ mod tests {
                 fast, slow,
                 "mismatch for tiled={tiled} packed={packed} {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn tiled_3d_is_a_permutation_of_volume_blocks_for_all_block_sizes() {
+        for bpb_log2 in 0..=4u32 {
+            let bpb = 1usize << bpb_log2;
+            let (w, h, d) = (32u32, 32u32, 8u32);
+            let total = (w * h * d) as usize;
+            let mut seen = vec![false; total];
+            for z in 0..d {
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = tiled_3d(x, y, z, w, h, bpb_log2) as usize;
+                        assert_eq!(off % bpb, 0, "bpb_log2={bpb_log2} ({x},{y},{z})");
+                        let idx = off / bpb;
+                        assert!(idx < total, "bpb_log2={bpb_log2} ({x},{y},{z}) oob {idx}");
+                        assert!(!seen[idx], "bpb_log2={bpb_log2} ({x},{y},{z}) reuses {off}");
+                        seen[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_constant_decodes_3d_depth_and_cube_faces() {
+        let d3 = [
+            1 << 31 | (1 << 22),
+            6 | (2 << 6) | 0x0010_0000,
+            15 | (7 << 11) | (5 << 22),
+            0,
+            0,
+            2 << 9,
+        ];
+        let t3 = TextureFetch::decode(d3);
+        assert_eq!((t3.dimension, t3.width, t3.height, t3.depth), (2, 16, 8, 6));
+        assert_eq!(t3.layers(), 6);
+
+        let dc = [
+            1 << 31 | (2 << 22),
+            6 | (2 << 6) | 0x0020_0000,
+            63 | (63 << 13) | (5 << 26),
+            0,
+            0,
+            3 << 9,
+        ];
+        let tc = TextureFetch::decode(dc);
+        assert_eq!(
+            (tc.dimension, tc.width, tc.height, tc.depth),
+            (3, 64, 64, 6)
+        );
+        assert_eq!(tc.layers(), 6);
+    }
+
+    #[test]
+    fn tiled_and_linear_3d_textures_decode_all_slices() {
+        // 8x6x5 crosses two 4-slice Z macro-tile groups.
+        let (w, h, d) = (8u32, 6u32, 5u32);
+        for tiled in [true, false] {
+            let t = TextureFetch {
+                format: 6,
+                endian: 2,
+                tiled,
+                pitch: 32,
+                width: w,
+                height: h,
+                depth: d,
+                dimension: 2,
+                swizzle: 2 | (1 << 3) | (3 << 9),
+                ..TextureFetch::default()
+            };
+            let ext = t.guest_extent().expect("3d extent");
+            let mut data = vec![0u8; ext];
+            let slice_stride = t.slice_stride().unwrap();
+            for z in 0..d {
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = if tiled {
+                            tiled_3d(x, y, z, 32, 32, 2) as usize
+                        } else {
+                            z as usize * slice_stride + y as usize * 256 + x as usize * 4
+                        };
+                        let v = 0xFF00_0000 | ((z * 40) << 16) | ((y * 30) << 8) | (x * 25);
+                        data[off..off + 4].copy_from_slice(&v.to_be_bytes());
+                    }
+                }
+            }
+            let rgba = to_rgba8(&data, &t).expect("3d decodes");
+            assert_eq!(rgba.len(), (w * h * d * 4) as usize);
+            for z in 0..d {
+                for (x, y) in [(0, 0), (7, 5), (3, 2)] {
+                    let i = (((z * h + y) * w + x) * 4) as usize;
+                    assert_eq!(
+                        rgba[i..i + 4],
+                        [(z * 40) as u8, (y * 30) as u8, (x * 25) as u8, 255],
+                        "tiled={tiled} ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+
+        // Also exercise the 1-byte k_8 8-pixel chunked fast path in 3D tiled mode.
+        let t8 = TextureFetch {
+            format: 2,
+            endian: 0,
+            tiled: true,
+            pitch: 32,
+            width: 12,
+            height: 6,
+            depth: 5,
+            dimension: 2,
+            swizzle: 5 << 9,
+            ..TextureFetch::default()
+        };
+        let mut data8 = vec![0u8; t8.guest_extent().unwrap()];
+        for z in 0..5u32 {
+            for y in 0..6u32 {
+                for x in 0..12u32 {
+                    data8[tiled_3d(x, y, z, 32, 32, 0) as usize] = (z * 37 + y * 13 + x) as u8;
+                }
+            }
+        }
+        let rgba8 = to_rgba8(&data8, &t8).expect("3d k_8 decodes");
+        for (x, y, z) in [(0, 0, 0), (11, 5, 4), (7, 3, 2)] {
+            let v = (z * 37 + y * 13 + x) as u8;
+            let i = (((z * 6 + y) * 12 + x) * 4) as usize;
+            assert_eq!(rgba8[i..i + 4], [v, v, v, 255]);
+        }
+    }
+
+    #[test]
+    fn tiled_and_linear_cube_textures_decode_all_six_faces() {
+        let face_colors: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        for tiled in [true, false] {
+            let (w, h) = (16u32, 16u32);
+            let t = TextureFetch {
+                format: 6,
+                endian: 2,
+                tiled,
+                pitch: 32,
+                width: w,
+                height: h,
+                depth: 6,
+                dimension: 3,
+                swizzle: 2 | (1 << 3) | (3 << 9),
+                ..TextureFetch::default()
+            };
+            let stride = t.slice_stride().expect("cube stride");
+            assert_eq!(stride % 4096, 0, "cube face stride is 4 KiB aligned");
+            let mut data = vec![0u8; t.guest_extent().expect("cube extent")];
+            for (face, c) in face_colors.iter().enumerate() {
+                let argb = u32::from_be_bytes([c[3], c[0], c[1], c[2]]);
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = face * stride
+                            + if tiled {
+                                tiled_2d(x, y, 32, 2) as usize
+                            } else {
+                                y as usize * 256 + x as usize * 4
+                            };
+                        data[off..off + 4].copy_from_slice(&argb.to_be_bytes());
+                    }
+                }
+            }
+            let rgba = to_rgba8(&data, &t).expect("cube decodes");
+            assert_eq!(rgba.len(), (6 * w * h * 4) as usize);
+            for (face, want) in face_colors.iter().enumerate() {
+                let i = ((face * h as usize + 9) * w as usize + 5) * 4;
+                assert_eq!(&rgba[i..i + 4], want, "tiled={tiled} face={face}");
+            }
+        }
+    }
+
+    #[test]
+    fn f24_roundtrips_and_d24_depth_formats_decode() {
+        assert_eq!(f32_to_f24(0.0), 0x00_0000);
+        assert_eq!(f32_to_f24(-1.0), 0x00_0000);
+        assert_eq!(f32_to_f24(1.0), 0xF0_0000);
+        assert_eq!(f32_to_f24(0.5), 0xE0_0000);
+        assert_eq!(f32_to_f24(0.75), 0xE8_0000);
+        assert_eq!(f32_to_f24(2.5), 0xFF_FFFF);
+        // Check exact bit-level round-trip across denormals, exponent edges, and normals.
+        for v in [
+            0x00_0000, 0x00_0001, 0x00_00FF, 0x0F_FFFF, 0x10_0000, 0x10_0001, 0x78_9ABC, 0xDF_FFFF,
+            0xE0_0000, 0xE8_0000, 0xEF_FFFF, 0xF0_0000, 0xF8_1234, 0xFF_FFFF,
+        ] {
+            let f = f24_to_f32(v);
+            assert_eq!(f32_to_f24(f), v, "f24 {v:#08x} -> {f}");
+        }
+
+        // Decode k_24_8 (format 22) and k_24_8_FLOAT (format 23) as RGBA8 and RGBA32F.
+        for (format, depth_bits) in [(22u32, 0x40_0000u32), (23, f32_to_f24(0.25))] {
+            let t = TextureFetch {
+                format,
+                endian: 2,
+                tiled: false,
+                pitch: 32,
+                width: 1,
+                height: 1,
+                depth: 1,
+                dimension: 1,
+                swizzle: (1 << 3) | (2 << 6) | (5 << 9),
+                ..TextureFetch::default()
+            };
+            let word = (depth_bits << 8) | 0x5A;
+            let mut data = vec![0u8; 256];
+            data[..4].copy_from_slice(&word.to_be_bytes());
+            let rgba8 = to_rgba8(&data, &t).expect("d24 rgba8");
+            assert_eq!(rgba8, [64, 0x5A, 64, 255], "format={format}");
+            let rgba32 = d24_to_rgba32f(&data, &t).expect("d24 rgba32f");
+            let r = f32::from_le_bytes(rgba32[0..4].try_into().unwrap());
+            let g = f32::from_le_bytes(rgba32[4..8].try_into().unwrap());
+            assert!((r - 0.25).abs() < 1e-5, "format={format} depth={r}");
+            assert!((g - (0x5A as f32 / 255.0)).abs() < 1e-5);
         }
     }
 }

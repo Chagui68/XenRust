@@ -526,3 +526,42 @@ planos `k_8`/s**, **51-60 swaps/s**) y, tras la autopausa del jugador falso, **2
 hilo principal (**7.5× menos**). `0x005A`: **30.9 M -> 8.5 M** (**-72%**). `texture decode`:
 **12.39 s -> 7.62 s** (**-38%**). 0 OOM de wgpu, 2 cortes de audio, **177/177 tests** del workspace
 en verde (+8 tests nuevos, incluidos 3 diferenciales contra el intérprete).
+
+## ADR-031: Texturas 3D y cube nativas, direcciones `cube_dir` en WGSL y resolves de profundidad (`k_24_8`/`k_24_8_FLOAT`)
+Status: accepted (2026-12-10)
+Context: Al cerrar el paso 6.3 de la GPU quedaban dos recortes en `crates/gpu`:
+1. Las fetches de texturas 3D (`dimension = 2`) y cubemaps (`dimension = 3`) devolvían un
+   placeholder blanco (`1×1`) y `tfetchCube` pasaba directamente las coordenadas `(s+1, t+1, face)`
+   que producen `cube` + `rcp` + `mad 1.5` en Xenos a `texture_cube<f32>` sin convertirlas a vector
+   de dirección 3D.
+2. Los resolves de profundidad (`RB_COPY_CONTROL` `src = 4`) se saltaban (`depth resolve`), y los
+   formatos `k_24_8` (22) y `k_24_8_FLOAT` (23) no se decodificaban al volver a muestrearse como
+   texturas. Además, WebGPU prohíbe `copy_texture_to_buffer` sobre el aspecto `DepthOnly` de
+   `Depth24PlusStencil8`.
+Decision:
+1. En `crates/gpu/src/texture.rs`: añadir `depth` a `TextureFetch` (`10` bits en `d[2]>>22` para 3D,
+   `6` caras para cube), implementar `tiled_3d` (macro-tiles de `32×16×4` bloques con alineación de
+   altura a 32 bloques y permutación hardware de `bank`/`pipe`), paso entre caras de cubemap alineado
+   a 4 KiB (`slice_stride`), `f32_to_f24`/`f24_to_f32` (formato flotante 20e4 `[0, 2)` de Xenos), y
+   decodificación multi-capa en `to_rgba8` (incluida la ruta rápida `k_8` de 8 píxeles),
+   `k16_to_rgba32f` y el nuevo `d24_to_rgba32f` (precisión completa de 24 bits cuando el adaptador
+   soporta `FLOAT32_FILTERABLE`).
+2. En `crates/gpu/src/translate.rs`: añadir `cube_dir(vec3)` en el preludio WGSL para invertir
+   `cube` + `mad 1.5` en las 6 caras (`+X,-X,+Y,-Y,+Z,-Z`) y soportar `unnormalized`/`offset` en
+   fetches 3D.
+3. En `crates/gpu/src/xenos.rs`: subir y reutilizar en sitio texturas `D3` y `Cube`
+   (`make_texture_dim`), añadir `TEXTURE_BINDING` a las superficies de profundidad
+   `Depth24PlusStencil8`, y resolver `src = 4` mediante una pasada ligera `DEPTH_EXTRACT_WGSL` que
+   lee los aspectos `DepthOnly` (`texture_depth_2d`) y `StencilOnly` (`texture_2d<u32>`) hacia un
+   target `Rg32Uint` portátil (sin extensiones opcionales), remuestrea MSAA si `sx*sy > 1` y escribe
+   `k_24_8` (22), `k_24_8_FLOAT` (23), `k_32_FLOAT` (36) o alias `k_8_8_8_8` (6) en la memoria
+   invitada con tiling antes de ejecutar `RB_DEPTH_CLEAR`.
+4. En `crates/gpu/src/renderer.rs`: serializar `WgpuBackend::new_headless()` con un `Mutex` estático
+   para evitar bloqueos del driver DXGI/Vulkan cuando los 16+ tests de `wgpu` inicializan en
+   paralelo.
+Consequences: Los 9 tests nuevos (permutación `tiled_3d`, decodificación 3D/cube y `f24`, validación
+WGSL de `tfetch3D`/`tfetchCube`, y 3 pruebas reales en `wgpu` cubriendo volumen 3D, las 6 caras de
+cubemap y el ciclo completo render-profundidad -> resolve `k_24_8`/`k_24_8_FLOAT` -> muestreo ->
+clear) pasan en verde; el workspace alcanza **186/186 tests** con `fmt` y `clippy -D warnings`
+limpios. Quedan sin implementar únicamente los niveles mip no-base (los shaders y texturas de JD2015
+usan nivel base / cola empaquetada).

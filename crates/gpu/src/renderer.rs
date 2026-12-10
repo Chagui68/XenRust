@@ -46,6 +46,10 @@ pub struct WgpuBackend {
 impl WgpuBackend {
     /// Initializes a headless or window-capable `wgpu` device preferring the discrete GPU.
     pub fn new_headless() -> Result<Self, GpuError> {
+        // Serialize DXGI/Vulkan instance & device creation so parallel GPU tests do not stall
+        // inside Windows driver initialization.
+        static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
             power_preference: PowerPreference::HighPerformance,

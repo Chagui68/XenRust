@@ -250,3 +250,11 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   seguidos** (151-175 s) clavados en **25 fps** (**66-81 planos `k_8`/s**, **51-61 swaps/s**), sin
   caídas ni OOMs; **177/177 tests** en verde. Siguiente paso: texturas 3D/cube y resolves de
   profundidad en `crates/gpu`.
+- 2026-12-10: texturas 3D/cube y resolves de profundidad completos en `crates/gpu` (ADR-031).
+  Implementados `tiled_3d` (`32x16x4`), caras de cubemap alineadas a 4 KiB, `cube_dir` en WGSL,
+  subida y reutilización en sitio de `D3`/`Cube`, formatos `k_24_8`/`k_24_8_FLOAT` (`f24` 20e4 con
+  `d24_to_rgba32f`), y resolves `src=4` mediante extracción `Rg32Uint` de `DepthOnly`+`StencilOnly`
+  antes del `RB_DEPTH_CLEAR`. Serializada la creación headless de `wgpu` para tests paralelos.
+  **186/186 tests** (+9 nuevos en `xenrust-gpu`), `fmt` y `clippy -D warnings` limpios. Siguiente
+  paso: recompilar `generated/jd2015.obj`, enlazar `generated/jd2015_native.exe` y correr prueba
+  final en vivo de "Happy" (175 s).
