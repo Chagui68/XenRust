@@ -231,3 +231,9 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   "Step in!". Video: en partida el juego sube muchos menos de 25 cuadros de video por segundo;
   la causa (decodificador o reloj) sigue abierta y se mide en la PC del usuario (ver
   "Necesita al usuario").
+- 2026-12-09: video de la canción (ADR-029). Las texturas que cambian se reescriben en su lugar:
+  la partida larga pasa de 5 "Out of Memory" de wgpu a 0. Los planos k_8 se decodifican con tabla
+  (13.8 a 4.1 ms por plano Y de 1280x720). Muestreo de CPU en la carga de la canción: 3 hilos del
+  juego al ~80% en el decodificador Bink VMX (`0x82AB2A28`, `0x82AB2ED8`, `0x82AB31E0`,
+  `0x82AB34D8`). Sigue abierto: el código nativo de esas funciones no llega a 30 cuadros/s.
+  Siguiente paso: perfilar lo que Cranelift genera para ellas. `--window` ignora `--timeout-secs`.

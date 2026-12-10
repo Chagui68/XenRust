@@ -124,7 +124,27 @@ pub fn read_rgba8(mem: &xenrust_cpu::GuestMemory, t: &TextureFetch) -> Option<Ve
 pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     let (w, h) = (t.width as usize, t.height as usize);
     let mut out = vec![0u8; w * h * 4];
+    if t.block()? == (1, 0) {
+        // One byte per texel (the video planes): a table instead of decoding every texel.
+        let lut: Vec<[u8; 4]> = (0..=255u8)
+            .map(|v| swizzle(texel(t.format, &[v]), t.swizzle, 0, 255))
+            .collect();
+        for_each_block(data, t, |(x, _), y, b| {
+            if x < w && y < h {
+                out[(y * w + x) * 4..][..4].copy_from_slice(&lut[usize::from(b[0])]);
+            }
+        });
+        return Some(out);
+    }
     let bw = for_each_block(data, t, |bx, by, block| {
+        // Uncompressed formats skip the 16-texel block: most of the time on video frames.
+        if bx.1 == 1 {
+            if bx.0 < w && by < h {
+                let o = (by * w + bx.0) * 4;
+                out[o..o + 4].copy_from_slice(&swizzle(texel(t.format, block), t.swizzle, 0, 255));
+            }
+            return;
+        }
         let texels = decode_block(t.format, block);
         for (i, c) in texels.iter().enumerate().take(bx.1 * bx.1) {
             let (x, y) = (bx.0 + i % bx.1, by + i / bx.1);
@@ -180,13 +200,14 @@ fn for_each_block(
             let Some(src) = data.get(off..off + bpb) else {
                 continue;
             };
-            block[..bpb].copy_from_slice(src);
-            swap_endian(&mut block[..bpb], t.endian);
-            f(
-                ((bx * bw) as usize, bw as usize),
-                (by * bw) as usize,
-                &block[..bpb],
-            );
+            let bytes = if t.endian == 0 {
+                src
+            } else {
+                block[..bpb].copy_from_slice(src);
+                swap_endian(&mut block[..bpb], t.endian);
+                &block[..bpb]
+            };
+            f(((bx * bw) as usize, bw as usize), (by * bw) as usize, bytes);
         }
     }
     Some(())
@@ -230,15 +251,14 @@ fn unit(f: f32) -> u8 {
     (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Texels of one block as `[x, y, z, w]`; single texels unless the format is compressed.
+/// One texel of an uncompressed format as `[x, y, z, w]`.
 /// Missing components repeat the last one, like Xenos does before the swizzle.
-/// Texels of one block, row by row; formats with 1x1 blocks fill only the first.
-fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
+fn texel(format: u32, b: &[u8]) -> [u8; 4] {
     let u16_at = |i: usize| u32::from(u16::from_le_bytes([b[i], b[i + 1]]));
     let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let half = |i: usize| unit(half_to_f32(u16_at(i) as u16));
     let float = |i: usize| unit(f32::from_bits(u32_at(i)));
-    let px = match format {
+    match format {
         2 | 8 | 9 => [b[0]; 4],
         3 => {
             let v = u16_at(0);
@@ -297,13 +317,20 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
         36 => [float(0); 4],
         37 => [float(0), float(4), float(4), float(4)],
         38 => [float(0), float(4), float(8), float(12)],
-        18 => return bc1(&b[0..8], true),
+        _ => [0; 4],
+    }
+}
+
+/// Texels of one block, row by row; formats with 1x1 blocks fill only the first.
+fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
+    match format {
+        18 => bc1(&b[0..8], true),
         19 => {
             let mut px = bc1(&b[8..16], false);
             for (i, p) in px.iter_mut().enumerate() {
                 p[3] = expand(u32::from(b[i / 2] >> (4 * (i % 2))) & 15, 4);
             }
-            return px;
+            px
         }
         20 => {
             let mut px = bc1(&b[8..16], false);
@@ -311,13 +338,14 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
             for (p, a) in px.iter_mut().zip(a) {
                 p[3] = a;
             }
-            return px;
+            px
         }
-        _ => [0; 4],
-    };
-    let mut out = [[0; 4]; 16];
-    out[0] = px;
-    out
+        _ => {
+            let mut out = [[0; 4]; 16];
+            out[0] = texel(format, b);
+            out
+        }
+    }
 }
 
 fn rgb565(v: u16) -> [u32; 3] {
@@ -471,6 +499,24 @@ mod tests {
         d[3] &= !1;
         let want = [px(20001.0 / 65535.0), px(0.0)].concat();
         assert_eq!(k16_to_rgba32f(&row, &TextureFetch::decode(d)), Some(want));
+    }
+
+    #[test]
+    fn tiled_k8_video_planes_decode_through_the_byte_table() {
+        // Video planes are tiled k_8; swizzle xyz from x, w = 1.
+        let t = TextureFetch {
+            format: 2,
+            endian: 0,
+            swizzle: 5 << 9,
+            ..argb_fetch(true, 32, 32)
+        };
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 7) as u8).collect();
+        let rgba = to_rgba8(&data, &t).expect("k_8 decodes");
+        for (x, y) in [(0, 0), (5, 3), (31, 31), (17, 9)] {
+            let v = data[tiled_2d(x, y, 32, 0) as usize];
+            let o = ((y * 32 + x) * 4) as usize;
+            assert_eq!(rgba[o..o + 4], [v, v, v, 255], "({x}, {y})");
+        }
     }
 
     fn argb_fetch(tiled: bool, w: u32, h: u32) -> TextureFetch {

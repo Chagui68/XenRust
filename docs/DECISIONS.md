@@ -450,3 +450,22 @@ Consequences: el recuadro Kinect muestra la silueta y sigue la mano, y "Step in!
 jugador en su carril. Convertir una textura de 320x240 cuesta ~0.5 ms. NuiImageStreamReleaseFrame
 no se engancha: el original devuelve error sin efecto. Un adaptador sin `FLOAT32_FILTERABLE`
 sigue sin silueta.
+
+## ADR-029: Texturas reescritas en su lugar y planos de video decodificados con tabla
+Status: accepted (2026-12-09)
+Context: En partidas largas wgpu daba "Out of Memory" (3 a 5 veces por canción) y luego texturas y
+bind groups inválidos. Cada cambio de contenido de una textura (planos Bink, profundidad Kinect)
+creaba una textura nueva; la caché de bind groups solo se vacía pasadas 4,096 entradas y cada una
+mantiene viva su textura: miles de planos de 1280x720 quedaban en la VRAM. Además, decodificar un
+plano Y k_8 de 1280x720 costaba 13.8 ms en la CPU.
+Decision: Si la textura en caché de la misma fetch tiene el mismo tamaño y formato, se reescribe en
+su lugar con `queue.write_texture`; así los bind groups siguen apuntando a ella. Antes se envía el
+encoder pendiente, porque la escritura de la cola llega antes que los draws aún no enviados, que
+muestrean los texels viejos. Es seguro dentro de `draw`: las texturas se resuelven antes de que el
+draw ponga nada en las arenas. Los formatos de un byte por texel se decodifican con una tabla de
+256 colores ya con swizzle, y endian 0 no copia el bloque. Se descartó borrar los bind groups que
+nombran la textura vieja: sigue creando una textura por cuadro de video.
+Consequences: La misma partida larga pasa de 5 "Out of Memory" a 0. Plano Y de 1280x720: 13.8 ms a
+4.1 ms (tiled) y 2.5 ms (lineal). Un envío extra del encoder por textura que cambia (2-3 por cuadro
+de video). El video sigue lento: el decodificador Bink del juego corre en código invitado en 3 hilos
+y no llega a 30 cuadros/s.

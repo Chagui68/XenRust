@@ -1655,7 +1655,20 @@ impl XenosRenderer {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
-        let tex = make_texture(&self.device, t.width, t.height, format, usage);
+        // Same size and format: rewrite the texture in place, so bind groups keep pointing at it and
+        // a new one per video frame does not pile up in GPU memory.
+        let reuse = self.textures.get(&f).map(|c| c.target.clone()).filter(|d| {
+            (d.tex.width(), d.tex.height(), d.tex.format()) == (t.width, t.height, format)
+                && d.tex.usage().contains(wgpu::TextureUsages::COPY_DST)
+        });
+        let tex = match reuse {
+            Some(d) => {
+                // The queue write lands before unsubmitted draws, which sample the old texels.
+                self.submit_encoder();
+                d
+            }
+            None => make_texture(&self.device, t.width, t.height, format, usage),
+        };
         self.queue.write_texture(
             tex.tex.as_image_copy(),
             &rgba,
@@ -2854,6 +2867,33 @@ mod tests {
     }
 
     const IDENTITY: u32 = swz(0, 1, 2, 3);
+
+    #[test]
+    fn a_texture_whose_bytes_change_is_rewritten_in_place() {
+        // Video planes change every frame. A new GPU texture per change stayed alive in cached
+        // bind groups until the GPU ran out of memory in long songs.
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let tex = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+        let f = fetch_8888(
+            GuestMemory::virtual_to_physical(tex),
+            32,
+            32,
+            32,
+            0,
+            IDENTITY,
+        );
+        mem.write_be_u32(tex, 0x1122_3344);
+        let before = gpu.texels(&mem, f).expect("decoded")[..4].to_vec();
+        let id = gpu.textures[&f].target.id;
+        mem.write_be_u32(tex, 0x5566_7788);
+        let _ = gpu.take_frame(0); // a new frame: textures are hashed again
+        let after = gpu.texels(&mem, f).expect("decoded")[..4].to_vec();
+        assert_ne!(before, after, "the new bytes are sampled");
+        assert_eq!(gpu.textures[&f].target.id, id, "in the same GPU texture");
+    }
 
     #[test]
     fn the_gpu_swizzle_of_an_8888_resolve_matches_the_memory_path() {
