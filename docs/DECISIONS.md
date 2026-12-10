@@ -504,28 +504,33 @@ Decision:
    evitar la clonación de `egraph` en ramas hermanas, más bloques MMIO marcados como fríos
    (`set_cold_block`).
 3. Promover GPRs a variables SSA de función completa (`declare_var`) en funciones multibloque con
-   baja densidad de llamadas (`2 <= bloques <= 700` y `insns >= call_sites * 40`), manteniendo los
-   registros de bucle de `0x82D03B08` y `0x82D05888` en registros x64 sin inflar funciones puente
-   llenas de `bl`.
+   baja densidad de llamadas (`2 <= bloques <= 700` y `(has_loop && insns >= call_sites * 10) ||
+   insns >= call_sites * 40`), manteniendo los registros de bucle de `0x82D03B08`, `0x82D05888`,
+   `0x82C3E400`, `0x82C489E8` y `0x82CFFC10` en registros x64 sin inflar funciones acíclicas llenas
+   de `bl`.
 4. En `crates/kernel/src/runtime.rs`, reemplazar la búsqueda binaria de `lookup_compiled` por una
    tabla directa O(1) indexada por `(guest_addr - base) >> 2` (con respaldo a búsqueda binaria para
    tablas dispersas y `AtomicBool` para evitar el mutex cuando no hay funciones dinámicas).
 5. En `crates/kernel/src/xboxkrnl.rs`, reemplazar `Sleep(0)` por `yield_sleep_zero()` (7 vueltas de
    16× `spin_loop()` por cada `yield_now()`, sin `thread::sleep`, cuya granularidad de ~1-2 ms en
-   Windows introducía 17 cortes de audio).
+   Windows introducía 17 cortes de audio). En `crates/runner/src/main.rs`, solicitar resolución de
+   temporizador de 1 ms en Windows (`timeBeginPeriod(1)` / `timeEndPeriod(1)` en RAII
+   `HighResTimerGuard`) para que `VdSwap`, XAudio y `KeDelayExecutionThread(1 ms)` no queden
+   sujetos al cuanto por defecto de 15.6 ms.
 6. En `crates/gpu/src/texture.rs`, decodificar `k_8` en bloques horizontales de 8 píxeles contiguos
-   con LUT en pila (`[[u8; 4]; 256]`), aprovechando que en `tiled_2d(..., bpb_log2=0)` los 3 bits
-   bajos de `x` son contiguos en memoria.
-Se descartó dormir 50 µs en `Sleep(0)` (empeoró el audio y frenó la sincronización de filas VP8) y
-se descartó activar GPR SSA sin filtro de densidad de llamadas (hacía crecer `jd2015.obj` de ~108 a
-177 MiB por guardar/recargar en cada `bl`).
-Consequences: En "Happy" (175 s, `XENRUST_FAKE_PLAYER=1`, `XENRUST_VIDEO_FPS=1`, `run_opt3.log`):
-video clavado en los **25 fps nativos** sin cortes durante **20 s seguidos** (126-145 s: **69-78
-planos `k_8`/s**, **51-60 swaps/s**) y, tras la autopausa del jugador falso, **25 s seguidos**
-(151-175 s: **66-81 planos `k_8`/s**, **52-61 swaps/s**). `lookup_compiled`: **9.0% -> 1.2%** en el
-hilo principal (**7.5× menos**). `0x005A`: **30.9 M -> 8.5 M** (**-72%**). `texture decode`:
-**12.39 s -> 7.62 s** (**-38%**). 0 OOM de wgpu, 2 cortes de audio, **177/177 tests** del workspace
-en verde (+8 tests nuevos, incluidos 3 diferenciales contra el intérprete).
+   con LUT en pila (`[[u8; 4]; 256]`) y ruta 2D izada fuera del bucle interno, aprovechando que en
+   `tiled_2d(..., bpb_log2=0)` los 3 bits bajos de `x` son contiguos en memoria.
+Se descartó dormir 50 µs en `Sleep(0)` (empeoró el audio y frenó la sincronización de filas VP8),
+se descartó activar GPR SSA sin filtro (hacía crecer `jd2015.obj` de ~108 a 177 MiB) y se descartó
+el filtro estricto `call_sites * 40` solo (excluía los bucles calientes `0x82C3E400`/`0x82CFFC10`).
+Consequences: En "Happy" (175 s, `XENRUST_FAKE_PLAYER=1`, `XENRUST_VIDEO_FPS=1`, `run_final3.log`):
+video clavado exactamente en los **25.0 fps nativos** sin una sola caída durante **45 s seguidos**
+(127-171 s: **69-78 planos `k_8`/s**, media **75.0 planos/s** en 128-171 s, **55-61 swaps/s**;
+**10,228 swaps totales**, **3,955 planos `k_8`**). `lookup_compiled`: **9.0% -> 1.2%** en el hilo
+principal (**7.5× menos**). `0x005A`: **30.9 M -> 7.32 M** (**-76%**). `texture decode`: **12.39 s
+-> 6.88 s** (**-44%**). `draw`: **39.07 s** para 744,747 dibujos; `gpu wait`: **24.4 ms**; 0 OOM
+de wgpu, 0 texturas placeholder, 2 cortes de audio, `jd2015.obj` **135.12 MiB** (`162.19 MiB`
+enlazado), **186/186 tests** del workspace en verde.
 
 ## ADR-031: Texturas 3D y cube nativas, direcciones `cube_dir` en WGSL y resolves de profundidad (`k_24_8`/`k_24_8_FLOAT`)
 Status: accepted (2026-12-10)

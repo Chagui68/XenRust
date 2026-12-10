@@ -258,3 +258,15 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   **186/186 tests** (+9 nuevos en `xenrust-gpu`), `fmt` y `clippy -D warnings` limpios. Siguiente
   paso: recompilar `generated/jd2015.obj`, enlazar `generated/jd2015_native.exe` y correr prueba
   final en vivo de "Happy" (175 s).
+- 2026-12-10: verificación final y ajuste fino de temporizador/SSA (ADR-030 actualizado). La
+  corrida intermedia mostró dos causas ocultas de variabilidad: sin `timeBeginPeriod(1)` Windows
+  podía volver al cuanto de 15.6 ms (inflando `Sleep(1 ms)` de VP8 y `VdSwap`), y el filtro
+  estricto `call_sites * 40` excluía los bucles calientes `0x82C3E400`, `0x82C489E8` y `0x82CFFC10`.
+  Se añadió `HighResTimerGuard` (`timeBeginPeriod(1)`/`timeEndPeriod(1)`), el filtro consciente de
+  bucles `(has_loop && insns >= call_sites * 10) || insns >= call_sites * 40` y el bucle 2D `k_8`
+  izado. Recompilado (`jd2015.obj` **135.12 MiB**, `jd2015_native.exe` **162.19 MiB**) y verificado
+  en vivo (`run_final3.log`, 175 s): **45 s seguidos** (127-171 s) clavados en **25.0 fps**
+  (**72-78 planos `k_8`/s**, **0 caídas**) y **55-61 swaps/s** (**10,228 swaps**, **3,955 planos
+  `k_8`**, `texture decode` **6.88 s**, `draw` **39.07 s**, `gpu wait` **24.4 ms**, `0x005A`
+  **7.32 M**, **0 OOMs**, **0 placeholders**, **2 cortes de audio**). **186/186 tests** en verde.
+  Queda únicamente la prueba física del usuario con su webcam (`--window --webcam`).

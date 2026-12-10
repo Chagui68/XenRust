@@ -250,27 +250,45 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
             } else {
                 0
             };
-            for y in 0..h {
-                let gy = y as u32 + oy;
-                let row_out = &mut slice_out[y * w * 4..(y + 1) * w * 4];
-                let mut x = 0usize;
-                while x < w {
-                    let gx = x as u32 + ox;
-                    let off = match (t.dimension, t.tiled) {
-                        (2, true) => {
-                            tiled_3d(gx, gy, z as u32, pitch_aligned, height_aligned, 0) as usize
+            if t.tiled && t.dimension != 2 {
+                for y in 0..h {
+                    let gy = y as u32 + oy;
+                    let row_out = &mut slice_out[y * w * 4..(y + 1) * w * 4];
+                    let mut x = 0usize;
+                    while x < w {
+                        let off =
+                            face_base + tiled_2d(x as u32 + ox, gy, pitch_aligned, 0) as usize;
+                        let count = (w - x).min(8);
+                        if let Some(src) = data.get(off..off + count) {
+                            let dst = &mut row_out[x * 4..(x + count) * 4];
+                            for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                                *px = lut[usize::from(b)];
+                            }
                         }
-                        (_, true) => face_base + tiled_2d(gx, gy, pitch_aligned, 0) as usize,
-                        (_, false) => face_base + gy as usize * row_bytes + gx as usize,
-                    };
-                    let count = (w - x).min(8);
-                    if let Some(src) = data.get(off..off + count) {
-                        let dst = &mut row_out[x * 4..(x + count) * 4];
-                        for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                            *px = lut[usize::from(b)];
-                        }
+                        x += 8;
                     }
-                    x += 8;
+                }
+            } else {
+                for y in 0..h {
+                    let gy = y as u32 + oy;
+                    let row_out = &mut slice_out[y * w * 4..(y + 1) * w * 4];
+                    let mut x = 0usize;
+                    while x < w {
+                        let gx = x as u32 + ox;
+                        let off = if t.tiled {
+                            tiled_3d(gx, gy, z as u32, pitch_aligned, height_aligned, 0) as usize
+                        } else {
+                            face_base + gy as usize * row_bytes + gx as usize
+                        };
+                        let count = (w - x).min(8);
+                        if let Some(src) = data.get(off..off + count) {
+                            let dst = &mut row_out[x * 4..(x + count) * 4];
+                            for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                                *px = lut[usize::from(b)];
+                            }
+                        }
+                        x += 8;
+                    }
                 }
             }
         }

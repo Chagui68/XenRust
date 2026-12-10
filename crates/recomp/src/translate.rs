@@ -168,10 +168,11 @@ pub fn translate_function<M: Module>(
         builder.ins().call(fref, &[ctx, id]);
     }
 
-    // For multi-block low-call-density functions (up to 700 blocks, >= 40 PPC insns per call,
-    // covering VP8's 230-418 branch entropy decoders `0x82D03B08` / `0x82D05888` and VMX
-    // loops while avoiding flush/reload bloat in call-heavy glue functions), promote touched
-    // GPRs to function-wide Cranelift SSA `Variable`s.
+    // Promote touched GPRs to function-wide Cranelift SSA `Variable`s for multi-block functions
+    // (up to 700 blocks) that either contain a real loop with moderate call density (>= 10 insns
+    // per call, covering VP8 decoders + `0x82C3E400` / `0x82CFFC10`) or have very low call
+    // density (>= 40 insns per call, covering straight-line VMX kernels) while skipping call-heavy
+    // acyclic glue wrappers.
     let call_sites = insns
         .iter()
         .filter(|&&(_, i)| {
@@ -181,12 +182,21 @@ pub fn translate_function<M: Module>(
             ) && i.lk()
         })
         .count();
-    let (ssa_used_gprs, ssa_written_gprs) =
-        if block_starts.len() >= 2 && block_starts.len() <= 700 && insns.len() >= call_sites * 40 {
-            scan_gpr_usage(&insns)
-        } else {
-            (0, 0)
-        };
+    let has_loop = insns.iter().any(|&(pc, insn)| {
+        matches!(insn.opcode, Opcode::B | Opcode::Bc)
+            && !insn.lk()
+            && insn
+                .branch_target(pc)
+                .is_some_and(|t| t >= func.start && t <= pc)
+    });
+    let (ssa_used_gprs, ssa_written_gprs) = if block_starts.len() >= 2
+        && block_starts.len() <= 700
+        && ((has_loop && insns.len() >= call_sites * 10) || insns.len() >= call_sites * 40)
+    {
+        scan_gpr_usage(&insns)
+    } else {
+        (0, 0)
+    };
     let mut gpr_vars: [Option<Variable>; 32] = [None; 32];
     for (r, slot) in gpr_vars.iter_mut().enumerate() {
         if (ssa_used_gprs >> r) & 1 != 0 {

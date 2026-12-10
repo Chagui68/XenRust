@@ -876,6 +876,8 @@ fn cmd_run(
 
     let rt = Arc::new(rt);
     #[cfg(windows)]
+    let _timer_guard = HighResTimerGuard::new();
+    #[cfg(windows)]
     install_fault_diagnostics(rt.memory.base_ptr());
     rt.enable_native_threads();
     maybe_start_webcam(&rt, enable_webcam);
@@ -1124,6 +1126,40 @@ fn cmd_boot(
         println!("  {lib} ordinal 0x{ord:04X} x {count}");
     }
     Ok(())
+}
+
+#[cfg(windows)]
+/// Requests 1 ms Windows system timer resolution for the duration of a game run so `VdSwap`
+/// pacing, XAudio 5.3 ms frames, and `KeDelayExecutionThread(1ms)` do not oversleep to 15.6 ms.
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        // SAFETY: `timeBeginPeriod(1)` is a process-local Win32 multimedia timer request paired
+        // with `timeEndPeriod(1)` in `Drop`.
+        Self(unsafe { timeBeginPeriod(1) } == 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            // SAFETY: Paired with a successful `timeBeginPeriod(1)` in `HighResTimerGuard::new`.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
