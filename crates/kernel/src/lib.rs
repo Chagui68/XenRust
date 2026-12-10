@@ -30,6 +30,73 @@ mod tests {
     use xenrust_xex::XexImage;
 
     #[test]
+    fn lookup_compiled_handles_dense_direct_sparse_and_dynamic_tables() {
+        unsafe extern "C" fn f1(_ctx: *mut CpuContext) {}
+        unsafe extern "C" fn f2(_ctx: *mut CpuContext) {}
+        unsafe extern "C" fn f3(_ctx: *mut CpuContext) {}
+
+        // 1. Dense static table uses O(1) direct table and skips dynamic mutex when empty.
+        let rt = XenRuntime::new().expect("create runtime");
+        rt.register_function_table(&[
+            FuncTableEntry {
+                guest_addr: 0x8200_0104,
+                _pad: 0,
+                host_fn: f2,
+            },
+            FuncTableEntry {
+                guest_addr: 0x8200_0000,
+                _pad: 0,
+                host_fn: f1,
+            },
+        ]);
+        assert!(rt.lookup_compiled(0x8200_0000).is_some());
+        assert!(rt.lookup_compiled(0x8200_0104).is_some());
+        assert_eq!(
+            rt.lookup_compiled(0x8200_0000).unwrap() as usize,
+            f1 as *const () as usize
+        );
+        assert_eq!(
+            rt.lookup_compiled(0x8200_0104).unwrap() as usize,
+            f2 as *const () as usize
+        );
+        // Misses: below base, unaligned inside range, gap inside range, above max.
+        assert!(rt.lookup_compiled(0x81FF_FFFC).is_none());
+        assert!(rt.lookup_compiled(0x8200_0002).is_none());
+        assert!(rt.lookup_compiled(0x8200_0004).is_none());
+        assert!(rt.lookup_compiled(0x8200_0108).is_none());
+        // Dynamic registration still works alongside the static table.
+        rt.register_function(0x8300_0000, f3);
+        assert_eq!(
+            rt.lookup_compiled(0x8300_0000).unwrap() as usize,
+            f3 as *const () as usize
+        );
+
+        // 2. Sparse static table (>32 MiB span) falls back cleanly to binary search.
+        let rt_sparse = XenRuntime::new().expect("create runtime");
+        rt_sparse.register_function_table(&[
+            FuncTableEntry {
+                guest_addr: 0x8200_0000,
+                _pad: 0,
+                host_fn: f1,
+            },
+            FuncTableEntry {
+                guest_addr: 0x9000_0000,
+                _pad: 0,
+                host_fn: f2,
+            },
+        ]);
+        assert_eq!(
+            rt_sparse.lookup_compiled(0x8200_0000).unwrap() as usize,
+            f1 as *const () as usize
+        );
+        assert_eq!(
+            rt_sparse.lookup_compiled(0x9000_0000).unwrap() as usize,
+            f2 as *const () as usize
+        );
+        assert!(rt_sparse.lookup_compiled(0x8800_0000).is_none());
+    }
+
+    #[test]
     fn swaps_wait_for_the_next_60hz_slot_and_late_swaps_never_wait() {
         use std::time::{Duration, Instant};
         let ms = |n: f64| Duration::from_secs_f64(n / 1000.0);

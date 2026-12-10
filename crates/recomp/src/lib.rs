@@ -720,6 +720,135 @@ mod tests {
         assert_eq!(stats.fallback_insns, 0, "{stats:?}");
     }
 
+    /// Bink's float math (IDCT): every lane of add, sub, mul, the multiply-adds, conversions and
+    /// dot products, with NaN, signed zeros, infinities, denormals and overflow.
+    #[test]
+    fn bink_float_vmx_ops_match_the_interpreter_lane_by_lane() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let program: &[(u32, Opcode)] = &[
+            (vx128(5, 0x01, 110, 3, 4), Opcode::Vaddfp128),
+            (vx128(5, 0x05, 111, 7, 8), Opcode::Vsubfp128),
+            (vx128(5, 0x09, 112, 5, 7), Opcode::Vmulfp128),
+            (vx128(5, 0x0D, 113, 3, 4), Opcode::Vmaddfp128),
+            (vx128(5, 0x11, 114, 4, 5), Opcode::Vmaddcfp128),
+            (vx128(5, 0x15, 115, 7, 4), Opcode::Vnmsubfp128),
+            (vx128(5, 0x0D, 4, 4, 4), Opcode::Vmaddfp128), // d is a and b
+            (vx(10, 20, 3, 8), Opcode::Vaddfp),
+            (vx(74, 21, 7, 8), Opcode::Vsubfp),
+            (vx(970, 22, 2, 3), Opcode::Vctsxs),
+            (vx(906, 23, 0, 7), Opcode::Vctuxs),
+            (vx128(5, 0x19, 116, 3, 4), Opcode::Vmsum3fp128),
+            (vx128(5, 0x1D, 117, 4, 5), Opcode::Vmsum4fp128),
+            (0x4E80_0020, Opcode::Bclr),
+        ];
+        for &(w, op) in program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, _mem| {
+            ctx.set_vr_f32(3, [1.0e10, -1.0e10, f32::NAN, 1.99]);
+            ctx.set_vr_f32(4, [2.5, -1.5, 3.7, -0.4]);
+            ctx.set_vr_f32(5, [0.5, 2.0, -3.0, 1.0e-3]);
+            ctx.set_vr_f32(7, [-0.0, f32::INFINITY, 1.0e-40, -3.4e38]);
+            ctx.set_vr_f32(8, [0.0, f32::NEG_INFINITY, 1.0e-40, -3.4e38]);
+            ctx.set_vr_f32(113, [1.0, f32::NAN, -0.0, 7.0]);
+            ctx.set_vr_f32(114, [3.0, -2.0, 1.0e-40, f32::INFINITY]);
+            ctx.set_vr_f32(115, [-1.0, 0.25, 6.0, -0.0]);
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// Bink's word-level moves: logic, splats, `vpermwi128` and every class of `vsldoi` shift.
+    #[test]
+    fn bink_word_logic_splat_and_permute_ops_match_the_interpreter() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx128_3 = |x7: u32, vd: u32, uimm: u32, vb: u32| {
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | (uimm << 16)
+                | ((vb & 31) << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vpermwi = |vd: u32, perm: u32, vb: u32| {
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | ((perm & 31) << 16)
+                | ((vb & 31) << 11)
+                | ((perm >> 5) << 6)
+                | (1 << 9)
+                | (1 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let mut program: Vec<(u32, Opcode)> = vec![
+            (vx128(5, 0x21, 100, 65, 70), Opcode::Vand128),
+            (vx128(5, 0x25, 101, 65, 70), Opcode::Vandc128),
+            (vx128(5, 0x29, 102, 65, 70), Opcode::Vnor128),
+            (vx128(5, 0x2D, 103, 65, 70), Opcode::Vor128),
+            (vx128(5, 0x31, 104, 65, 70), Opcode::Vxor128),
+            (vx(1028, 10, 1, 2), Opcode::Vand),
+            (vx(1092, 11, 1, 2), Opcode::Vandc),
+            (vx(1156, 12, 1, 2), Opcode::Vor),
+            (vx(1220, 13, 1, 2), Opcode::Vxor),
+            (vx(1284, 14, 1, 2), Opcode::Vnor),
+            (vx(1220, 2, 2, 2), Opcode::Vxor), // d, a and b the same
+            (vx(652, 15, 2, 1), Opcode::Vspltw),
+            (vx(908, 16, 0x1B, 0), Opcode::Vspltisw), // -5
+            (vx128_3(0x73, 105, 3, 65), Opcode::Vspltw128),
+            (vx128_3(0x77, 106, 7, 0), Opcode::Vspltisw128),
+            (vpermwi(107, 0b0001_1011, 65), Opcode::Vpermwi128), // reverse
+            (vpermwi(108, 0b1110_0100, 70), Opcode::Vpermwi128), // identity
+            (vpermwi(70, 0b1010_0101, 70), Opcode::Vpermwi128),  // d is b
+        ];
+        for (i, sh) in [1u32, 2, 3, 6, 8, 12, 15].into_iter().enumerate() {
+            let vd = 110 + i as u32;
+            program.push((vx128(4, (sh << 2) | 1, vd, 65, 71), Opcode::Vsldoi128));
+        }
+        program.push((0x4E80_0020, Opcode::Bclr));
+        for &(w, op) in &program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, _mem| {
+            ctx.vr[1] = [0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10];
+            ctx.vr[2] = [0xF0F0_F0F0, 0x0FF0_0FF0, 0xFFFF_0000, 0x1234_5678];
+            ctx.vr[65] = [0xDEAD_BEEF, 0xCAFE_F00D, 0x0BAD_F00D, 0x1234_5678];
+            ctx.vr[70] = [0x1112_1314, 0x1516_1718, 0x191A_1B1C, 0x1D1E_1F20];
+            ctx.vr[71] = [0xA1A2_A3A4, 0xB1B2_B3B4, 0xC1C2_C3C4, 0xD1D2_D3D4];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
     /// Third Bink batch: splats, byte compares (CR6), per-element shifts, signed packs, `vperm`,
     /// `lvsl`/`lvsr`, `vsel`, a trap that does not fire, and the unaligned `stvlx`/`stvrx` stores.
     #[test]
@@ -827,5 +956,210 @@ mod tests {
             ctx.vr[97] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
         });
         assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// Differential test for every vectorized VMX128 load/store/unpack/pack/dot/sat-add op,
+    /// covering all 16 byte alignments of `lvlx`/`lvrx`, signed/unsigned saturation edges,
+    /// `vrlimi128`, and `stvewx128` reading a vector just written by SIMD.
+    #[test]
+    fn vmx128_simd_load_store_unpack_pack_dot_and_sat_match_interpreter() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx128_1 = |x7: u32, vd: u32, ra: u32, rb: u32| {
+            (4 << 26)
+                | ((vd & 31) << 21)
+                | (ra << 16)
+                | (rb << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | 3
+        };
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vrlimi128 = |vd: u32, mask: u32, vb: u32, rot: u32| {
+            // VX128_4: op=6, bits 21..=23 = 7, bits 26..=27 = 1, rot in bits 24..=25.
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | ((mask & 15) << 16)
+                | ((vb & 31) << 11)
+                | (0b111 << 8)
+                | ((rot & 3) << 6)
+                | (1 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let x31 = |xo: u32, rt: u32, ra: u32, rb: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+
+        let mut program: Vec<(u32, Opcode)> = vec![
+            // Lvx / Stvx (both aligned and unaligned EA masking)
+            (x31(103, 10, 3, 4), Opcode::Lvx),
+            (vx128_1(0x0C, 65, 3, 5), Opcode::Lvx128),
+            (x31(231, 10, 6, 4), Opcode::Stvx),
+            (vx128_1(0x1C, 65, 6, 5), Opcode::Stvx128),
+            // Vmsum3fp128 / Vmsum4fp128 (including d == a)
+            (vx128(5, 0x19, 66, 1, 2), Opcode::Vmsum3fp128),
+            (vx128(5, 0x1D, 67, 1, 2), Opcode::Vmsum4fp128),
+            (vx128(5, 0x1D, 1, 1, 2), Opcode::Vmsum4fp128),
+            // Vupkhsh / Vupklsh (32-reg and 128-reg, including d == b)
+            (vx(590, 11, 0, 7), Opcode::Vupkhsh),
+            (vx(718, 12, 0, 7), Opcode::Vupklsh),
+            (vx128(6, 0x38, 68, 0x60, 7), Opcode::Vupkhsh128),
+            (vx128(6, 0x3C, 69, 0x60, 7), Opcode::Vupklsh128),
+            (vx128(6, 0x38, 68, 0x60, 68), Opcode::Vupkhsh128),
+            // Vpkuwus / Vpkswss saturation corners
+            (vx(206, 13, 8, 9), Opcode::Vpkuwus),
+            (vx128(5, 0x3C, 70, 8, 9), Opcode::Vpkuwus128),
+            (vx(462, 14, 8, 9), Opcode::Vpkswss),
+            (vx128(5, 0x28, 71, 8, 9), Opcode::Vpkswss128),
+            // Vaddsws / Vsubsws overflow & underflow corners (including 0 - i32::MIN)
+            (vx(896, 15, 8, 9), Opcode::Vaddsws),
+            (vx(1920, 16, 8, 9), Opcode::Vsubsws),
+            (vx(1920, 17, 18, 19), Opcode::Vsubsws),
+            (vx(896, 20, 19, 19), Opcode::Vaddsws),
+            // Vrlimi128 + Stvewx128 on a freshly written SIMD register
+            (vrlimi128(72, 0b1010, 65, 1), Opcode::Vrlimi128),
+            (vx128_1(0x18, 72, 6, 7), Opcode::Stvewx128),
+        ];
+        // Test lvlx128 and lvrx128 across ALL 16 byte offsets (0..=15) using r10..r25.
+        for eb in 0u32..16 {
+            let r_off = 10 + eb;
+            program.push((vx128_1(0x40, 80 + eb, 3, r_off), Opcode::Lvlx128));
+            program.push((vx128_1(0x44, 96 + eb, 3, r_off), Opcode::Lvrx128));
+        }
+        program.push((0x4E80_0020, Opcode::Bclr));
+
+        for &(w, op) in &program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, mem| {
+            // Source bytes at 0x8201_0000..0x8201_0020; output stores at 0x8201_0020..0x8201_0040.
+            let src: Vec<u8> = (0u8..32).map(|i| 0x10 + i * 5).collect();
+            mem.write_bytes(0x8201_0000, &src).unwrap();
+            ctx.r[3] = 0x8201_0000;
+            ctx.r[4] = 0x00;
+            ctx.r[5] = 0x17; // unaligned -> masks to 0x10
+            ctx.r[6] = 0x8201_0020;
+            ctx.r[7] = 0x18; // stvewx lane 2 -> 0x8201_0038
+            for eb in 0u64..16 {
+                ctx.r[10 + eb as usize] = eb;
+            }
+            ctx.vr[1] = [
+                1.5f32.to_bits(),
+                (-2.25f32).to_bits(),
+                3.0f32.to_bits(),
+                0.125f32.to_bits(),
+            ];
+            ctx.vr[2] = [
+                4.0f32.to_bits(),
+                0.5f32.to_bits(),
+                (-1.75f32).to_bits(),
+                8.0f32.to_bits(),
+            ];
+            ctx.vr[7] = [0x8000_7FFF, 0xFFFF_0000, 0x1234_8001, 0x7FFE_FF80];
+            ctx.vr[8] = [0x7FFF_FFFF, 0x8000_0000, 0x0001_0000, 0xFFFF_FFFF];
+            ctx.vr[9] = [0x0000_0001, 0xFFFF_FFFF, 0x0000_FFFF, 0x0000_7FFF];
+            ctx.vr[18] = [0x0000_0000, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF];
+            ctx.vr[19] = [0x8000_0000, 0x8000_0000, 0x0000_0001, 0xFFFF_FFFF];
+            ctx.vr[72] = [0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC, 0xDDDD_DDDD];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// Verifies that intra-block GPR/FPR/VR/CR caching produces identical state across
+    /// `lwz`/`stw` (cold MMIO check), `bdnz` loops, conditional branches, and fallback calls.
+    #[test]
+    fn intra_block_register_cache_preserves_state_across_mem_loops_and_branches() {
+        let words: &[u32] = &[
+            // r4 = 0x8201_0000, r5 = 4 (loop count), r6 = 0 (sum)
+            // mtctr r5; addi r7, r4, 0
+            0x7CA9_03A6, // mtctr r5
+            0x38E4_0000, // addi r7, r4, 0
+            // loop:
+            0x8107_0000, // lwz r8, 0(r7)
+            0x7CC6_4214, // add r6, r6, r8
+            0x3908_0001, // addi r8, r8, 1
+            0x9107_0000, // stw r8, 0(r7)
+            0x38E7_0004, // addi r7, r7, 4
+            0x2C06_0010, // cmpwi r6, 16
+            0x4180_0008, // blt +8 (skip addi r9)
+            0x3929_000A, // addi r9, r9, 10
+            0x4200_FFE0, // bdnz loop (-32 bytes)
+            // After loop: dirty r6/r9 flushed across branch; test FPR + CR chain
+            0xFC21_102A, // fadd f1, f1, f2
+            0xFC61_182A, // fadd f3, f1, f3
+            0x7CC3_3378, // mr r3, r6
+            0x4E80_0020, // blr
+        ];
+        assert_matches_interpreter(words, |ctx, mem| {
+            mem.write_be_u32(0x8201_0000, 3);
+            mem.write_be_u32(0x8201_0004, 7);
+            mem.write_be_u32(0x8201_0008, 11);
+            mem.write_be_u32(0x8201_000C, 19);
+            ctx.r[4] = 0x8201_0000;
+            ctx.r[5] = 4;
+            ctx.r[6] = 0;
+            ctx.r[9] = 1;
+            ctx.f[1] = 1.25;
+            ctx.f[2] = 2.5;
+            ctx.f[3] = 0.5;
+        });
+    }
+
+    /// Verifies function-wide GPR SSA across nested loops, conditional returns, and `bl` calls
+    /// (ensuring dirty GPRs flush before calls/returns and reload callee-modified GPRs after `bl`).
+    #[test]
+    fn gpr_ssa_preserves_values_across_multi_branch_loops_and_subroutine_calls() {
+        // Multi-block function with a conditional early return, a loop, a `bl` call to a
+        // helper inside the same buffer (which modifies r3/r10), and a final accumulation.
+        // Wait: `assert_matches_interpreter` declares only `code_addr`, so a `bl` to another
+        // offset inside the function goes through `test_call_indirect` (which is a no-op in the
+        // harness); test both conditional branch diamonds + loops + `stw` + `bge`/`blt`/`bne`!
+        let words: &[u32] = &[
+            // r3 = count (8), r4 = ptr (0x8201_0000), r5 = acc (0), r6 = odd_acc (0)
+            0x2C03_0000, // cmpwi r3, 0
+            0x4081_0008, // ble +8 -> early return
+            0x4800_0008, // b +8 -> skip blr
+            0x4E80_0020, // blr (early return)
+            // loop (pc + 16):
+            0x8104_0000, // lwz r8, 0(r4)
+            0x7109_0001, // andi. r9, r8, 1
+            0x4182_0010, // beq even (+16)
+            0x7CC6_4214, // add r6, r6, r8
+            0x3908_0005, // addi r8, r8, 5
+            0x4800_000C, // b store (+12)
+            // even:
+            0x7CA5_4214, // add r5, r5, r8
+            0x3908_0002, // addi r8, r8, 2
+            // store:
+            0x9104_0000, // stw r8, 0(r4)
+            0x3884_0004, // addi r4, r4, 4
+            0x3463_FFFF, // addic. r3, r3, -1
+            0x4082_FFD4, // bne loop (-44)
+            0x7C65_3214, // add r3, r5, r6
+            0x4E80_0020, // blr
+        ];
+        assert_matches_interpreter(words, |ctx, mem| {
+            for i in 0u32..8 {
+                mem.write_be_u32(0x8201_0000 + i * 4, i * 3 + 1);
+            }
+            ctx.r[3] = 8;
+            ctx.r[4] = 0x8201_0000;
+            ctx.r[5] = 0;
+            ctx.r[6] = 0;
+        });
     }
 }

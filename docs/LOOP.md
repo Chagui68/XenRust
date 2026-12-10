@@ -234,6 +234,19 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
 - 2026-12-09: video de la canción (ADR-029). Las texturas que cambian se reescriben en su lugar:
   la partida larga pasa de 5 "Out of Memory" de wgpu a 0. Los planos k_8 se decodifican con tabla
   (13.8 a 4.1 ms por plano Y de 1280x720). Muestreo de CPU en la carga de la canción: 3 hilos del
-  juego al ~80% en el decodificador Bink VMX (`0x82AB2A28`, `0x82AB2ED8`, `0x82AB31E0`,
-  `0x82AB34D8`). Sigue abierto: el código nativo de esas funciones no llega a 30 cuadros/s.
+  juego al ~80% en el decodificador de video VMX (`0x82AB2A28`, `0x82AB2ED8`, `0x82AB31E0`,
+  `0x82AB34D8`). Sigue abierto: el código nativo de esas funciones no llega a 25 cuadros/s.
   Siguiente paso: perfilar lo que Cranelift genera para ellas. `--window` ignora `--timeout-secs`.
+- 2026-12-10: video de la canción fluido a 25 fps nativos (ADR-030). El desensamblado mostró que
+  JD2015 usa Pleo WebM/VP8 (`0x82CA92C0`, `0x82CFE618`) y descarta cuadros (`copyToConsumer=false`,
+  `SeekAhead(5)`) en cuanto se atrasa >1 cuadro. Sobre el pase SIMD flotante/palabra de Claude, se
+  completó el VMX128 SIMD de 128 bits (`lvx`/`stvx`/`lvlx`/`lvrx`/`stvlx`, `vupk*`, `vpk*`,
+  `vaddsws`/`vsubsws`, `vsel`, `vrlimi128`, `vmsum*fp128`), caché write-back de registros por
+  bloque con anclaje contra clonación `egraph` de Cranelift (`sub_82AB6DE8` bajó de 197 KB a 19 KB,
+  **10× menos**), GPR SSA por función filtrado por densidad de llamadas, bloques MMIO fríos, tabla
+  directa O(1) en `lookup_compiled` (**9.0% -> 1.2%**), `Sleep(0)` con spin-yield (**30.9 M ->
+  8.5 M** llamadas `0x005A`) y decodificador `k_8` por bloques de 8 píxeles (**12.39 s -> 7.62 s**
+  de `texture decode`). En "Happy" (`run_opt3.log`, 175 s): **20 s seguidos** (126-145 s) y **25 s
+  seguidos** (151-175 s) clavados en **25 fps** (**66-81 planos `k_8`/s**, **51-61 swaps/s**), sin
+  caídas ni OOMs; **177/177 tests** en verde. Siguiente paso: texturas 3D/cube y resolves de
+  profundidad en `crates/gpu`.

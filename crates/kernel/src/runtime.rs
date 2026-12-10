@@ -61,6 +61,15 @@ impl SwapPacer {
     }
 }
 
+/// O(1) direct-indexed compiled function lookup table for contiguous `.text` ranges.
+struct DirectFuncTable {
+    base: u32,
+    slots: Box<[Option<RecompiledFn>]>,
+}
+
+/// Maximum guest code span (in 4-byte instruction slots = 32 MiB) covered by [`DirectFuncTable`].
+const MAX_DIRECT_FUNC_SLOTS: usize = 8 * 1024 * 1024;
+
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
 pub struct XenRuntime {
     pub memory: GuestMemory,
@@ -97,7 +106,9 @@ pub struct XenRuntime {
     sections: Mutex<BTreeMap<String, (u32, u32)>>,
     xex_header_fields: Mutex<BTreeMap<u32, u32>>,
     static_func_table: OnceLock<Vec<FuncTableEntry>>,
+    direct_func_table: OnceLock<DirectFuncTable>,
     func_table: Mutex<BTreeMap<u32, RecompiledFn>>,
+    has_dynamic_funcs: AtomicBool,
     self_weak: OnceLock<Weak<XenRuntime>>,
     native_threads_enabled: AtomicBool,
     trace_imports: AtomicBool,
@@ -168,7 +179,9 @@ impl XenRuntime {
             sections: Mutex::new(BTreeMap::new()),
             xex_header_fields: Mutex::new(BTreeMap::new()),
             static_func_table: OnceLock::new(),
+            direct_func_table: OnceLock::new(),
             func_table: Mutex::new(BTreeMap::new()),
+            has_dynamic_funcs: AtomicBool::new(false),
             self_weak: OnceLock::new(),
             native_threads_enabled: AtomicBool::new(false),
             trace_imports: AtomicBool::new(false),
@@ -349,10 +362,26 @@ impl XenRuntime {
     }
 
     /// Registers a static compiled function pointer table (`XENRUST_FUNC_TABLE`) for lock-free
-    /// O(log N) binary-search indirect dispatch.
+    /// O(1) direct-indexed indirect dispatch (falling back to O(log N) binary search for sparse ranges).
     pub fn register_function_table(&self, entries: &[FuncTableEntry]) {
         let mut sorted = entries.to_vec();
         sorted.sort_unstable_by_key(|e| e.guest_addr);
+        if let (Some(first), Some(last)) = (sorted.first(), sorted.last()) {
+            let base = first.guest_addr;
+            let span = last.guest_addr.wrapping_sub(base);
+            let all_aligned = sorted
+                .iter()
+                .all(|e| e.guest_addr.wrapping_sub(base) & 3 == 0);
+            let slot_count = (span >> 2) as usize + 1;
+            if all_aligned && slot_count <= MAX_DIRECT_FUNC_SLOTS {
+                let mut slots = vec![None; slot_count].into_boxed_slice();
+                for e in &sorted {
+                    let idx = (e.guest_addr.wrapping_sub(base) >> 2) as usize;
+                    slots[idx] = Some(e.host_fn);
+                }
+                let _ = self.direct_func_table.set(DirectFuncTable { base, slots });
+            }
+        }
         let _ = self.static_func_table.set(sorted);
     }
 
@@ -360,15 +389,29 @@ impl XenRuntime {
     pub fn register_function(&self, guest_addr: u32, host_fn: RecompiledFn) {
         let mut table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
         table.insert(guest_addr, host_fn);
+        self.has_dynamic_funcs.store(true, Ordering::Release);
     }
 
-    /// Lock-free lookup of a statically compiled guest function pointer.
+    /// Lock-free O(1) lookup of a statically compiled guest function pointer.
     #[inline]
     pub fn lookup_compiled(&self, guest_addr: u32) -> Option<RecompiledFn> {
-        if let Some(table) = self.static_func_table.get()
-            && let Ok(idx) = table.binary_search_by_key(&guest_addr, |e| e.guest_addr)
-        {
-            return Some(table[idx].host_fn);
+        if let Some(direct) = self.direct_func_table.get() {
+            let rel = guest_addr.wrapping_sub(direct.base);
+            if rel & 3 == 0
+                && let Some(f) = direct.slots.get((rel >> 2) as usize).copied().flatten()
+            {
+                return Some(f);
+            }
+            if !self.has_dynamic_funcs.load(Ordering::Acquire) {
+                return None;
+            }
+        } else if let Some(table) = self.static_func_table.get() {
+            if let Ok(idx) = table.binary_search_by_key(&guest_addr, |e| e.guest_addr) {
+                return Some(table[idx].host_fn);
+            }
+            if !self.has_dynamic_funcs.load(Ordering::Acquire) {
+                return None;
+            }
         }
         let table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
         table.get(&guest_addr).copied()

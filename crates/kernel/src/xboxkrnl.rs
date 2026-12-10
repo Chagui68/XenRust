@@ -218,7 +218,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 }
             }
             if !slept {
-                std::thread::yield_now();
+                yield_sleep_zero();
             }
             u64::from(status::SUCCESS)
         }
@@ -1291,4 +1291,44 @@ fn read_object_attr_path(mem: &GuestMemory, attr_ptr: u32) -> String {
     }
     let name_ptr = mem.read_be_u32(attr_ptr + 4);
     read_ansi_string(mem, name_ptr)
+}
+
+/// Number of lightweight user-space `spin_loop` polls per `yield_now()` syscall during tight
+/// `Sleep(0)` loops (e.g., VP8's row-dependency spin-wait at `0x82CFE9F8`). Avoids trapping into
+/// Windows `SwitchToThread` 500k+ times/sec without introducing timer-resolution sleep stalls.
+const SLEEP_ZERO_YIELD_INTERVAL: u32 = 8;
+
+/// Returns `true` when this `Sleep(0)` call should invoke `std::thread::yield_now()`.
+#[inline]
+fn should_yield_sleep_zero(counter: u32) -> bool {
+    counter.is_multiple_of(SLEEP_ZERO_YIELD_INTERVAL)
+}
+
+fn yield_sleep_zero() {
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = CALLS.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v
+    });
+    if should_yield_sleep_zero(n) {
+        std::thread::yield_now();
+    } else {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_zero_yields_periodically_between_spin_hints() {
+        let yields: Vec<u32> = (0..24).filter(|&i| should_yield_sleep_zero(i)).collect();
+        assert_eq!(yields, vec![0, 8, 16]);
+    }
 }

@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    Block, BlockArg, ConstantData, InstBuilder, MemFlagsData, Type, Value, types,
+    Block, BlockArg, ConstantData, Endianness, InstBuilder, MemFlagsData, Type, Value, types,
 };
-use cranelift_frontend::{FunctionBuilder, Switch};
+use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use cranelift_module::{FuncId, Module};
 
 use xenrust_cpu::{XER_CA, ctx_offset, ppc_mask32, ppc_mask64};
@@ -150,6 +150,7 @@ pub fn translate_function<M: Module>(
     // 2. Create Cranelift blocks for each block start, plus a dedicated entry block.
     let mf_trusted = MemFlagsData::trusted();
     let mf_guest = MemFlagsData::new();
+    let mf_bitcast = MemFlagsData::new().with_endianness(Endianness::Little);
 
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -167,6 +168,37 @@ pub fn translate_function<M: Module>(
         builder.ins().call(fref, &[ctx, id]);
     }
 
+    // For multi-block low-call-density functions (up to 700 blocks, >= 40 PPC insns per call,
+    // covering VP8's 230-418 branch entropy decoders `0x82D03B08` / `0x82D05888` and VMX
+    // loops while avoiding flush/reload bloat in call-heavy glue functions), promote touched
+    // GPRs to function-wide Cranelift SSA `Variable`s.
+    let call_sites = insns
+        .iter()
+        .filter(|&&(_, i)| {
+            matches!(
+                i.opcode,
+                Opcode::B | Opcode::Bc | Opcode::Bclr | Opcode::Bcctr
+            ) && i.lk()
+        })
+        .count();
+    let (ssa_used_gprs, ssa_written_gprs) =
+        if block_starts.len() >= 2 && block_starts.len() <= 700 && insns.len() >= call_sites * 40 {
+            scan_gpr_usage(&insns)
+        } else {
+            (0, 0)
+        };
+    let mut gpr_vars: [Option<Variable>; 32] = [None; 32];
+    for (r, slot) in gpr_vars.iter_mut().enumerate() {
+        if (ssa_used_gprs >> r) & 1 != 0 {
+            let var = builder.declare_var(types::I64);
+            let v = builder
+                .ins()
+                .load(types::I64, mf_trusted, ctx, ctx_offset::gpr(r as u8));
+            builder.def_var(var, v);
+            *slot = Some(var);
+        }
+    }
+
     let mut pc_to_block: BTreeMap<u32, Block> = BTreeMap::new();
     for &bpc in &block_starts {
         pc_to_block.insert(bpc, builder.create_block());
@@ -182,21 +214,32 @@ pub fn translate_function<M: Module>(
         mem_base,
         mf_trusted,
         mf_guest,
+        mf_bitcast,
         func,
         known_funcs,
         helpers,
         pc_to_block: &pc_to_block,
         switch_by_pc: &switch_by_pc,
         stats: &mut stats,
+        gpr_vars,
+        ssa_used_gprs,
+        ssa_written_gprs,
+        gpr_cache: [None; 32],
+        fpr_cache: [None; 32],
+        vr_cache: [None; 128],
+        cr_cache: None,
+        xer_cache: None,
     };
 
     let mut terminated = true;
     for &(pc, insn) in &insns {
         if let Some(&blk) = emitter.pc_to_block.get(&pc) {
             if !terminated {
+                emitter.flush_and_clear_regs();
                 emitter.builder.ins().jump(blk, &[]);
             }
             emitter.builder.switch_to_block(blk);
+            emitter.clear_regs();
             terminated = false;
         }
         if terminated {
@@ -207,6 +250,8 @@ pub fn translate_function<M: Module>(
     }
 
     if !terminated {
+        emitter.flush_and_clear_regs();
+        emitter.flush_ssa_gprs();
         if emitter.known_funcs.contains_key(&func.end) {
             emitter.emit_call_target(func.end);
         }
@@ -217,6 +262,292 @@ pub fn translate_function<M: Module>(
     stats
 }
 
+/// Conservatively collects `(used_mask, written_mask)` of PPC GPRs touched by `insns`.
+/// Every `store_gpr` register MUST appear in `written_mask` (and `used_mask`).
+fn scan_gpr_usage(insns: &[(u32, Instruction)]) -> (u32, u32) {
+    let mut used = 0u32;
+    let mut written = 0u32;
+    let mut mark_r = |r: u8| used |= 1u32 << (r & 31);
+    let mut mark_w = |r: u8| written |= 1u32 << (r & 31);
+    for &(_, insn) in insns {
+        match insn.opcode {
+            Opcode::B | Opcode::Bc | Opcode::Bclr | Opcode::Bcctr => {}
+            // Pure FP register-to-register ops touch no GPRs.
+            Opcode::Fadd
+            | Opcode::Fadds
+            | Opcode::Fsub
+            | Opcode::Fsubs
+            | Opcode::Fmul
+            | Opcode::Fmuls
+            | Opcode::Fdiv
+            | Opcode::Fdivs
+            | Opcode::Fmadd
+            | Opcode::Fmadds
+            | Opcode::Fmsub
+            | Opcode::Fmsubs
+            | Opcode::Fnmadd
+            | Opcode::Fnmadds
+            | Opcode::Fnmsub
+            | Opcode::Fnmsubs
+            | Opcode::Fsel
+            | Opcode::Frsp
+            | Opcode::Fneg
+            | Opcode::Fabs
+            | Opcode::Fnabs
+            | Opcode::Fmr
+            | Opcode::Fcmpu
+            | Opcode::Fcmpo
+            | Opcode::Fcfid
+            | Opcode::Fctiw
+            | Opcode::Fctiwz
+            | Opcode::Fctid
+            | Opcode::Fctidz
+            | Opcode::Fsqrt
+            | Opcode::Fsqrts
+            | Opcode::Fres
+            | Opcode::Frsqrte => {}
+            // FP/VMX loads & stores only use `ra` (if != 0) and `rb` (for indexed forms) as GPRs.
+            Opcode::Lfs | Opcode::Lfd | Opcode::Stfs | Opcode::Stfd => {
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+            }
+            Opcode::Lfsu | Opcode::Lfdu | Opcode::Stfsu | Opcode::Stfdu => {
+                if insn.ra() != 0 {
+                    mark_w(insn.ra());
+                }
+            }
+            Opcode::Lfsx
+            | Opcode::Lfdx
+            | Opcode::Stfsx
+            | Opcode::Stfdx
+            | Opcode::Lvx
+            | Opcode::Lvxl
+            | Opcode::Lvx128
+            | Opcode::Lvxl128
+            | Opcode::Stvx
+            | Opcode::Stvxl
+            | Opcode::Stvx128
+            | Opcode::Stvxl128
+            | Opcode::Lvlx
+            | Opcode::Lvlxl
+            | Opcode::Lvlx128
+            | Opcode::Lvlxl128
+            | Opcode::Lvrx
+            | Opcode::Lvrxl
+            | Opcode::Lvrx128
+            | Opcode::Lvrxl128
+            | Opcode::Stvlx
+            | Opcode::Stvlxl
+            | Opcode::Stvlx128
+            | Opcode::Stvlxl128
+            | Opcode::Stvrx
+            | Opcode::Stvrxl
+            | Opcode::Stvrx128
+            | Opcode::Stvrxl128
+            | Opcode::Lvsl
+            | Opcode::Lvsl128
+            | Opcode::Lvsr
+            | Opcode::Lvsr128
+            | Opcode::Stvewx
+            | Opcode::Stvewx128 => {
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+                mark_r(insn.rb());
+            }
+            // Non-memory VMX ALU ops touch no GPRs.
+            Opcode::Vaddfp
+            | Opcode::Vaddfp128
+            | Opcode::Vsubfp
+            | Opcode::Vsubfp128
+            | Opcode::Vmulfp128
+            | Opcode::Vmaddfp
+            | Opcode::Vmaddfp128
+            | Opcode::Vmaddcfp128
+            | Opcode::Vnmsubfp128
+            | Opcode::Vmsum3fp128
+            | Opcode::Vmsum4fp128
+            | Opcode::Vand
+            | Opcode::Vand128
+            | Opcode::Vandc
+            | Opcode::Vandc128
+            | Opcode::Vor
+            | Opcode::Vor128
+            | Opcode::Vxor
+            | Opcode::Vxor128
+            | Opcode::Vnor
+            | Opcode::Vnor128
+            | Opcode::Vspltw
+            | Opcode::Vspltw128
+            | Opcode::Vspltisw
+            | Opcode::Vspltisw128
+            | Opcode::Vspltisb
+            | Opcode::Vspltish
+            | Opcode::Vpermwi128
+            | Opcode::Vsldoi
+            | Opcode::Vsldoi128
+            | Opcode::Vmrghw
+            | Opcode::Vmrghw128
+            | Opcode::Vmrglw
+            | Opcode::Vmrglw128
+            | Opcode::Vmrghb
+            | Opcode::Vmrglb
+            | Opcode::Vcfsx
+            | Opcode::Vcsxwfp128
+            | Opcode::Vctsxs
+            | Opcode::Vcfpsxws128
+            | Opcode::Vctuxs
+            | Opcode::Vcfpuxws128
+            | Opcode::Vrfin
+            | Opcode::Vrfin128
+            | Opcode::Vrfim
+            | Opcode::Vrfim128
+            | Opcode::Vmaxfp
+            | Opcode::Vmaxfp128
+            | Opcode::Vminfp
+            | Opcode::Vminfp128
+            | Opcode::Vaddsws
+            | Opcode::Vsubsws
+            | Opcode::Vsububs
+            | Opcode::Vaddsbs
+            | Opcode::Vsubsbs
+            | Opcode::Vaddubs
+            | Opcode::Vaddubm
+            | Opcode::Vmaxub
+            | Opcode::Vaddshs
+            | Opcode::Vupkhsb
+            | Opcode::Vupkhsb128
+            | Opcode::Vupklsb
+            | Opcode::Vupklsb128
+            | Opcode::Vupkhsh
+            | Opcode::Vupkhsh128
+            | Opcode::Vupklsh
+            | Opcode::Vupklsh128
+            | Opcode::Vpkuwus
+            | Opcode::Vpkuwus128
+            | Opcode::Vpkuhus
+            | Opcode::Vpkuhus128
+            | Opcode::Vpkshus
+            | Opcode::Vpkshus128
+            | Opcode::Vpkshss
+            | Opcode::Vpkshss128
+            | Opcode::Vpkswss
+            | Opcode::Vpkswss128
+            | Opcode::Vrlimi128
+            | Opcode::Vcmpgtub
+            | Opcode::Vcmpgtsb
+            | Opcode::Vslb
+            | Opcode::Vsrb
+            | Opcode::Vsrab
+            | Opcode::Vslh
+            | Opcode::Vsrh
+            | Opcode::Vsrah
+            | Opcode::Vsraw
+            | Opcode::Vsraw128
+            | Opcode::Vperm
+            | Opcode::Vperm128
+            | Opcode::Vsel
+            | Opcode::Vsel128 => {}
+            Opcode::Isync
+            | Opcode::Sync
+            | Opcode::Eieio
+            | Opcode::Mtmsr
+            | Opcode::Mtmsrd
+            | Opcode::Twi
+            | Opcode::Tdi
+            | Opcode::Tw
+            | Opcode::Td
+            | Opcode::Dcbf
+            | Opcode::Dcbst
+            | Opcode::Dcbt
+            | Opcode::Dcbtst
+            | Opcode::Dcbi
+            | Opcode::Icbi => {}
+            // Integer D/DS-form stores: read `rt` and `ra` (no write unless update-form).
+            Opcode::Stb | Opcode::Sth | Opcode::Stw | Opcode::Std => {
+                mark_r(insn.rt());
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+            }
+            Opcode::Stbu | Opcode::Sthu | Opcode::Stwu | Opcode::Stdu => {
+                mark_r(insn.rt());
+                mark_w(insn.ra());
+            }
+            Opcode::Stbx
+            | Opcode::Sthx
+            | Opcode::Stwx
+            | Opcode::Stdx
+            | Opcode::Sthbrx
+            | Opcode::Stwbrx
+            | Opcode::Stdbrx => {
+                mark_r(insn.rt());
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+                mark_r(insn.rb());
+            }
+            Opcode::Stbux | Opcode::Sthux | Opcode::Stwux | Opcode::Stdux => {
+                mark_r(insn.rt());
+                mark_w(insn.ra());
+                mark_r(insn.rb());
+            }
+            // Integer D/DS-form loads: write `rt`, read `ra` (also write `ra` if update).
+            Opcode::Lbz | Opcode::Lhz | Opcode::Lha | Opcode::Lwz | Opcode::Lwa | Opcode::Ld => {
+                mark_w(insn.rt());
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+            }
+            Opcode::Lbzu | Opcode::Lhzu | Opcode::Lhau | Opcode::Lwzu | Opcode::Ldu => {
+                mark_w(insn.rt());
+                mark_w(insn.ra());
+            }
+            Opcode::Lbzx
+            | Opcode::Lhzx
+            | Opcode::Lhax
+            | Opcode::Lwzx
+            | Opcode::Lwax
+            | Opcode::Ldx
+            | Opcode::Lhbrx
+            | Opcode::Lwbrx
+            | Opcode::Ldbrx => {
+                mark_w(insn.rt());
+                if insn.ra() != 0 {
+                    mark_r(insn.ra());
+                }
+                mark_r(insn.rb());
+            }
+            Opcode::Lbzux
+            | Opcode::Lhzux
+            | Opcode::Lhaux
+            | Opcode::Lwzux
+            | Opcode::Lwaux
+            | Opcode::Ldux => {
+                mark_w(insn.rt());
+                mark_w(insn.ra());
+                mark_r(insn.rb());
+            }
+            // Compares only read `ra` (and `rb` for register forms).
+            Opcode::Cmpi | Opcode::Cmpli => {
+                mark_r(insn.ra());
+            }
+            Opcode::Cmp | Opcode::Cmpl => {
+                mark_r(insn.ra());
+                mark_r(insn.rb());
+            }
+            // Everything else (ALU, shift, rotate, SPR, CR, fallback): conservatively cover rt/ra/rb.
+            _ => {
+                mark_w(insn.rt());
+                mark_w(insn.ra());
+                mark_r(insn.rb());
+            }
+        }
+    }
+    (used | written, written)
+}
+
 struct Emitter<'a, 'b, M: Module> {
     module: &'a mut M,
     builder: &'a mut FunctionBuilder<'b>,
@@ -224,20 +555,148 @@ struct Emitter<'a, 'b, M: Module> {
     mem_base: Value,
     mf_trusted: MemFlagsData,
     mf_guest: MemFlagsData,
+    mf_bitcast: MemFlagsData,
     func: &'a FunctionInfo,
     known_funcs: &'a BTreeMap<u32, FuncId>,
     helpers: RuntimeHelpers,
     pc_to_block: &'a BTreeMap<u32, Block>,
     switch_by_pc: &'a BTreeMap<u32, &'a [u32]>,
     stats: &'a mut TranslateStats,
+    /// Function-wide Cranelift SSA variables for touched GPRs (multi-block functions <= 700 blocks).
+    gpr_vars: [Option<Variable>; 32],
+    ssa_used_gprs: u32,
+    ssa_written_gprs: u32,
+    /// Per-basic-block write-back caches for PPC architectural registers.
+    /// Eliminates redundant `[ctx + off]` loads/stores and x86 store-forwarding stalls
+    /// inside straight-line sequences; flushed before every call, fallback, and block exit.
+    gpr_cache: [Option<(Value, bool)>; 32],
+    fpr_cache: [Option<(Value, bool)>; 32],
+    vr_cache: [Option<(Value, Type, bool)>; 128],
+    cr_cache: Option<(Value, bool)>,
+    xer_cache: Option<(Value, bool)>,
 }
 
 impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
+    fn clear_regs(&mut self) {
+        self.gpr_cache = [None; 32];
+        self.fpr_cache = [None; 32];
+        self.vr_cache = [None; 128];
+        self.cr_cache = None;
+        self.xer_cache = None;
+    }
+
+    fn flush_ssa_gprs(&mut self) {
+        let mut mask = self.ssa_written_gprs;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(var) = self.gpr_vars[r] {
+                let v = self.builder.use_var(var);
+                self.builder
+                    .ins()
+                    .store(self.mf_trusted, v, self.ctx, ctx_offset::gpr(r as u8));
+            }
+        }
+    }
+
+    fn reload_ssa_gprs(&mut self) {
+        let mut mask = self.ssa_used_gprs;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(var) = self.gpr_vars[r] {
+                let v = self.builder.ins().load(
+                    types::I64,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::gpr(r as u8),
+                );
+                self.builder.def_var(var, v);
+            }
+        }
+    }
+
+    fn flush_gpr(&mut self, reg: u8) {
+        let idx = usize::from(reg & 31);
+        if let Some(var) = self.gpr_vars[idx] {
+            if (self.ssa_written_gprs >> idx) & 1 != 0 {
+                let v = self.builder.use_var(var);
+                self.builder
+                    .ins()
+                    .store(self.mf_trusted, v, self.ctx, ctx_offset::gpr(reg));
+            }
+            return;
+        }
+        if let Some((v, true)) = self.gpr_cache[idx] {
+            self.builder
+                .ins()
+                .store(self.mf_trusted, v, self.ctx, ctx_offset::gpr(reg));
+            self.gpr_cache[idx] = Some((v, false));
+        }
+    }
+
+    fn flush_vr(&mut self, vr: u8) {
+        let idx = usize::from(vr & 127);
+        if let Some((v, ty, true)) = self.vr_cache[idx] {
+            self.builder
+                .ins()
+                .store(self.mf_trusted, v, self.ctx, ctx_offset::vr(vr & 127));
+            self.vr_cache[idx] = Some((v, ty, false));
+        }
+    }
+
+    fn flush_and_clear_regs(&mut self) {
+        for (i, slot) in self.gpr_cache.iter_mut().enumerate() {
+            if let Some((v, true)) = *slot {
+                self.builder
+                    .ins()
+                    .store(self.mf_trusted, v, self.ctx, ctx_offset::gpr(i as u8));
+            }
+            *slot = None;
+        }
+        for (i, slot) in self.fpr_cache.iter_mut().enumerate() {
+            if let Some((v, true)) = *slot {
+                self.builder
+                    .ins()
+                    .store(self.mf_trusted, v, self.ctx, ctx_offset::fpr(i as u8));
+            }
+            *slot = None;
+        }
+        for (i, slot) in self.vr_cache.iter_mut().enumerate() {
+            if let Some((v, _, true)) = *slot {
+                self.builder
+                    .ins()
+                    .store(self.mf_trusted, v, self.ctx, ctx_offset::vr(i as u8));
+            }
+            *slot = None;
+        }
+        if let Some((v, true)) = self.cr_cache.take() {
+            self.builder
+                .ins()
+                .store(self.mf_trusted, v, self.ctx, ctx_offset::CR);
+        }
+        if let Some((v, true)) = self.xer_cache.take() {
+            self.builder
+                .ins()
+                .store(self.mf_trusted, v, self.ctx, ctx_offset::XER);
+        }
+    }
+
     #[inline]
     fn load_gpr(&mut self, reg: u8) -> Value {
-        self.builder
-            .ins()
-            .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::gpr(reg))
+        let idx = usize::from(reg & 31);
+        if let Some(var) = self.gpr_vars[idx] {
+            return self.builder.use_var(var);
+        }
+        if let Some((v, _)) = self.gpr_cache[idx] {
+            return v;
+        }
+        let v =
+            self.builder
+                .ins()
+                .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::gpr(reg));
+        self.gpr_cache[idx] = Some((v, false));
+        v
     }
 
     #[inline]
@@ -251,27 +710,48 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn store_gpr(&mut self, reg: u8, val: Value) {
-        self.builder
-            .ins()
-            .store(self.mf_trusted, val, self.ctx, ctx_offset::gpr(reg));
+        let idx = usize::from(reg & 31);
+        if let Some(var) = self.gpr_vars[idx] {
+            debug_assert!(
+                (self.ssa_written_gprs >> idx) & 1 != 0,
+                "GPR r{idx} written without being in ssa_written_gprs"
+            );
+            self.builder.def_var(var, val);
+            return;
+        }
+        self.gpr_cache[idx] = Some((val, true));
     }
 
     #[inline]
     fn load_fpr(&mut self, reg: u8) -> Value {
-        self.builder
-            .ins()
-            .load(types::F64, self.mf_trusted, self.ctx, ctx_offset::fpr(reg))
+        let idx = usize::from(reg & 31);
+        if let Some((v, _)) = self.fpr_cache[idx] {
+            return v;
+        }
+        let v =
+            self.builder
+                .ins()
+                .load(types::F64, self.mf_trusted, self.ctx, ctx_offset::fpr(reg));
+        self.fpr_cache[idx] = Some((v, false));
+        v
     }
 
     #[inline]
     fn store_fpr(&mut self, reg: u8, val: Value) {
-        self.builder
-            .ins()
-            .store(self.mf_trusted, val, self.ctx, ctx_offset::fpr(reg));
+        self.fpr_cache[usize::from(reg & 31)] = Some((val, true));
     }
 
     #[inline]
     fn load_vr_lane(&mut self, vr: u8, lane: i32) -> Value {
+        let idx = usize::from(vr & 127);
+        if let Some((v, ty, _)) = self.vr_cache[idx] {
+            let v32 = if ty == types::I32X4 {
+                v
+            } else {
+                self.builder.ins().bitcast(types::I32X4, self.mf_bitcast, v)
+            };
+            return self.builder.ins().extractlane(v32, lane as u8);
+        }
         self.builder.ins().load(
             types::I32,
             self.mf_trusted,
@@ -282,6 +762,17 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn store_vr_lane(&mut self, vr: u8, lane: i32, val: Value) {
+        let idx = usize::from(vr & 127);
+        if let Some((v, ty, _)) = self.vr_cache[idx] {
+            let v32 = if ty == types::I32X4 {
+                v
+            } else {
+                self.builder.ins().bitcast(types::I32X4, self.mf_bitcast, v)
+            };
+            let updated = self.builder.ins().insertlane(v32, val, lane as u8);
+            self.vr_cache[idx] = Some((updated, types::I32X4, true));
+            return;
+        }
         self.builder.ins().store(
             self.mf_trusted,
             val,
@@ -290,72 +781,50 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         );
     }
 
-    #[inline]
-    fn load_vr_f32(&mut self, vr: u8) -> [Value; 4] {
-        [
-            self.builder.ins().load(
-                types::F32,
-                self.mf_trusted,
-                self.ctx,
-                ctx_offset::vr(vr & 127),
-            ),
-            self.builder.ins().load(
-                types::F32,
-                self.mf_trusted,
-                self.ctx,
-                ctx_offset::vr(vr & 127) + 4,
-            ),
-            self.builder.ins().load(
-                types::F32,
-                self.mf_trusted,
-                self.ctx,
-                ctx_offset::vr(vr & 127) + 8,
-            ),
-            self.builder.ins().load(
-                types::F32,
-                self.mf_trusted,
-                self.ctx,
-                ctx_offset::vr(vr & 127) + 12,
-            ),
-        ]
-    }
-
-    #[inline]
-    fn store_vr_f32(&mut self, vr: u8, lanes: [Value; 4]) {
-        for (i, &v) in lanes.iter().enumerate() {
-            self.builder.ins().store(
-                self.mf_trusted,
-                v,
-                self.ctx,
-                ctx_offset::vr(vr & 127) + (i as i32) * 4,
-            );
-        }
-    }
-
-    /// The aligned 16-byte guest block holding `ea`, as one big-endian `i128` (byte 0 on top).
-    fn load_guest_block_be(&mut self, ea: Value) -> Value {
-        let aligned = self.builder.ins().band_imm_s(ea, !0xF);
-        let ptr = self.guest_ptr(aligned);
-        let hi = self.builder.ins().load(types::I64, self.mf_guest, ptr, 0);
-        let lo = self.builder.ins().load(types::I64, self.mf_guest, ptr, 8);
-        let hi = self.builder.ins().bswap(hi);
-        let lo = self.builder.ins().bswap(lo);
-        self.builder.ins().iconcat(lo, hi)
-    }
-
     /// Vector register `vr` as a SIMD value of type `ty`. Its four words are stored in host
     /// order, so big-endian byte `k` is SIMD byte `k ^ 3` and big-endian halfword `h` is SIMD
     /// halfword `h ^ 1`.
     fn load_vr_vec(&mut self, vr: u8, ty: Type) -> Value {
-        self.builder
+        let idx = usize::from(vr & 127);
+        if let Some((v, cty, _)) = self.vr_cache[idx] {
+            return if cty == ty {
+                v
+            } else {
+                self.builder.ins().bitcast(ty, self.mf_bitcast, v)
+            };
+        }
+        let v = self
+            .builder
             .ins()
-            .load(ty, self.mf_guest, self.ctx, ctx_offset::vr(vr & 127))
+            .load(ty, self.mf_trusted, self.ctx, ctx_offset::vr(vr & 127));
+        self.vr_cache[idx] = Some((v, ty, false));
+        v
     }
 
     fn store_vr_vec(&mut self, vr: u8, v: Value) {
-        self.builder
-            .ins()
-            .store(self.mf_guest, v, self.ctx, ctx_offset::vr(vr & 127));
+        let ty = self.builder.func.dfg.value_type(v);
+        self.vr_cache[usize::from(vr & 127)] = Some((v, ty, true));
+    }
+
+    /// Constant `I8X16` vector from 16 raw bytes.
+    fn const_i8x16(&mut self, bytes: [u8; 16]) -> Value {
+        let h = self
+            .builder
+            .func
+            .dfg
+            .constants
+            .insert(ConstantData::from(bytes.as_slice()));
+        self.builder.ins().vconst(types::I8X16, h)
+    }
+
+    /// The four lanes of `v` times `scale` (a power of two from a conversion's immediate).
+    fn scale_f32x4(&mut self, v: Value, scale: f32) -> Value {
+        if scale == 1.0 {
+            return v;
+        }
+        let s = self.builder.ins().f32const(scale);
+        let s = self.builder.ins().splat(types::F32X4, s);
+        self.builder.ins().fmul(v, s)
     }
 
     /// Byte `m` of the result is byte `mask[m]` of the SIMD bytes of `a` then `b`.
@@ -368,33 +837,6 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             .immediates
             .push(ConstantData::from(bytes));
         self.builder.ins().shuffle(a, b, imm)
-    }
-
-    /// Writes a big-endian `i128` (byte 0 on top) to vector register `vr`.
-    fn store_vr_i128(&mut self, vr: u8, v: Value) {
-        let (lo, hi) = self.builder.ins().isplit(v);
-        for (lane, half) in [(0, hi), (2, lo)] {
-            let top = self.builder.ins().ushr_imm_s(half, 32);
-            let top = self.builder.ins().ireduce(types::I32, top);
-            let bottom = self.builder.ins().ireduce(types::I32, half);
-            self.store_vr_lane(vr, lane, top);
-            self.store_vr_lane(vr, lane + 1, bottom);
-        }
-    }
-
-    /// Vector register `vr` as one big-endian `i128` (byte 0 on top).
-    fn load_vr_i128(&mut self, vr: u8) -> Value {
-        let half = |s: &mut Self, lane: i32| {
-            let hi = s.load_vr_lane(vr, lane);
-            let lo = s.load_vr_lane(vr, lane + 1);
-            let hi = s.builder.ins().uextend(types::I64, hi);
-            let lo = s.builder.ins().uextend(types::I64, lo);
-            let hi = s.builder.ins().ishl_imm_s(hi, 32);
-            s.builder.ins().bor(hi, lo)
-        };
-        let hi = half(self, 0);
-        let lo = half(self, 2);
-        self.builder.ins().iconcat(lo, hi)
     }
 
     /// Stores bytes `p..p + size` of the big-endian block value `block` at `aligned + p` when
@@ -444,30 +886,38 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn load_cr(&mut self) -> Value {
-        self.builder
+        if let Some((v, _)) = self.cr_cache {
+            return v;
+        }
+        let v = self
+            .builder
             .ins()
-            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::CR)
+            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::CR);
+        self.cr_cache = Some((v, false));
+        v
     }
 
     #[inline]
     fn store_cr(&mut self, val: Value) {
-        self.builder
-            .ins()
-            .store(self.mf_trusted, val, self.ctx, ctx_offset::CR);
+        self.cr_cache = Some((val, true));
     }
 
     #[inline]
     fn load_xer(&mut self) -> Value {
-        self.builder
+        if let Some((v, _)) = self.xer_cache {
+            return v;
+        }
+        let v = self
+            .builder
             .ins()
-            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::XER)
+            .load(types::I32, self.mf_trusted, self.ctx, ctx_offset::XER);
+        self.xer_cache = Some((v, false));
+        v
     }
 
     #[inline]
     fn store_xer(&mut self, val: Value) {
-        self.builder
-            .ins()
-            .store(self.mf_trusted, val, self.ctx, ctx_offset::XER);
+        self.xer_cache = Some((val, true));
     }
 
     fn set_xer_ca(&mut self, carry_i8: Value) {
@@ -568,6 +1018,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             .icmp_imm_s(IntCC::UnsignedLessThan, rel, 0x0038_0000);
 
         let mmio_blk = self.builder.create_block();
+        self.builder.set_cold_block(mmio_blk);
         let ram_blk = self.builder.create_block();
         let merge_blk = self.builder.create_block();
         self.builder.append_block_param(merge_blk, types::I32);
@@ -612,6 +1063,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             .icmp_imm_s(IntCC::UnsignedLessThan, rel, 0x0038_0000);
 
         let mmio_blk = self.builder.create_block();
+        self.builder.set_cold_block(mmio_blk);
         let ram_blk = self.builder.create_block();
         let merge_blk = self.builder.create_block();
 
@@ -646,6 +1098,8 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
     }
 
     fn emit_fallback(&mut self, pc: u32, raw: u32) {
+        self.flush_and_clear_regs();
+        self.flush_ssa_gprs();
         self.stats.fallback_insns += 1;
         let fref = self
             .module
@@ -653,9 +1107,12 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         let raw_v = self.builder.ins().iconst(types::I32, i64::from(raw));
         let cia_v = self.builder.ins().iconst(types::I32, i64::from(pc));
         self.builder.ins().call(fref, &[self.ctx, raw_v, cia_v]);
+        self.reload_ssa_gprs();
     }
 
     fn emit_call_target(&mut self, target: u32) {
+        self.flush_and_clear_regs();
+        self.flush_ssa_gprs();
         if let Some(&fid) = self.known_funcs.get(&target) {
             let fref = self.module.declare_func_in_func(fid, self.builder.func);
             self.builder.ins().call(fref, &[self.ctx]);
@@ -720,8 +1177,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                         .ins()
                         .store(self.mf_trusted, lr_v, self.ctx, ctx_offset::LR);
                     self.emit_call_target(target);
+                    self.reload_ssa_gprs();
                     return false;
                 }
+                self.flush_and_clear_regs();
                 if let Some(&blk) = self.pc_to_block.get(&target) {
                     self.builder.ins().jump(blk, &[]);
                 } else {
@@ -740,15 +1199,18 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     self.builder
                         .ins()
                         .store(self.mf_trusted, lr_v, self.ctx, ctx_offset::LR);
+                    self.flush_and_clear_regs();
                     let call_blk = self.builder.create_block();
                     let cont_blk = self.builder.create_block();
                     self.builder.ins().brif(taken, call_blk, &[], cont_blk, &[]);
                     self.builder.switch_to_block(call_blk);
                     self.emit_call_target(target);
+                    self.reload_ssa_gprs();
                     self.builder.ins().jump(cont_blk, &[]);
                     self.builder.switch_to_block(cont_blk);
                     return false;
                 }
+                self.flush_and_clear_regs();
                 let fall_blk = self.pc_to_block.get(&next_pc).copied();
                 if let Some(&tblk) = self.pc_to_block.get(&target) {
                     if insn.is_unconditional_bo() {
@@ -759,6 +1221,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                         let ret_blk = self.builder.create_block();
                         self.builder.ins().brif(taken, tblk, &[], ret_blk, &[]);
                         self.builder.switch_to_block(ret_blk);
+                        self.flush_ssa_gprs();
                         self.builder.ins().return_(&[]);
                     }
                     true
@@ -772,6 +1235,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     self.builder.ins().return_(&[]);
                     if fall_blk.is_none() {
                         self.builder.switch_to_block(cont_blk);
+                        self.flush_ssa_gprs();
                         if self.known_funcs.contains_key(&next_pc) {
                             self.emit_call_target(next_pc);
                         }
@@ -795,19 +1259,24 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     self.builder
                         .ins()
                         .store(self.mf_trusted, lr_new, self.ctx, ctx_offset::LR);
+                    self.flush_and_clear_regs();
                     let call_blk = self.builder.create_block();
                     let cont_blk = self.builder.create_block();
                     self.builder.ins().brif(taken, call_blk, &[], cont_blk, &[]);
                     self.builder.switch_to_block(call_blk);
+                    self.flush_ssa_gprs();
                     let fref = self
                         .module
                         .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
                     self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.reload_ssa_gprs();
                     self.builder.ins().jump(cont_blk, &[]);
                     self.builder.switch_to_block(cont_blk);
                     return false;
                 }
+                self.flush_and_clear_regs();
                 if insn.is_unconditional_bo() {
+                    self.flush_ssa_gprs();
                     self.builder.ins().return_(&[]);
                     return true;
                 }
@@ -819,9 +1288,11 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     .unwrap_or_else(|| self.builder.create_block());
                 self.builder.ins().brif(taken, ret_blk, &[], fall_blk, &[]);
                 self.builder.switch_to_block(ret_blk);
+                self.flush_ssa_gprs();
                 self.builder.ins().return_(&[]);
                 if !self.pc_to_block.contains_key(&next_pc) {
                     self.builder.switch_to_block(fall_blk);
+                    self.flush_ssa_gprs();
                     if self.known_funcs.contains_key(&next_pc) {
                         self.emit_call_target(next_pc);
                     }
@@ -854,20 +1325,25 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     self.builder
                         .ins()
                         .store(self.mf_trusted, lr_new, self.ctx, ctx_offset::LR);
+                    self.flush_and_clear_regs();
                     let call_blk = self.builder.create_block();
                     let cont_blk = self.builder.create_block();
                     self.builder
                         .ins()
                         .brif(cond_ok, call_blk, &[], cont_blk, &[]);
                     self.builder.switch_to_block(call_blk);
+                    self.flush_ssa_gprs();
                     let fref = self
                         .module
                         .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
                     self.builder.ins().call(fref, &[self.ctx, target32]);
+                    self.reload_ssa_gprs();
                     self.builder.ins().jump(cont_blk, &[]);
                     self.builder.switch_to_block(cont_blk);
                     return false;
                 }
+
+                self.flush_and_clear_regs();
 
                 // Switch table multi-way jump if detected for this `bctr`!
                 if let Some(&targets) = self.switch_by_pc.get(&pc) {
@@ -883,6 +1359,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     }
                     sw.emit(self.builder, target32, default_blk);
                     self.builder.switch_to_block(default_blk);
+                    self.flush_ssa_gprs();
                     let fref = self
                         .module
                         .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
@@ -895,6 +1372,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 if insn.is_unconditional_bo() {
                     self.builder.ins().jump(call_blk, &[]);
                     self.builder.switch_to_block(call_blk);
+                    self.flush_ssa_gprs();
                     let fref = self
                         .module
                         .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
@@ -911,6 +1389,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     .ins()
                     .brif(cond_ok, call_blk, &[], fall_blk, &[]);
                 self.builder.switch_to_block(call_blk);
+                self.flush_ssa_gprs();
                 let fref = self
                     .module
                     .declare_func_in_func(self.helpers.call_indirect, self.builder.func);
@@ -918,6 +1397,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.builder.ins().return_(&[]);
                 if !self.pc_to_block.contains_key(&next_pc) {
                     self.builder.switch_to_block(fall_blk);
+                    self.flush_ssa_gprs();
                     if self.known_funcs.contains_key(&next_pc) {
                         self.emit_call_target(next_pc);
                     }
@@ -1838,6 +2318,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     self.ea_x(insn)
                 };
+                // Anchor `rt` with a side-effecting store in the dominating block when dirty so
+                // Cranelift's egraph elaborator cannot sink/clone a long pure chain into both
+                // `mmio_blk` and `ram_blk`.
+                self.flush_gpr(insn.rt());
                 let v = self.load_gpr(insn.rt());
                 let v32 = self.builder.ins().ireduce(types::I32, v);
                 self.store_guest_be32_mmio(ea, v32, insn.opcode == Opcode::Stwbrx);
@@ -2155,7 +2639,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             }
 
             // =========================================================================
-            // Hot VMX128 native paths (Step 4.3)
+            // Hot VMX128 native paths (Step 4.3 + full 128-bit SIMD)
             // =========================================================================
             Opcode::Lvx | Opcode::Lvxl | Opcode::Lvx128 | Opcode::Lvxl128 => {
                 self.stats.native_insns += 1;
@@ -2167,14 +2651,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
-                for lane in 0..4i32 {
-                    let raw = self
-                        .builder
-                        .ins()
-                        .load(types::I32, self.mf_guest, ptr, lane * 4);
-                    let sw = self.builder.ins().bswap(raw);
-                    self.store_vr_lane(dst, lane, sw);
-                }
+                let raw = self.builder.ins().load(types::I8X16, self.mf_guest, ptr, 0);
+                // Byte-swap each 32-bit word: guest BE byte k sits at SIMD byte k ^ 3.
+                let v = self.shuffle_bytes(raw, raw, |m| m ^ 3);
+                self.store_vr_vec(dst, v);
                 false
             }
             Opcode::Stvx | Opcode::Stvxl | Opcode::Stvx128 | Opcode::Stvxl128 => {
@@ -2187,11 +2667,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
-                for lane in 0..4i32 {
-                    let v = self.load_vr_lane(src, lane);
-                    let sw = self.builder.ins().bswap(v);
-                    self.builder.ins().store(self.mf_guest, sw, ptr, lane * 4);
-                }
+                let v = self.load_vr_vec(src, types::I8X16);
+                let raw = self.shuffle_bytes(v, v, |m| m ^ 3);
+                self.builder.ins().store(self.mf_guest, raw, ptr, 0);
                 false
             }
             Opcode::Vaddfp
@@ -2205,60 +2683,59 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb())
                 };
-                let va = self.load_vr_f32(a);
-                let vb = self.load_vr_f32(b);
-                let mut out = [va[0]; 4];
-                for i in 0..4 {
-                    out[i] = match insn.opcode {
-                        Opcode::Vaddfp | Opcode::Vaddfp128 => self.builder.ins().fadd(va[i], vb[i]),
-                        Opcode::Vsubfp | Opcode::Vsubfp128 => self.builder.ins().fsub(va[i], vb[i]),
-                        _ => self.builder.ins().fmul(va[i], vb[i]),
-                    };
-                }
-                self.store_vr_f32(d, out);
+                // One SIMD op for the four lanes: the same IEEE result per lane as scalar code.
+                let va = self.load_vr_vec(a, types::F32X4);
+                let vb = self.load_vr_vec(b, types::F32X4);
+                let out = match insn.opcode {
+                    Opcode::Vaddfp | Opcode::Vaddfp128 => self.builder.ins().fadd(va, vb),
+                    Opcode::Vsubfp | Opcode::Vsubfp128 => self.builder.ins().fsub(va, vb),
+                    _ => self.builder.ins().fmul(va, vb),
+                };
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Vmaddfp128 | Opcode::Vmaddcfp128 | Opcode::Vnmsubfp128 => {
                 self.stats.native_insns += 1;
                 let d = insn.vd128();
-                let va = self.load_vr_f32(insn.va128());
-                let vb = self.load_vr_f32(insn.vb128());
-                let vd = self.load_vr_f32(d);
-                let mut out = [va[0]; 4];
-                for i in 0..4 {
-                    out[i] = match insn.opcode {
-                        Opcode::Vmaddfp128 => {
-                            let p = self.builder.ins().fmul(va[i], vb[i]);
-                            self.builder.ins().fadd(p, vd[i])
-                        }
-                        Opcode::Vmaddcfp128 => {
-                            let p = self.builder.ins().fmul(va[i], vd[i]);
-                            self.builder.ins().fadd(p, vb[i])
-                        }
-                        _ => {
-                            let p = self.builder.ins().fmul(va[i], vd[i]);
-                            let diff = self.builder.ins().fsub(p, vb[i]);
-                            self.builder.ins().fneg(diff)
-                        }
-                    };
-                }
-                self.store_vr_f32(d, out);
+                let va = self.load_vr_vec(insn.va128(), types::F32X4);
+                let vb = self.load_vr_vec(insn.vb128(), types::F32X4);
+                let vd = self.load_vr_vec(d, types::F32X4);
+                // Multiply, then add: two roundings, as the interpreter does.
+                let out = match insn.opcode {
+                    Opcode::Vmaddfp128 => {
+                        let p = self.builder.ins().fmul(va, vb);
+                        self.builder.ins().fadd(p, vd)
+                    }
+                    Opcode::Vmaddcfp128 => {
+                        let p = self.builder.ins().fmul(va, vd);
+                        self.builder.ins().fadd(p, vb)
+                    }
+                    _ => {
+                        let p = self.builder.ins().fmul(va, vd);
+                        let diff = self.builder.ins().fsub(p, vb);
+                        self.builder.ins().fneg(diff)
+                    }
+                };
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Vmsum3fp128 | Opcode::Vmsum4fp128 => {
                 self.stats.native_insns += 1;
-                let va = self.load_vr_f32(insn.va128());
-                let vb = self.load_vr_f32(insn.vb128());
-                let p0 = self.builder.ins().fmul(va[0], vb[0]);
-                let p1 = self.builder.ins().fmul(va[1], vb[1]);
-                let p2 = self.builder.ins().fmul(va[2], vb[2]);
+                let va = self.load_vr_vec(insn.va128(), types::F32X4);
+                let vb = self.load_vr_vec(insn.vb128(), types::F32X4);
+                let p = self.builder.ins().fmul(va, vb);
+                // Keep exact left-to-right IEEE accumulation order matching the interpreter.
+                let p0 = self.builder.ins().extractlane(p, 0);
+                let p1 = self.builder.ins().extractlane(p, 1);
+                let p2 = self.builder.ins().extractlane(p, 2);
                 let s01 = self.builder.ins().fadd(p0, p1);
                 let mut sum = self.builder.ins().fadd(s01, p2);
                 if insn.opcode == Opcode::Vmsum4fp128 {
-                    let p3 = self.builder.ins().fmul(va[3], vb[3]);
+                    let p3 = self.builder.ins().extractlane(p, 3);
                     sum = self.builder.ins().fadd(sum, p3);
                 }
-                self.store_vr_f32(insn.vd128(), [sum, sum, sum, sum]);
+                let out = self.builder.ins().splat(types::F32X4, sum);
+                self.store_vr_vec(insn.vd128(), out);
                 false
             }
             Opcode::Vand
@@ -2277,21 +2754,19 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb())
                 };
-                for lane in 0..4i32 {
-                    let va = self.load_vr_lane(a, lane);
-                    let vb = self.load_vr_lane(b, lane);
-                    let r = match insn.opcode {
-                        Opcode::Vand | Opcode::Vand128 => self.builder.ins().band(va, vb),
-                        Opcode::Vandc | Opcode::Vandc128 => self.builder.ins().band_not(va, vb),
-                        Opcode::Vor | Opcode::Vor128 => self.builder.ins().bor(va, vb),
-                        Opcode::Vxor | Opcode::Vxor128 => self.builder.ins().bxor(va, vb),
-                        _ => {
-                            let t = self.builder.ins().bor(va, vb);
-                            self.builder.ins().bnot(t)
-                        }
-                    };
-                    self.store_vr_lane(d, lane, r);
-                }
+                let va = self.load_vr_vec(a, types::I32X4);
+                let vb = self.load_vr_vec(b, types::I32X4);
+                let r = match insn.opcode {
+                    Opcode::Vand | Opcode::Vand128 => self.builder.ins().band(va, vb),
+                    Opcode::Vandc | Opcode::Vandc128 => self.builder.ins().band_not(va, vb),
+                    Opcode::Vor | Opcode::Vor128 => self.builder.ins().bor(va, vb),
+                    Opcode::Vxor | Opcode::Vxor128 => self.builder.ins().bxor(va, vb),
+                    _ => {
+                        let t = self.builder.ins().bor(va, vb);
+                        self.builder.ins().bnot(t)
+                    }
+                };
+                self.store_vr_vec(d, r);
                 false
             }
             Opcode::Vspltw | Opcode::Vspltw128 => {
@@ -2301,10 +2776,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.rb())
                 };
-                let lane = self.load_vr_lane(b, i32::from(insn.ra() & 3));
-                for out_lane in 0..4i32 {
-                    self.store_vr_lane(d, out_lane, lane);
-                }
+                let lane = usize::from(insn.ra() & 3);
+                let src = self.load_vr_vec(b, types::I8X16);
+                let v = self.shuffle_bytes(src, src, |m| 4 * lane + m % 4);
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Vspltisw | Opcode::Vspltisw128 => {
@@ -2318,26 +2793,18 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     .builder
                     .ins()
                     .iconst(types::I32, i64::from(insn.simm5()));
-                for out_lane in 0..4i32 {
-                    self.store_vr_lane(d, out_lane, v);
-                }
+                let v = self.builder.ins().splat(types::I32X4, v);
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Vpermwi128 => {
                 self.stats.native_insns += 1;
-                let perm = insn.vperm_imm();
-                let b = insn.vb128();
-                let lanes = [
-                    self.load_vr_lane(b, 0),
-                    self.load_vr_lane(b, 1),
-                    self.load_vr_lane(b, 2),
-                    self.load_vr_lane(b, 3),
-                ];
-                let d = insn.vd128();
-                self.store_vr_lane(d, 0, lanes[((perm >> 6) & 3) as usize]);
-                self.store_vr_lane(d, 1, lanes[((perm >> 4) & 3) as usize]);
-                self.store_vr_lane(d, 2, lanes[((perm >> 2) & 3) as usize]);
-                self.store_vr_lane(d, 3, lanes[(perm & 3) as usize]);
+                let perm = usize::from(insn.vperm_imm());
+                let src = self.load_vr_vec(insn.vb128(), types::I8X16);
+                // Word `j` of the result is word `sel[j]`; words sit in SIMD bytes 4w..4w+3.
+                let sel = [(perm >> 6) & 3, (perm >> 4) & 3, (perm >> 2) & 3, perm & 3];
+                let v = self.shuffle_bytes(src, src, |m| 4 * sel[m / 4] + m % 4);
+                self.store_vr_vec(insn.vd128(), v);
                 false
             }
             Opcode::Vsldoi | Opcode::Vsldoi128 => {
@@ -2352,30 +2819,16 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb(), insn.fc() & 0xF)
                 };
-                // Word `j` of the 8-word concatenation a:b.
-                let word = |s: &mut Self, j: i32| {
-                    if j < 4 {
-                        s.load_vr_lane(a, j)
-                    } else {
-                        s.load_vr_lane(b, j - 4)
-                    }
-                };
-                let (q, r) = (i32::from(sh / 4), i64::from(sh % 4) * 8);
-                let mut out = Vec::with_capacity(4);
-                for i in 0..4 {
-                    let hi = word(self, i + q);
-                    out.push(if r == 0 {
-                        hi
-                    } else {
-                        let lo = word(self, i + q + 1);
-                        let hi = self.builder.ins().ishl_imm_s(hi, r);
-                        let lo = self.builder.ins().ushr_imm_s(lo, 32 - r);
-                        self.builder.ins().bor(hi, lo)
-                    });
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                // Big-endian byte k of the result is byte k + sh of a:b; big-endian byte k of a
+                // register is SIMD byte k ^ 3.
+                let va = self.load_vr_vec(a, types::I8X16);
+                let vb = self.load_vr_vec(b, types::I8X16);
+                let sh = usize::from(sh);
+                let v = self.shuffle_bytes(va, vb, |m| {
+                    let j = (m ^ 3) + sh;
+                    if j < 16 { j ^ 3 } else { 16 + ((j - 16) ^ 3) }
+                });
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Vmrghw | Opcode::Vmrghw128 | Opcode::Vmrglw | Opcode::Vmrglw128 => {
@@ -2390,13 +2843,12 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     2
                 };
-                let a0 = self.load_vr_lane(a, base);
-                let a1 = self.load_vr_lane(a, base + 1);
-                let b0 = self.load_vr_lane(b, base);
-                let b1 = self.load_vr_lane(b, base + 1);
-                for (lane, v) in (0..).zip([a0, b0, a1, b1]) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                // Words a[base], b[base], a[base + 1], b[base + 1]; b's bytes follow a's.
+                let va = self.load_vr_vec(a, types::I8X16);
+                let vb = self.load_vr_vec(b, types::I8X16);
+                let src = [base, 4 + base, base + 1, 4 + base + 1];
+                let v = self.shuffle_bytes(va, vb, |m| 4 * src[m / 4] + m % 4);
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Lvlx | Opcode::Lvlxl | Opcode::Lvlx128 | Opcode::Lvlxl128 => {
@@ -2406,13 +2858,19 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
-                // The bytes from `ea` to the end of its block, moved to the left end.
+                // SIMD byte `m` is PPC big-endian byte `m ^ 3`, taking guest byte `(m ^ 3) + eb`
+                // if `< 16`, else `0`. `swizzle` zeroes lanes with index >= 16.
                 let ea = self.ea_x(insn);
-                let block = self.load_guest_block_be(ea);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xFi64);
+                let ptr = self.guest_ptr(aligned);
+                let raw = self.builder.ins().load(types::I8X16, self.mf_guest, ptr, 0);
                 let eb = self.builder.ins().band_imm_s(ea, 0xF);
-                let bits = self.builder.ins().ishl_imm_s(eb, 3);
-                let v = self.builder.ins().ishl(block, bits);
-                self.store_vr_i128(d, v);
+                let eb8 = self.builder.ins().ireduce(types::I8, eb);
+                let eb_v = self.builder.ins().splat(types::I8X16, eb8);
+                let base = self.const_i8x16([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
+                let idx = self.builder.ins().iadd(base, eb_v);
+                let v = self.builder.ins().swizzle(raw, idx);
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Lvrx | Opcode::Lvrxl | Opcode::Lvrx128 | Opcode::Lvrxl128 => {
@@ -2429,24 +2887,31 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 let load_blk = self.builder.create_block();
                 let zero_blk = self.builder.create_block();
                 let done = self.builder.create_block();
+                self.builder.append_block_param(done, types::I8X16);
                 self.builder.ins().brif(eb, load_blk, &[], zero_blk, &[]);
 
                 self.builder.switch_to_block(load_blk);
-                let block = self.load_guest_block_be(ea);
-                let bits = self.builder.ins().ishl_imm_s(eb, 3);
-                let full = self.builder.ins().iconst(types::I64, 128);
-                let amt = self.builder.ins().isub(full, bits);
-                let v = self.builder.ins().ushr(block, amt);
-                self.store_vr_i128(d, v);
-                self.builder.ins().jump(done, &[]);
+                let aligned = self.builder.ins().band_imm_s(ea, !0xFi64);
+                let ptr = self.guest_ptr(aligned);
+                let raw = self.builder.ins().load(types::I8X16, self.mf_guest, ptr, 0);
+                let eb8 = self.builder.ins().ireduce(types::I8, eb);
+                let eb_v = self.builder.ins().splat(types::I8X16, eb8);
+                // Wrapping `(m ^ 3) + eb - 16`: yields `0..eb` where `(m ^ 3) + eb >= 16`
+                // and `240..255` (>= 16, zeroed by `swizzle`) otherwise.
+                let rmask = self.const_i8x16([
+                    243, 242, 241, 240, 247, 246, 245, 244, 251, 250, 249, 248, 255, 254, 253, 252,
+                ]);
+                let idx = self.builder.ins().iadd(rmask, eb_v);
+                let v = self.builder.ins().swizzle(raw, idx);
+                self.builder.ins().jump(done, &[BlockArg::Value(v)]);
 
                 self.builder.switch_to_block(zero_blk);
-                let zero = self.builder.ins().iconst(types::I32, 0);
-                for lane in 0..4 {
-                    self.store_vr_lane(d, lane, zero);
-                }
-                self.builder.ins().jump(done, &[]);
+                let zero = self.const_i8x16([0; 16]);
+                self.builder.ins().jump(done, &[BlockArg::Value(zero)]);
+
                 self.builder.switch_to_block(done);
+                let res = self.builder.block_params(done)[0];
+                self.store_vr_vec(d, res);
                 false
             }
             Opcode::Stvewx | Opcode::Stvewx128 => {
@@ -2456,6 +2921,8 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
+                // Flush `s` so the dynamic lane-indexed load from `ctx` sees the latest value.
+                self.flush_vr(s);
                 // Lane `(ea >> 2) & 3` of the register sits at byte offset `ea & 0xC`.
                 let ea = self.ea_x(insn);
                 let lane_off = self.builder.ins().band_imm_s(ea, 0xC);
@@ -2480,17 +2947,10 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     (insn.rt(), insn.rb())
                 };
                 let scale = 2.0f32.powi(-i32::from(insn.ra()));
-                let lanes: [Value; 4] = std::array::from_fn(|i| {
-                    let w = self.load_vr_lane(b, i as i32);
-                    let f = self.builder.ins().fcvt_from_sint(types::F32, w);
-                    if scale == 1.0 {
-                        f
-                    } else {
-                        let s = self.builder.ins().f32const(scale);
-                        self.builder.ins().fmul(f, s)
-                    }
-                });
-                self.store_vr_f32(d, lanes);
+                let w = self.load_vr_vec(b, types::I32X4);
+                let f = self.builder.ins().fcvt_from_sint(types::F32X4, w);
+                let out = self.scale_f32x4(f, scale);
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Vctsxs | Opcode::Vcfpsxws128 | Opcode::Vctuxs | Opcode::Vcfpuxws128 => {
@@ -2502,22 +2962,15 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 };
                 let signed = matches!(insn.opcode, Opcode::Vctsxs | Opcode::Vcfpsxws128);
                 let scale = 2.0f32.powi(i32::from(insn.ra()));
-                let vb = self.load_vr_f32(b);
+                let vb = self.load_vr_vec(b, types::F32X4);
+                let f = self.scale_f32x4(vb, scale);
                 // Saturating, truncating, NaN to 0: the same as the interpreter's clamp and `as`.
-                for (lane, f) in (0..).zip(vb) {
-                    let f = if scale == 1.0 {
-                        f
-                    } else {
-                        let s = self.builder.ins().f32const(scale);
-                        self.builder.ins().fmul(f, s)
-                    };
-                    let w = if signed {
-                        self.builder.ins().fcvt_to_sint_sat(types::I32, f)
-                    } else {
-                        self.builder.ins().fcvt_to_uint_sat(types::I32, f)
-                    };
-                    self.store_vr_lane(d, lane, w);
-                }
+                let w = if signed {
+                    self.builder.ins().fcvt_to_sint_sat(types::I32X4, f)
+                } else {
+                    self.builder.ins().fcvt_to_uint_sat(types::I32X4, f)
+                };
+                self.store_vr_vec(d, w);
                 false
             }
             Opcode::Vrfin | Opcode::Vrfin128 | Opcode::Vrfim | Opcode::Vrfim128 => {
@@ -2527,15 +2980,13 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.rb())
                 };
-                let vb = self.load_vr_f32(b);
-                let out = vb.map(|f| {
-                    if matches!(insn.opcode, Opcode::Vrfin | Opcode::Vrfin128) {
-                        self.builder.ins().nearest(f)
-                    } else {
-                        self.builder.ins().floor(f)
-                    }
-                });
-                self.store_vr_f32(d, out);
+                let vb = self.load_vr_vec(b, types::F32X4);
+                let out = if matches!(insn.opcode, Opcode::Vrfin | Opcode::Vrfin128) {
+                    self.builder.ins().nearest(vb)
+                } else {
+                    self.builder.ins().floor(vb)
+                };
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Vmaxfp | Opcode::Vmaxfp128 | Opcode::Vminfp | Opcode::Vminfp128 => {
@@ -2550,54 +3001,51 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     FloatCC::LessThan
                 };
-                let va = self.load_vr_f32(a);
-                let vb = self.load_vr_f32(b);
+                let va = self.load_vr_vec(a, types::F32X4);
+                let vb = self.load_vr_vec(b, types::F32X4);
                 // Rust's `max`/`min`, as the interpreter does: a NaN operand yields the other one.
-                let mut out = va;
-                for i in 0..4 {
-                    let pick_a = self.builder.ins().fcmp(cc, va[i], vb[i]);
-                    let r = self.builder.ins().select(pick_a, va[i], vb[i]);
-                    let b_nan = self.builder.ins().fcmp(FloatCC::Unordered, vb[i], vb[i]);
-                    out[i] = self.builder.ins().select(b_nan, va[i], r);
-                }
-                self.store_vr_f32(d, out);
+                let pick_a = self.builder.ins().fcmp(cc, va, vb);
+                let pick_a = self.builder.ins().bitcast(types::F32X4, self.mf_guest, pick_a);
+                let r = self.builder.ins().bitselect(pick_a, va, vb);
+                let b_nan = self.builder.ins().fcmp(FloatCC::Unordered, vb, vb);
+                let b_nan = self.builder.ins().bitcast(types::F32X4, self.mf_guest, b_nan);
+                let out = self.builder.ins().bitselect(b_nan, va, r);
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Vmaddfp => {
                 self.stats.native_insns += 1;
-                let va = self.load_vr_f32(insn.ra());
-                let vb = self.load_vr_f32(insn.rb());
-                let vc = self.load_vr_f32(insn.fc());
-                let mut out = va;
-                for i in 0..4 {
-                    let p = self.builder.ins().fmul(va[i], vc[i]);
-                    out[i] = self.builder.ins().fadd(p, vb[i]);
-                }
-                self.store_vr_f32(insn.rt(), out);
+                let va = self.load_vr_vec(insn.ra(), types::F32X4);
+                let vb = self.load_vr_vec(insn.rb(), types::F32X4);
+                let vc = self.load_vr_vec(insn.fc(), types::F32X4);
+                let p = self.builder.ins().fmul(va, vc);
+                let out = self.builder.ins().fadd(p, vb);
+                self.store_vr_vec(insn.rt(), out);
                 false
             }
             Opcode::Vaddsws | Opcode::Vsubsws => {
                 self.stats.native_insns += 1;
-                let mut out = Vec::with_capacity(4);
-                for lane in 0..4 {
-                    let a = self.load_vr_lane(insn.ra(), lane);
-                    let b = self.load_vr_lane(insn.rb(), lane);
-                    let a = self.builder.ins().sextend(types::I64, a);
-                    let b = self.builder.ins().sextend(types::I64, b);
-                    let s = if insn.opcode == Opcode::Vaddsws {
-                        self.builder.ins().iadd(a, b)
-                    } else {
-                        self.builder.ins().isub(a, b)
-                    };
-                    let hi = self.builder.ins().iconst(types::I64, i64::from(i32::MAX));
-                    let lo = self.builder.ins().iconst(types::I64, i64::from(i32::MIN));
-                    let s = self.builder.ins().smin(s, hi);
-                    let s = self.builder.ins().smax(s, lo);
-                    out.push(self.builder.ins().ireduce(types::I32, s));
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(insn.rt(), lane, v);
-                }
+                let va = self.load_vr_vec(insn.ra(), types::I32X4);
+                let vb = self.load_vr_vec(insn.rb(), types::I32X4);
+                let (res, ovf) = if insn.opcode == Opcode::Vaddsws {
+                    let s = self.builder.ins().iadd(va, vb);
+                    let x1 = self.builder.ins().bxor(va, s);
+                    let x2 = self.builder.ins().bxor(vb, s);
+                    (s, self.builder.ins().band(x1, x2))
+                } else {
+                    let d = self.builder.ins().isub(va, vb);
+                    let x1 = self.builder.ins().bxor(va, vb);
+                    let x2 = self.builder.ins().bxor(va, d);
+                    (d, self.builder.ins().band(x1, x2))
+                };
+                // Sign bit of `ovf` marks signed 32-bit overflow; clamp to i32::MAX / i32::MIN.
+                let mask = self.builder.ins().sshr_imm_s(ovf, 31);
+                let sign = self.builder.ins().sshr_imm_s(va, 31);
+                let kmax = self.builder.ins().iconst(types::I32, i64::from(i32::MAX));
+                let kmax = self.builder.ins().splat(types::I32X4, kmax);
+                let sat = self.builder.ins().bxor(sign, kmax);
+                let out = self.builder.ins().bitselect(mask, sat, res);
+                self.store_vr_vec(insn.rt(), out);
                 false
             }
             Opcode::Vsububs
@@ -2666,21 +3114,24 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.rb())
                 };
-                let first = if matches!(insn.opcode, Opcode::Vupkhsh | Opcode::Vupkhsh128) {
-                    0
+                let base = if matches!(insn.opcode, Opcode::Vupkhsh | Opcode::Vupkhsh128) {
+                    0usize
                 } else {
-                    2
+                    4usize
                 };
-                let words = [self.load_vr_lane(b, first), self.load_vr_lane(b, first + 1)];
-                let mut out = Vec::with_capacity(4);
-                for w in words {
-                    out.push(self.builder.ins().sshr_imm_s(w, 16));
-                    let low = self.builder.ins().ishl_imm_s(w, 16);
-                    out.push(self.builder.ins().sshr_imm_s(low, 16));
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                let v = self.load_vr_vec(b, types::I8X16);
+                // Put BE halfwords `base..base+4` into SIMD halfwords `0..4`; BE halfword `h`
+                // sits at SIMD halfword `h ^ 1`.
+                let x = self.shuffle_bytes(v, v, |m| {
+                    if m < 8 {
+                        2 * ((base + m / 2) ^ 1) + (m % 2)
+                    } else {
+                        0
+                    }
+                });
+                let x16 = self.builder.ins().bitcast(types::I16X8, self.mf_bitcast, x);
+                let r = self.builder.ins().swiden_low(x16);
+                self.store_vr_vec(d, r);
                 false
             }
             Opcode::Vpkuwus | Opcode::Vpkuwus128 => {
@@ -2690,19 +3141,17 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb())
                 };
-                let max = self.builder.ins().iconst(types::I32, 0xFFFF);
-                let mut out = Vec::with_capacity(4);
-                for (src, first) in [(a, 0), (a, 2), (b, 0), (b, 2)] {
-                    let hi = self.load_vr_lane(src, first);
-                    let lo = self.load_vr_lane(src, first + 1);
-                    let hi = self.builder.ins().umin(hi, max);
-                    let lo = self.builder.ins().umin(lo, max);
-                    let hi = self.builder.ins().ishl_imm_s(hi, 16);
-                    out.push(self.builder.ins().bor(hi, lo));
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                let va = self.load_vr_vec(a, types::I32X4);
+                let vb = self.load_vr_vec(b, types::I32X4);
+                let cmax = self.builder.ins().iconst(types::I32, 0xFFFF);
+                let cmax = self.builder.ins().splat(types::I32X4, cmax);
+                let va = self.builder.ins().umin(va, cmax);
+                let vb = self.builder.ins().umin(vb, cmax);
+                let p = self.builder.ins().unarrow(va, vb);
+                let p8 = self.builder.ins().bitcast(types::I8X16, self.mf_bitcast, p);
+                // Swap adjacent halfwords inside each 32-bit word into host word order.
+                let r = self.shuffle_bytes(p8, p8, |m| m ^ 2);
+                self.store_vr_vec(d, r);
                 false
             }
             Opcode::Vpkuhus | Opcode::Vpkuhus128 => {
@@ -2727,14 +3176,18 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
             Opcode::Vrlimi128 => {
                 self.stats.native_insns += 1;
                 let (d, b) = (insn.vd128(), insn.vb128());
-                let (mask, rot) = (insn.ra(), i32::from(insn.vx128_z()));
-                let picked: Vec<_> = (0..4)
-                    .filter(|i| (mask >> (3 - i)) & 1 != 0)
-                    .map(|i| (i, self.load_vr_lane(b, (i + rot) & 3)))
-                    .collect();
-                for (lane, v) in picked {
-                    self.store_vr_lane(d, lane, v);
-                }
+                let (mask, rot) = (insn.ra(), usize::from(insn.vx128_z()));
+                let vd = self.load_vr_vec(d, types::I8X16);
+                let vb = self.load_vr_vec(b, types::I8X16);
+                let src: [usize; 4] = std::array::from_fn(|i| {
+                    if (mask >> (3 - i)) & 1 != 0 {
+                        4 + ((i + rot) & 3)
+                    } else {
+                        i
+                    }
+                });
+                let v = self.shuffle_bytes(vd, vb, |m| 4 * src[m / 4] + m % 4);
+                self.store_vr_vec(d, v);
                 false
             }
             Opcode::Vspltisb | Opcode::Vspltish => {
@@ -2744,10 +3197,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     u32::from(insn.simm5() as i16 as u16) * 0x0001_0001
                 };
-                let v = self.builder.ins().iconst(types::I32, i64::from(word));
-                for lane in 0..4 {
-                    self.store_vr_lane(insn.rt(), lane, v);
-                }
+                let w = self.builder.ins().iconst(types::I32, i64::from(word));
+                let v = self.builder.ins().splat(types::I32X4, w);
+                self.store_vr_vec(insn.rt(), v);
                 false
             }
             Opcode::Vcmpgtub | Opcode::Vcmpgtsb => {
@@ -2850,23 +3302,12 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb())
                 };
-                let max = self.builder.ins().iconst(types::I32, 0x7FFF);
-                let min = self.builder.ins().iconst(types::I32, i64::from(-0x8000i32 as u32));
-                let mut out = Vec::with_capacity(4);
-                for (src, first) in [(a, 0), (a, 2), (b, 0), (b, 2)] {
-                    let mut half = [max; 2];
-                    for (h, lane) in half.iter_mut().zip(first..) {
-                        let w = self.load_vr_lane(src, lane);
-                        let w = self.builder.ins().smin(w, max);
-                        *h = self.builder.ins().smax(w, min);
-                    }
-                    let hi = self.builder.ins().ishl_imm_s(half[0], 16);
-                    let lo = self.builder.ins().band_imm_s(half[1], 0xFFFF);
-                    out.push(self.builder.ins().bor(hi, lo));
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                let va = self.load_vr_vec(a, types::I32X4);
+                let vb = self.load_vr_vec(b, types::I32X4);
+                let p = self.builder.ins().snarrow(va, vb);
+                let p8 = self.builder.ins().bitcast(types::I8X16, self.mf_bitcast, p);
+                let r = self.shuffle_bytes(p8, p8, |m| m ^ 2);
+                self.store_vr_vec(d, r);
                 false
             }
             Opcode::Vperm | Opcode::Vperm128 => {
@@ -2903,16 +3344,11 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     (insn.rt(), insn.ra(), insn.rb(), insn.fc())
                 };
-                let mut out = Vec::with_capacity(4);
-                for lane in 0..4 {
-                    let x = self.load_vr_lane(a, lane);
-                    let y = self.load_vr_lane(b, lane);
-                    let m = self.load_vr_lane(c, lane);
-                    out.push(self.builder.ins().bitselect(m, y, x));
-                }
-                for (lane, v) in (0..).zip(out) {
-                    self.store_vr_lane(d, lane, v);
-                }
+                let va = self.load_vr_vec(a, types::I32X4);
+                let vb = self.load_vr_vec(b, types::I32X4);
+                let vc = self.load_vr_vec(c, types::I32X4);
+                let out = self.builder.ins().bitselect(vc, vb, va);
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Lvsl | Opcode::Lvsl128 | Opcode::Lvsr | Opcode::Lvsr128 => {
@@ -2923,23 +3359,18 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     insn.rt()
                 };
                 let ea = self.ea_x(insn);
-                let ea32 = self.builder.ins().ireduce(types::I32, ea);
-                let eb = self.builder.ins().band_imm_s(ea32, 0xF);
-                let sh = if matches!(insn.opcode, Opcode::Lvsl | Opcode::Lvsl128) {
-                    eb
+                let eb = self.builder.ins().band_imm_s(ea, 0xF);
+                let eb8 = self.builder.ins().ireduce(types::I8, eb);
+                let sh8 = if matches!(insn.opcode, Opcode::Lvsl | Opcode::Lvsl128) {
+                    eb8
                 } else {
-                    let c16 = self.builder.ins().iconst(types::I32, 16);
-                    self.builder.ins().isub(c16, eb)
+                    let c16 = self.builder.ins().iconst(types::I8, 16);
+                    self.builder.ins().isub(c16, eb8)
                 };
-                // Byte k is sh + k; at most 31, so no byte carries into the next.
-                let base = self.builder.ins().imul_imm_s(sh, 0x0101_0101);
-                for lane in 0..4 {
-                    let v = self
-                        .builder
-                        .ins()
-                        .iadd_imm_s(base, 0x0001_0203 + 0x0404_0404 * i64::from(lane));
-                    self.store_vr_lane(d, lane, v);
-                }
+                let sh_v = self.builder.ins().splat(types::I8X16, sh8);
+                let base = self.const_i8x16([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]);
+                let out = self.builder.ins().iadd(sh_v, base);
+                self.store_vr_vec(d, out);
                 false
             }
             Opcode::Stvlx | Opcode::Stvlxl | Opcode::Stvlx128 | Opcode::Stvlxl128 => {
@@ -2949,29 +3380,50 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
-                // The register's first 16 - (ea & 15) bytes go from `ea` to the end of its block.
+                // Anchor `s` with a side-effecting store in the dominating block so Cranelift's
+                // egraph elaborator never clones the pure VMX expression tree that computed `s`
+                // into `whole` and each `store_block_chunk` sibling arm.
+                self.flush_vr(s);
                 let ea = self.ea_x(insn);
                 let aligned = self.builder.ins().band_imm_s(ea, !0xF);
                 let eb = self.builder.ins().band_imm_s(ea, 0xF);
-                let v = self.load_vr_i128(s);
-                let bits = self.builder.ins().ishl_imm_s(eb, 3);
-                let block = self.builder.ins().ushr(v, bits);
                 let whole = self.builder.create_block();
                 let part = self.builder.create_block();
                 let done = self.builder.create_block();
                 self.builder.ins().brif(eb, part, &[], whole, &[]);
 
                 self.builder.switch_to_block(whole);
-                let (lo, hi) = self.builder.ins().isplit(v);
-                let hi = self.builder.ins().bswap(hi);
-                let lo = self.builder.ins().bswap(lo);
+                let wv = self.builder.ins().load(
+                    types::I8X16,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::vr(s & 127),
+                );
+                let raw = self.shuffle_bytes(wv, wv, |m| m ^ 3);
                 let ptr = self.guest_ptr(aligned);
-                self.builder.ins().store(self.mf_guest, hi, ptr, 0);
-                self.builder.ins().store(self.mf_guest, lo, ptr, 8);
+                self.builder.ins().store(self.mf_guest, raw, ptr, 0);
                 self.builder.ins().jump(done, &[]);
 
                 // Naturally aligned pieces from `eb` up to 16.
                 self.builder.switch_to_block(part);
+                let hi = self.builder.ins().load(
+                    types::I64,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::vr(s & 127),
+                );
+                let lo = self.builder.ins().load(
+                    types::I64,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::vr(s & 127) + 8,
+                );
+                // Reassemble big-endian i128 from the 4 host-endian 32-bit lanes `[w0, w1, w2, w3]`.
+                let hi_be = self.builder.ins().rotl_imm_s(hi, 32);
+                let lo_be = self.builder.ins().rotl_imm_s(lo, 32);
+                let pv = self.builder.ins().iconcat(lo_be, hi_be);
+                let bits = self.builder.ins().ishl_imm_s(eb, 3);
+                let block = self.builder.ins().ushr(pv, bits);
                 let mut p = eb;
                 for size in [1, 2, 4, 8] {
                     let cond = self.builder.ins().band_imm_s(p, size);
@@ -2988,21 +3440,35 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 } else {
                     insn.rt()
                 };
-                // The register's last ea & 15 bytes go to the start of the block; an aligned
-                // `ea` stores nothing.
+                // Anchor `s` before branching so `store_block_chunk` arms cannot clone its DAG.
+                self.flush_vr(s);
                 let ea = self.ea_x(insn);
                 let aligned = self.builder.ins().band_imm_s(ea, !0xF);
                 let eb = self.builder.ins().band_imm_s(ea, 0xF);
-                let v = self.load_vr_i128(s);
                 let parts = self.builder.create_block();
                 let done = self.builder.create_block();
                 self.builder.ins().brif(eb, parts, &[], done, &[]);
 
                 self.builder.switch_to_block(parts);
+                let hi = self.builder.ins().load(
+                    types::I64,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::vr(s & 127),
+                );
+                let lo = self.builder.ins().load(
+                    types::I64,
+                    self.mf_trusted,
+                    self.ctx,
+                    ctx_offset::vr(s & 127) + 8,
+                );
+                let hi_be = self.builder.ins().rotl_imm_s(hi, 32);
+                let lo_be = self.builder.ins().rotl_imm_s(lo, 32);
+                let pv = self.builder.ins().iconcat(lo_be, hi_be);
                 let bits = self.builder.ins().ishl_imm_s(eb, 3);
                 let full = self.builder.ins().iconst(types::I64, 128);
                 let amt = self.builder.ins().isub(full, bits);
-                let block = self.builder.ins().ishl(v, amt);
+                let block = self.builder.ins().ishl(pv, amt);
                 let mut p = self.builder.ins().iconst(types::I64, 0);
                 for size in [8, 4, 2, 1] {
                     let cond = self.builder.ins().band_imm_s(eb, size);

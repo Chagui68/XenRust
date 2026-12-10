@@ -940,8 +940,29 @@ fn cmd_run(
     } else {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut next_dump = Instant::now();
+        // XENRUST_VIDEO_FPS: k_8 planes uploaded each second (3 per VP8 video frame: Y, U, V).
+        let video_fps = std::env::var_os("XENRUST_VIDEO_FPS").is_some();
+        let (mut next_count, mut last_planes, mut last_swaps) =
+            (Instant::now() + Duration::from_secs(1), 0, 0);
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+            if video_fps && Instant::now() >= next_count {
+                next_count += Duration::from_secs(1);
+                let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                let planes = g
+                    .renderer
+                    .as_ref()
+                    .map_or(0, |r| r.stats.uploads.get(&2).copied().unwrap_or(0));
+                let swaps = g.renderer.as_ref().map_or(0, |r| r.stats.swaps);
+                println!(
+                    "[video] {}s: {} k_8 planes, {} swaps",
+                    t0.elapsed().as_secs(),
+                    planes - last_planes,
+                    swaps - last_swaps,
+                );
+                last_planes = planes;
+                last_swaps = swaps;
+            }
             if let Some(dir) = &dump_dir
                 && Instant::now() >= next_dump
                 && let Some(frame) = rt.latest_frame()

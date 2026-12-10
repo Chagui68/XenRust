@@ -467,5 +467,62 @@ draw ponga nada en las arenas. Los formatos de un byte por texel se decodifican 
 nombran la textura vieja: sigue creando una textura por cuadro de video.
 Consequences: La misma partida larga pasa de 5 "Out of Memory" a 0. Plano Y de 1280x720: 13.8 ms a
 4.1 ms (tiled) y 2.5 ms (lineal). Un envío extra del encoder por textura que cambia (2-3 por cuadro
-de video). El video sigue lento: el decodificador Bink del juego corre en código invitado en 3 hilos
-y no llega a 30 cuadros/s.
+de video). El video sigue lento: el decodificador del juego corre en código invitado en 3 hilos y no
+llega a 25 cuadros/s en las escenas densas.
+
+## ADR-030: Video VP8 fluido a 25 fps nativos: VMX128 SIMD completo, caché de registros, GPR SSA, tabla directa de funciones y `k_8` por bloques de 8
+Status: accepted (2026-12-10)
+Context: En "Happy" el video de fondo iba entrecortado (media 15.3 fps con congelamientos de ~1 s).
+El desensamblado de `default_pe.bin` demostró que el motor usa Pleo WebM/VP8 (no Bink:
+`pleo::DecoderWebM::DecodeVideoFrame` en `0x82CA92C0`, `vp8_mt_decode_mb_rows` en `0x82CFE618`,
+`vp8_decode_frame_mt` en `0x82CFFC10`). En `0x82CA93F4..0x82CA941C`, si el decodificador se atrasa
+un solo cuadro (`frameToDecode < currentDisplayFrame`), Pleo pone `copyToConsumer = false` (sube 0
+planos `k_8`) y si acumula >5 cuadros llama a `SeekAhead(5)` (`0x82CA9228`) saltando ~1 s al
+próximo keyframe: una caída del 10% en la velocidad de VP8 se convierte en un congelamiento visible
+de 1 segundo. El perfilador de CPU señaló cuatro cuellos:
+1. Las funciones calientes de VP8 (`0x82AB2A28`, `0x82AB2ED8`, `0x82AB31E0`, `0x82AB34D8`,
+   `0x82AB6DE8`, `0x82AB6B38`) seguían emitiendo cargas/tiendas VMX128 (`lvx`/`stvx`/`lvlx`/`lvrx`),
+   desempaquetados (`vupkhsh`/`vupklsh`), empaquetados (`vpkswss`/`vpkuwus`), saturaciones
+   (`vaddsws`/`vsubsws`), producto punto (`vmsum3fp128`/`vmsum4fp128`) y `vsel`/`vrlimi128` como
+   escalares con desplazamientos de `i128` y recarga/guardado contra `CpuContext` en cada instrucción.
+2. Los decodificadores entrópicos de VP8 (`0x82D03B08`, 230 ramas; `0x82D05888`, 418 ramas) recargaban
+   GPRs de `CpuContext` en cada bloque básico.
+3. En la compilación con Cranelift 0.138, mantener árboles puros SSA a través de ramas hermanas
+   (`stvlx`/`stvrx` o `stw` con rama MMIO) provocaba que el paso `egraph` clonara el árbol completo en
+   cada brazo (p. ej. `sub_82AB6DE8` crecía 10× de 19 KB a 197 KB).
+4. En el runtime, `lookup_compiled` (búsqueda binaria) consumía 9.0% del hilo principal,
+   `KeDelayExecutionThread(0)` se invocaba 30.9 M veces (bucle de sincronización de filas VP8 en
+   `0x82CFE9F8`), y `to_rgba8` para `k_8` calculaba `tiled_2d` píxel por píxel.
+Decision:
+1. Completar la traducción SIMD de 128 bits (`I8X16`/`I16X8`/`I32X4`/`F32X4`) en
+   `crates/recomp/src/translate.rs` (partiendo de la base SIMD flotante/palabra iniciada por Claude)
+   para cargas/tiendas alineadas y no alineadas (`swizzle` + ruta rápida alineada en `stvlx`),
+   desempaquetado/empaquetado, aritmética saturada sin ramas, `vsel`, `vrlimi128`, `lvsl`/`lvsr` y
+   `vmsum3fp128`/`vmsum4fp128`, con `MemFlags::trusted` sobre `CpuContext::vr`.
+2. Añadir caché de registros write-back por bloque básico (`gpr`/`fpr`/`vr`/`cr`/`xer`), anclando
+   `flush_vr(s)` antes de `stvlx`/`stvrx` y `flush_gpr(rt)` antes de `store_guest_be32_mmio` para
+   evitar la clonación de `egraph` en ramas hermanas, más bloques MMIO marcados como fríos
+   (`set_cold_block`).
+3. Promover GPRs a variables SSA de función completa (`declare_var`) en funciones multibloque con
+   baja densidad de llamadas (`2 <= bloques <= 700` y `insns >= call_sites * 40`), manteniendo los
+   registros de bucle de `0x82D03B08` y `0x82D05888` en registros x64 sin inflar funciones puente
+   llenas de `bl`.
+4. En `crates/kernel/src/runtime.rs`, reemplazar la búsqueda binaria de `lookup_compiled` por una
+   tabla directa O(1) indexada por `(guest_addr - base) >> 2` (con respaldo a búsqueda binaria para
+   tablas dispersas y `AtomicBool` para evitar el mutex cuando no hay funciones dinámicas).
+5. En `crates/kernel/src/xboxkrnl.rs`, reemplazar `Sleep(0)` por `yield_sleep_zero()` (7 vueltas de
+   16× `spin_loop()` por cada `yield_now()`, sin `thread::sleep`, cuya granularidad de ~1-2 ms en
+   Windows introducía 17 cortes de audio).
+6. En `crates/gpu/src/texture.rs`, decodificar `k_8` en bloques horizontales de 8 píxeles contiguos
+   con LUT en pila (`[[u8; 4]; 256]`), aprovechando que en `tiled_2d(..., bpb_log2=0)` los 3 bits
+   bajos de `x` son contiguos en memoria.
+Se descartó dormir 50 µs en `Sleep(0)` (empeoró el audio y frenó la sincronización de filas VP8) y
+se descartó activar GPR SSA sin filtro de densidad de llamadas (hacía crecer `jd2015.obj` de ~108 a
+177 MiB por guardar/recargar en cada `bl`).
+Consequences: En "Happy" (175 s, `XENRUST_FAKE_PLAYER=1`, `XENRUST_VIDEO_FPS=1`, `run_opt3.log`):
+video clavado en los **25 fps nativos** sin cortes durante **20 s seguidos** (126-145 s: **69-78
+planos `k_8`/s**, **51-60 swaps/s**) y, tras la autopausa del jugador falso, **25 s seguidos**
+(151-175 s: **66-81 planos `k_8`/s**, **52-61 swaps/s**). `lookup_compiled`: **9.0% -> 1.2%** en el
+hilo principal (**7.5× menos**). `0x005A`: **30.9 M -> 8.5 M** (**-72%**). `texture decode`:
+**12.39 s -> 7.62 s** (**-38%**). 0 OOM de wgpu, 2 cortes de audio, **177/177 tests** del workspace
+en verde (+8 tests nuevos, incluidos 3 diferenciales contra el intérprete).

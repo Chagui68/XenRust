@@ -125,15 +125,37 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     let (w, h) = (t.width as usize, t.height as usize);
     let mut out = vec![0u8; w * h * 4];
     if t.block()? == (1, 0) {
-        // One byte per texel (the video planes): a table instead of decoding every texel.
-        let lut: Vec<[u8; 4]> = (0..=255u8)
-            .map(|v| swizzle(texel(t.format, &[v]), t.swizzle, 0, 255))
-            .collect();
-        for_each_block(data, t, |(x, _), y, b| {
-            if x < w && y < h {
-                out[(y * w + x) * 4..][..4].copy_from_slice(&lut[usize::from(b[0])]);
+        // One byte per texel (e.g. 1280x720 Y and 640x360 U/V video planes):
+        // in both linear and `tiled_2d` (bpb_log2 = 0), every 8 horizontally aligned pixels
+        // `(x8..x8+8, y)` are 8 contiguous bytes in guest RAM, so compute the address once per 8 px.
+        let lut: [[u8; 4]; 256] =
+            std::array::from_fn(|v| swizzle(texel(t.format, &[v as u8]), t.swizzle, 0, 255));
+        let pitch = t.pitch.max(t.width);
+        let pitch_aligned = pitch.next_multiple_of(32);
+        let row_bytes = (pitch as usize).next_multiple_of(256);
+        let (ox, oy) = t.base_offset(1);
+        debug_assert!(ox.is_multiple_of(8));
+        for y in 0..h {
+            let gy = y as u32 + oy;
+            let row_out = &mut out[y * w * 4..(y + 1) * w * 4];
+            let mut x = 0usize;
+            while x < w {
+                let gx = x as u32 + ox;
+                let off = if t.tiled {
+                    tiled_2d(gx, gy, pitch_aligned, 0) as usize
+                } else {
+                    gy as usize * row_bytes + gx as usize
+                };
+                let count = (w - x).min(8);
+                if let Some(src) = data.get(off..off + count) {
+                    let dst = &mut row_out[x * 4..(x + count) * 4];
+                    for (px, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                        *px = lut[usize::from(b)];
+                    }
+                }
+                x += 8;
             }
-        });
+        }
         return Some(out);
     }
     let bw = for_each_block(data, t, |bx, by, block| {
@@ -650,5 +672,48 @@ mod tests {
         data[..2].copy_from_slice(&0xF800u16.to_be_bytes());
         let rgba = to_rgba8(&data, &t).expect("565 decodes");
         assert_eq!(rgba, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn k8_chunked_fast_path_matches_per_texel_decode_for_tiled_linear_and_packed() {
+        for &(tiled, packed, w, h) in &[
+            (true, false, 64u32, 36u32),
+            (true, false, 13, 9),
+            (true, true, 16, 16),
+            (true, true, 32, 16),
+            (false, false, 37, 5),
+        ] {
+            let t = TextureFetch {
+                format: 2,
+                endian: 0,
+                tiled,
+                pitch: w.next_multiple_of(32),
+                width: w,
+                height: h,
+                dimension: 1,
+                swizzle: (4 << 3) | (5 << 6),
+                packed_mips: packed,
+                ..TextureFetch::default()
+            };
+            let ext = t.guest_extent().expect("k8 extent");
+            let data: Vec<u8> = (0..ext).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let fast = to_rgba8(&data, &t).expect("fast k8");
+            let mut slow = vec![0u8; (w * h * 4) as usize];
+            for_each_block(&data, &t, |(x, _), y, b| {
+                if x < w as usize && y < h as usize {
+                    slow[(y * w as usize + x) * 4..][..4].copy_from_slice(&swizzle(
+                        super::texel(t.format, b),
+                        t.swizzle,
+                        0,
+                        255,
+                    ));
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                fast, slow,
+                "mismatch for tiled={tiled} packed={packed} {w}x{h}"
+            );
+        }
     }
 }
