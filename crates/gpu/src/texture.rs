@@ -36,6 +36,8 @@ pub struct TextureFetch {
     pub swizzle: u32,
     /// Small mip levels share one packed tail tile; see `base_offset`.
     pub packed_mips: bool,
+    /// `num_format`: samples are whole numbers (0..65535 for k_16), not 0..1.
+    pub integer: bool,
 }
 
 impl TextureFetch {
@@ -57,6 +59,7 @@ impl TextureFetch {
             dimension,
             swizzle: (d[3] >> 1) & 0xFFF,
             packed_mips: (d[5] >> 11) & 1 != 0,
+            integer: d[3] & 1 != 0,
         }
     }
 
@@ -119,12 +122,51 @@ pub fn read_rgba8(mem: &xenrust_cpu::GuestMemory, t: &TextureFetch) -> Option<Ve
 // shortcut: base level only, signed and gamma formats read as unsigned; upgrade when a texture
 // shows wrong.
 pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
+    let (w, h) = (t.width as usize, t.height as usize);
+    let mut out = vec![0u8; w * h * 4];
+    let bw = for_each_block(data, t, |bx, by, block| {
+        let texels = decode_block(t.format, block);
+        for (i, c) in texels.iter().enumerate().take(bx.1 * bx.1) {
+            let (x, y) = (bx.0 + i % bx.1, by + i / bx.1);
+            if x < w && y < h {
+                let o = (y * w + x) * 4;
+                out[o..o + 4].copy_from_slice(&swizzle(*c, t.swizzle, 0, 255));
+            }
+        }
+    });
+    bw.map(|_| out)
+}
+
+/// k_16 at full precision as RGBA32 floats (little-endian): the value itself for an integer
+/// fetch, else value / 65535, where `to_rgba8` keeps only the high byte. JD2015's Kinect
+/// silhouette samples k_16 as integers and reads the player index from the low 3 bits.
+// shortcut: k_16 only; other 16-bit formats still go through RGBA8 until one shows wrong.
+pub fn k16_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
+    if t.format != 24 {
+        return None;
+    }
+    let scale = if t.integer { 1.0 } else { 1.0 / 65535.0 };
+    let w = t.width as usize;
+    let mut out = vec![0u8; w * t.height as usize * 16];
+    for_each_block(data, t, |(x, _), y, b| {
+        let v = f32::from(u16::from_le_bytes([b[0], b[1]])) * scale;
+        let px = swizzle([v; 4], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
+        out[(y * w + x) * 16..][..16].copy_from_slice(px.as_flattened());
+    })?;
+    Some(out)
+}
+
+/// Calls `f((x, block width), y, little-endian bytes)` for each block of the base level of `t`
+/// inside `data`; `None` for formats without a known block size.
+fn for_each_block(
+    data: &[u8],
+    t: &TextureFetch,
+    mut f: impl FnMut((usize, usize), usize, &[u8]),
+) -> Option<()> {
     let (bw, bpb_log2) = t.block()?;
     let bpb = 1usize << bpb_log2;
-    let (w, h) = (t.width as usize, t.height as usize);
     let pitch = t.pitch.max(t.width).div_ceil(bw);
     let row_bytes = ((pitch as usize) << bpb_log2).next_multiple_of(256);
-    let mut out = vec![0u8; w * h * 4];
     let mut block = [0u8; 16];
     let (ox, oy) = t.base_offset(bw);
     for by in 0..t.height.div_ceil(bw) {
@@ -140,20 +182,14 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
             };
             block[..bpb].copy_from_slice(src);
             swap_endian(&mut block[..bpb], t.endian);
-            let texels = decode_block(t.format, &block[..bpb]);
-            for (i, c) in texels.iter().enumerate().take((bw * bw) as usize) {
-                let (x, y) = (
-                    (bx * bw) as usize + i % bw as usize,
-                    (by * bw) as usize + i / bw as usize,
-                );
-                if x < w && y < h {
-                    let o = (y * w + x) * 4;
-                    out[o..o + 4].copy_from_slice(&swizzle(*c, t.swizzle));
-                }
-            }
+            f(
+                ((bx * bw) as usize, bw as usize),
+                (by * bw) as usize,
+                &block[..bpb],
+            );
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// Xenos `GpuSwap` on guest bytes, leaving them little-endian.
@@ -177,11 +213,11 @@ pub(crate) fn swap_endian(b: &mut [u8], endian: u32) {
     }
 }
 
-fn swizzle(c: [u8; 4], sw: u32) -> [u8; 4] {
+fn swizzle<T: Copy>(c: [T; 4], sw: u32, zero: T, one: T) -> [T; 4] {
     std::array::from_fn(|i| match (sw >> (3 * i)) & 7 {
         s @ 0..=3 => c[s as usize],
-        4 => 0,
-        5 => 255,
+        4 => zero,
+        5 => one,
         _ => c[i],
     })
 }
@@ -415,8 +451,26 @@ mod tests {
                 dimension: 1,
                 swizzle: 2 | (1 << 3) | (5 << 9),
                 packed_mips: false,
+                integer: false,
             }
         );
+    }
+
+    #[test]
+    fn k16_keeps_its_low_bits_and_reads_whole_numbers_when_integer() {
+        // JD2015's Kinect silhouette samples k_16 as integers (fetch dword 3 bit 0) and takes the
+        // player index from the low 3 bits: depth 2500 mm << 3 | player 1, then an empty pixel.
+        let mut d = [2 | 1 << 22, 24 | 1 << 6, 1, 0x688 << 1 | 1, 0, 1 << 9];
+        let mut row = vec![0u8; 256];
+        row[..2].copy_from_slice(&(2500u16 << 3 | 1).to_be_bytes());
+        let px = |v: f32| v.to_le_bytes().repeat(4);
+        let t = TextureFetch::decode(d);
+        assert!(t.integer);
+        let want = [px(20001.0), px(0.0)].concat();
+        assert_eq!(k16_to_rgba32f(&row, &t), Some(want));
+        d[3] &= !1;
+        let want = [px(20001.0 / 65535.0), px(0.0)].concat();
+        assert_eq!(k16_to_rgba32f(&row, &TextureFetch::decode(d)), Some(want));
     }
 
     fn argb_fetch(tiled: bool, w: u32, h: u32) -> TextureFetch {
@@ -432,6 +486,7 @@ mod tests {
             // D3D A8R8G8B8: X = B, Y = G, Z = R, W = A after the 8in32 swap.
             swizzle: 2 | (1 << 3) | (3 << 9),
             packed_mips: false,
+            integer: false,
         }
     }
 

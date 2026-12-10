@@ -66,6 +66,8 @@ pub fn skeleton_from_pose(p: &Pose) -> Skeleton {
         let ((pa, sa), (pb, sb)) = (one(a), one(b));
         (lerp(pa, pb, 0.5), sa.min(sb))
     };
+    // A hand: between pinky and index, tracked while its wrist is (fingertips rate low in view).
+    let hand = |wrist: usize, pinky: usize, index: usize| (mid(pinky, index).0, one(wrist).1);
     let hip_centre = mid(L_HIP, R_HIP);
     let shoulder_centre = mid(L_SHOULDER, R_SHOULDER);
     let spine = (
@@ -81,11 +83,11 @@ pub fn skeleton_from_pose(p: &Pose) -> Skeleton {
         one(L_SHOULDER),
         one(13),
         one(15),
-        mid(17, 19), // left hand: between pinky and index
+        hand(15, 17, 19),
         one(R_SHOULDER),
         one(14),
         one(16),
-        mid(18, 20),
+        hand(16, 18, 20),
         one(L_HIP),
         one(25),
         one(27),
@@ -227,6 +229,20 @@ mod tests {
         }
         assert_eq!(s.joint_states[joint::HIP_L], 2);
         assert!(s.joints.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_seen_wrist_keeps_its_hand_tracked() {
+        // MediaPipe rates fingertips low even on a hand in plain view; Kinect reports the hand.
+        let mut p = synthetic(2.5, 0.0);
+        p.image[17..=22].iter_mut().for_each(|l| l.visibility = 0.3);
+        let s = skeleton_from_pose(&p);
+        assert_eq!(
+            (s.joint_states[joint::HAND_L], s.joint_states[joint::HAND_R]),
+            (2, 2)
+        );
+        p.image[16].visibility = 0.3;
+        assert_eq!(skeleton_from_pose(&p).joint_states[joint::HAND_R], 1);
     }
 
     #[test]

@@ -85,6 +85,8 @@ pub struct XenRuntime {
     nui_frame_event: AtomicU32,
     nui_frame_number: AtomicU32,
     nui_frame_ms: AtomicU64,
+    /// NUI depth streams: `handle -> (frame, pixels, skeleton frame number last delivered)`.
+    pub nui_images: Mutex<BTreeMap<u32, (u32, u32, u32)>>,
     /// Probed guest functions: `addr -> (calls, ms of the first call, ms of the last call)`.
     probes: Mutex<BTreeMap<u32, (u64, u64, u64)>>,
     title_id: AtomicU32,
@@ -156,6 +158,7 @@ impl XenRuntime {
             nui_frame_event: AtomicU32::new(0),
             nui_frame_number: AtomicU32::new(0),
             nui_frame_ms: AtomicU64::new(0),
+            nui_images: Mutex::new(BTreeMap::new()),
             probes: Mutex::new(BTreeMap::new()),
             title_id: AtomicU32::new(0),
             game_region: AtomicU32::new(0x00FF_FFFF),

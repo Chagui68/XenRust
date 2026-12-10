@@ -1632,9 +1632,22 @@ impl XenosRenderer {
             return (c.target.view.clone(), c.target.id);
         }
         let start = Instant::now();
-        let Some(rgba) = texture::to_rgba8(&self.tex_scratch, &t)
-            .filter(|p| p.len() == (t.width * t.height * 4) as usize)
-        else {
+        // k_16 keeps its 16 bits where the device can filter floats (JD2015's Kinect player index).
+        let (format, bpp, pixels) = match self
+            .device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+            .then(|| texture::k16_to_rgba32f(&self.tex_scratch, &t))
+            .flatten()
+        {
+            Some(p) => (wgpu::TextureFormat::Rgba32Float, 16, Some(p)),
+            None => (
+                wgpu::TextureFormat::Rgba8Unorm,
+                4,
+                texture::to_rgba8(&self.tex_scratch, &t),
+            ),
+        };
+        let Some(rgba) = pixels.filter(|p| p.len() == (t.width * t.height * bpp) as usize) else {
             return fallback(self);
         };
         *self.stats.uploads.entry(t.format).or_default() += 1;
@@ -1642,19 +1655,13 @@ impl XenosRenderer {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
-        let tex = make_texture(
-            &self.device,
-            t.width,
-            t.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-            usage,
-        );
+        let tex = make_texture(&self.device, t.width, t.height, format, usage);
         self.queue.write_texture(
             tex.tex.as_image_copy(),
             &rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(t.width * 4),
+                bytes_per_row: Some(t.width * bpp),
                 rows_per_image: Some(t.height),
             },
             wgpu::Extent3d {

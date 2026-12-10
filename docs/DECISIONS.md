@@ -427,3 +427,26 @@ Consequences: 56317 funciones en lugar de 47601; los hilos del video pasan 67-80
 juego y el jingle suena entero y a tiempo. Quedan unos 80-160 destinos sin código (brazos de
 `switch` dentro de funciones y punteros que se calculan de otra forma); siguen por el intérprete.
 
+
+## ADR-028: Imágenes de profundidad con índice de jugador dibujadas desde el esqueleto
+Status: accepted (2026-12-09)
+Context: Con la webcam no salía la silueta del jugador ("maniquí") ni en el recuadro Kinect de los
+menús ni en "Step in!": `NuiImageStreamGetNextFrame` devolvía siempre sin datos. JD2015 abre
+cuatro streams (profundidad+jugador 320x240, uno de tipo 7 de 80x60, color 640x480 y profundidad
+320x240). En cada frame bloquea `pFrameTexture` con su propio LockRect y copia pitch x alto bytes
+a su textura k_16 lineal (filas de 768 bytes). Su shader la muestrea como entero (`num_format`),
+toma el jugador de `n mod 8` y pinta al jugador 1 de azul claro. Nuestra GPU convertía k_16 a 8
+bits: el índice de jugador se perdía aunque llegara.
+Decision: `xenrust_kinect::depth::player_depth` dibuja cada esqueleto como cápsulas (cabeza,
+torso, brazos, piernas) con la proyección espejada del Kinect (f = 285.63 a 320 de ancho), en
+mm << 3 | jugador. El hook entrega, por stream de profundidad (tipos 0, 4 y 7), un
+`NUI_IMAGE_FRAME` por esqueleto nuevo (si no, E_NUI_FRAME_NO_DATA). Su `pFrameTexture` es una
+cabecera D3D con fetch k_16 lineal, filas alineadas a 256 bytes y la base como dirección de CPU,
+porque LockRect la devuelve tal cual. La GPU sube k_16 como Rgba32Float (el valor entero si la
+fetch es entera, si no valor/65535) cuando el adaptador tiene `FLOAT32_FILTERABLE`. El color
+sigue sin imagen. Se descartó segmentar la imagen real de la webcam: MediaPipe da puntos, no
+máscara, y cuesta más por frame; la silueta de cápsulas basta para el recuadro y "Step in!".
+Consequences: el recuadro Kinect muestra la silueta y sigue la mano, y "Step in!" muestra al
+jugador en su carril. Convertir una textura de 320x240 cuesta ~0.5 ms. NuiImageStreamReleaseFrame
+no se engancha: el original devuelve error sin efecto. Un adaptador sin `FLOAT32_FILTERABLE`
+sigue sin silueta.

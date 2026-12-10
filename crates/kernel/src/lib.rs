@@ -878,31 +878,74 @@ mod tests {
     }
 
     #[test]
-    fn nui_image_streams_open_but_never_deliver_a_frame() {
+    fn nui_depth_streams_deliver_the_player_silhouette_once_per_skeleton() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(
             rt.memory.base_ptr(),
             (&rt as *const XenRuntime).cast_mut().cast(),
         );
         let out = rt.memory.alloc_system(16, 16).unwrap();
-        let open = nui_hook_call(
-            &rt,
-            &mut ctx,
-            nui_hook::IMAGE_STREAM_OPEN,
-            &[1, 2, 0, 1, 0, out],
-        );
-        assert_eq!(open, 0);
-        let stream = rt.memory.read_be_u32(out);
-        assert_ne!(stream, 0);
+        let mut open = |kind: u32, res: u32, at: u32| {
+            let hr = nui_hook_call(
+                &rt,
+                &mut ctx,
+                nui_hook::IMAGE_STREAM_OPEN,
+                &[kind, res, 0, 1, 0, at],
+            );
+            assert_eq!(hr, 0);
+            rt.memory.read_be_u32(at)
+        };
+        // JD2015 opens depth+player 320x240, a 80x60 one, colour 640x480 and depth 320x240.
+        let (depth, color) = (open(0, 1, out), open(1, 2, out + 4));
+        let next = |ctx: &mut CpuContext, stream: u32| {
+            rt.memory.write_be_u32(out + 8, 0);
+            let hr = nui_hook_call(
+                &rt,
+                ctx,
+                nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
+                &[stream, 0, out + 8],
+            );
+            (hr, rt.memory.read_be_u32(out + 8))
+        };
         // The game skips a stream whose frame pointer stays 0.
-        let got = nui_hook_call(
-            &rt,
-            &mut ctx,
-            nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
-            &[stream, 0, out + 4],
+        assert_eq!(
+            next(&mut ctx, depth),
+            (0x8301_0001, 0),
+            "E_NUI_FRAME_NO_DATA"
         );
-        assert_eq!(got, 0x8301_0001, "E_NUI_FRAME_NO_DATA");
-        assert_eq!(rt.memory.read_be_u32(out + 4), 0);
+        let player = xenrust_kinect::standing_player(0.0);
+        rt.update_skeleton(player.clone());
+        let (hr, frame) = next(&mut ctx, depth);
+        assert!(
+            hr == 0 && frame != 0,
+            "S_OK and a frame: {hr:#x} {frame:#x}"
+        );
+        assert_eq!(rt.memory.read_be_u32(frame + 0xC), 0, "depth+player");
+        assert_eq!(rt.memory.read_be_u32(frame + 0x10), 1, "320x240");
+        // pFrameTexture: a D3D texture header whose fetch constant (+0x1C) the game's LockRect reads.
+        let tex = rt.memory.read_be_u32(frame + 0x14);
+        let fetch = std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+        let t = xenrust_gpu::texture::TextureFetch::decode(fetch);
+        assert_eq!(
+            (t.format, t.width, t.height, t.tiled, t.pitch, t.dimension),
+            (24, 320, 240, false, 384, 1),
+            "linear k_16 2D"
+        );
+        // The game copies LockRect pitch x height bytes into its own 320x240 k_16 texture, whose
+        // rows are 256-byte aligned (768 bytes), so ours must match. LockRect also hands back
+        // the base as written: it must be the CPU address (the GPU ignores the top bits).
+        assert!(t.base >= 0xA000_0000, "CPU address {:#x}", t.base);
+        let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
+        let [u, v] = xenrust_kinect::depth::depth_pixel(spine, 320, 240);
+        let px = t.base + v as u32 * 768 + u as u32 * 2;
+        let chest = rt.memory.read_be_u16(px);
+        assert_eq!(chest & 7, 1, "player 1 at {} mm", chest >> 3);
+        assert_eq!(
+            next(&mut ctx, depth),
+            (0x8301_0001, 0),
+            "one frame per skeleton"
+        );
+        assert_eq!(next(&mut ctx, color), (0x8301_0001, 0), "no colour picture");
     }
 
     #[test]

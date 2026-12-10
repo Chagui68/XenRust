@@ -60,8 +60,13 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   mano derecha hacia la pantalla a la altura del pecho o del estómago (por encima del hombro el
   juego pone la mano roja arriba y no deja controlar). Debe salir la mano blanca y seguirla.
   Cada 2 s la terminal imprime `[kinect] ... fps, brightness .../255, ...`: pegar esas líneas
-  si no funciona. Bailar una canción entera y decir si se pausa sola; si se pausa bailando, el
-  siguiente paso son imágenes de profundidad con índice de jugador sintéticas (ADR-016).
+  si no funciona. Bailar una canción entera y decir si se pausa sola.
+- Silueta (ADR-028): con `--webcam`, el recuadro de abajo a la izquierda de los menús debe mostrar
+  tu silueta azul y seguir tu mano; en "Step in!" tu silueta debe aparecer en un carril. Decir si
+  se ve y si sigue a la mano.
+- Video de la canción trabado: correr `$env:XENRUST_SAMPLE_CPU='60-90'` y luego
+  `.\generated\jd2015_native.exe run --window --webcam`, entrar a una canción antes del segundo
+  60 y pegar lo que imprime la terminal.
 
 ## Registro
 
@@ -218,3 +223,11 @@ PC: `Native-port\Just Dance 2015\out\extracted\default.xex` (variable `XENRUST_X
   blanca aparece entre 10 y 40 cm por debajo del hombro. `--webcam` ahora imprime cada 2 s fps,
   brillo (avisa si está oscuro), distancia, suelo y dónde está cada mano respecto a su hombro, y
   el hilo de la cámara ya no muere callado en el primer error.
+- 2026-12-09: reporte del usuario: la mano se seguía mal, no salía el "maniquí" y el video de la
+  canción iba trabado. Mano: MediaPipe da poca confianza a las puntas de los dedos aunque la mano
+  se vea, y el 15-25% de las muestras salía como mano "adivinada"; ahora el estado de la mano es
+  el de la muñeca. Maniquí: imágenes de profundidad con índice de jugador dibujadas desde el
+  esqueleto (ADR-028); con el jugador falso la silueta sale en el recuadro Kinect y en
+  "Step in!". Video: en partida el juego sube muchos menos de 25 cuadros de video por segundo;
+  la causa (decodificador o reloj) sigue abierta y se mide en la PC del usuario (ver
+  "Necesita al usuario").

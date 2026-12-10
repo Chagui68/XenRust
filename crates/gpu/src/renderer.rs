@@ -26,6 +26,15 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
+/// The device asks for filterable 32-bit float textures where the adapter has them: k_16
+/// textures keep their low bits (the Kinect player index) only that way.
+fn device_descriptor(adapter: &wgpu::Adapter) -> DeviceDescriptor<'static> {
+    DeviceDescriptor {
+        required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
+        ..DeviceDescriptor::default()
+    }
+}
+
 /// Native `wgpu` rendering backend for XenRust (ADR-011).
 pub struct WgpuBackend {
     pub adapter_name: String,
@@ -48,7 +57,7 @@ impl WgpuBackend {
 
         let adapter_name = adapter.get_info().name;
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
 
         Ok(Self {
@@ -237,7 +246,7 @@ impl SurfacePresenter {
 
         let adapter_name = adapter.get_info().name;
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
 
         let caps = surface.get_capabilities(&adapter);

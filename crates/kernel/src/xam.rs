@@ -633,6 +633,82 @@ fn next_saves(rt: &XenRuntime, param: u32) -> u32 {
     n as u32
 }
 
+/// The depth picture of image stream `stream` for the newest skeletons, as a `NUI_IMAGE_FRAME`
+/// whose `pFrameTexture` is a linear k_16 D3D texture: one per skeleton frame, else None.
+/// JD2015 locks the texture and copies pitch x height bytes into its own (ADR-028).
+// shortcut: colour streams get no picture; feed the webcam here if the game needs it.
+fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
+    let (kind, res) = (stream & 0xFF, (stream >> 8) & 0xFF);
+    // 0 depth + player index, 4 depth, 7 JD2015's 80x60 one: all 16-bit depth << 3.
+    if stream >> 16 != 0x4E55 || ![0, 4, 7].contains(&kind) {
+        return None;
+    }
+    let (w, h) = match res {
+        0 => (80u32, 60u32),
+        1 => (320, 240),
+        2 => (640, 480),
+        _ => return None,
+    };
+    // Linear rows are 256-byte aligned, like the game's own 320x240 copy (768 bytes); LockRect
+    // reports the fetch constant's pitch, so both must agree.
+    let pitch = (w * 2).next_multiple_of(256);
+    let mem = &rt.memory;
+    let (number, ms) = rt.nui_frame_stamp();
+    let mut images = rt.nui_images.lock().unwrap_or_else(|e| e.into_inner());
+    if let std::collections::btree_map::Entry::Vacant(e) = images.entry(stream) {
+        let frame = mem.alloc_system(0x80, 0x40).ok()?;
+        let pixels = mem.alloc_physical(pitch * h, 0x1000).ok()?;
+        // D3D texture header after the frame: Common (texture), ReferenceCount, fences,
+        // Identifier, BaseFlush, MipFlush, then the 6-dword texture fetch constant.
+        let header = [3, 1, 0, 0, 0, 0xFFFF_0000, 0xFFFF_0000];
+        let fetch = [
+            2 | (pitch / 64) << 22, // texture, pitch in 32 texels, linear
+            // k_16, 8in16, base as the CPU address: LockRect returns it unchanged, the GPU
+            // drops the top bits.
+            24 | 1 << 6 | (pixels & 0xFFFF_F000),
+            (w - 1) | (h - 1) << 13, // size
+            0x688 << 1,              // swizzle xyzw
+            0,                       // one mip level
+            1 << 9,                  // 2D
+        ];
+        for (i, v) in header.iter().chain(&fetch).enumerate() {
+            mem.write_be_u32(frame + 0x40 + 4 * i as u32, *v);
+        }
+        e.insert((frame, pixels, 0));
+    }
+    let (frame, pixels, last) = images.get_mut(&stream)?;
+    if number == 0 || *last == number {
+        return None;
+    }
+    *last = number;
+    let depth = xenrust_kinect::depth::player_depth(
+        &rt.latest_skeleton(),
+        w as usize,
+        h as usize,
+        kind != 4,
+    );
+    let mut rows = vec![0u8; (pitch * h) as usize];
+    for (row, line) in rows
+        .chunks_mut(pitch as usize)
+        .zip(depth.chunks(w as usize))
+    {
+        for (px, d) in row.chunks_mut(2).zip(line) {
+            px.copy_from_slice(&d.to_be_bytes());
+        }
+    }
+    let _ = mem.write_bytes(*pixels, &rows);
+    // NUI_IMAGE_FRAME: liTimeStamp, dwFrameNumber, eImageType, eResolution, pFrameTexture,
+    // dwFrameFlags, ViewArea (zoom, centre x, centre y).
+    mem.write_be_u64(*frame, ms);
+    for (i, v) in [number, kind, res, *frame + 0x40, 0, 0, 0, 0]
+        .iter()
+        .enumerate()
+    {
+        mem.write_be_u32(*frame + 8 + 4 * i as u32, *v);
+    }
+    Some(*frame)
+}
+
 /// Executes a native NUI/Kinect hook override installed at recompile time (ADR-007).
 pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
     match hook_id {
@@ -667,16 +743,24 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
         }
         nui_hook::IMAGE_STREAM_OPEN => {
             // NuiImageStreamOpen(type, resolution, flags, frame_limit, hNextFrameEvent, phStream)
+            // The handle carries the stream's type and resolution.
             let out = ctx.r[8] as u32;
             if out != 0 {
-                rt.memory
-                    .write_be_u32(out, 0x4E55_4900 | (ctx.r[3] as u32 & 0xFF));
+                let (kind, res) = (ctx.r[3] as u32 & 0xFF, ctx.r[4] as u32 & 0xFF);
+                rt.memory.write_be_u32(out, 0x4E55_0000 | res << 8 | kind);
             }
             ctx.r[3] = 0;
         }
-        // shortcut: no depth or color image yet (the game skips a stream without a frame);
-        // feed the webcam picture here when the game needs the player's video.
-        nui_hook::IMAGE_STREAM_GET_NEXT_FRAME => ctx.r[3] = 0x8301_0001, // E_NUI_FRAME_NO_DATA
+        nui_hook::IMAGE_STREAM_GET_NEXT_FRAME => {
+            // NuiImageStreamGetNextFrame(hStream, dwMillisecondsToWait, const NUI_IMAGE_FRAME **)
+            ctx.r[3] = match next_depth_frame(rt, ctx.r[3] as u32) {
+                Some(frame) => {
+                    rt.memory.write_be_u32(ctx.r[5] as u32, frame);
+                    0
+                }
+                None => 0x8301_0001, // E_NUI_FRAME_NO_DATA: the game skips the stream
+            };
+        }
         _ => {
             ctx.r[3] = 0;
         }
