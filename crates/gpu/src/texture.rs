@@ -294,6 +294,85 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
         }
         return Some(out);
     }
+    let (bw, bpb_log2) = t.block()?;
+    // Large 2D textures (e.g. 512x512..2048x2048 DXT1/DXT5/RGBA8 loaded at song scene changes):
+    // decode horizontal block strips in parallel across CPU cores to eliminate scene-cut hitches.
+    if layers == 1 && t.dimension <= 1 && w * h >= 65_536 {
+        let bpb = 1usize << bpb_log2;
+        let pitch = t.pitch.max(t.width).div_ceil(bw);
+        let pitch_aligned = pitch.next_multiple_of(32);
+        let row_bytes = ((pitch as usize) << bpb_log2).next_multiple_of(256);
+        let (ox, oy) = t.base_offset(bw);
+        let blocks_x = t.width.div_ceil(bw);
+        let blocks_y = t.height.div_ceil(bw) as usize;
+        let bw_usize = bw as usize;
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(blocks_y.max(1));
+        if threads > 1 {
+            let strip_blocks = blocks_y.div_ceil(threads);
+            let strip_rows = strip_blocks * bw_usize;
+            std::thread::scope(|scope| {
+                for (strip_idx, out_strip) in out.chunks_mut(strip_rows * w * 4).enumerate() {
+                    let by_start = strip_idx * strip_blocks;
+                    let by_end = (by_start + strip_blocks).min(blocks_y);
+                    scope.spawn(move || {
+                        let y_base = by_start * bw_usize;
+                        let strip_h = (out_strip.len() / (w * 4)).min(h - y_base);
+                        let mut block = [0u8; 16];
+                        for by in by_start..by_end {
+                            let gy = by as u32 + oy;
+                            let y0 = by * bw_usize - y_base;
+                            for bx in 0..blocks_x {
+                                let gx = bx + ox;
+                                let off = if t.tiled {
+                                    tiled_2d(gx, gy, pitch_aligned, bpb_log2) as usize
+                                } else {
+                                    gy as usize * row_bytes + ((gx as usize) << bpb_log2)
+                                };
+                                let Some(src) = data.get(off..off + bpb) else {
+                                    continue;
+                                };
+                                let bytes = if t.endian == 0 {
+                                    src
+                                } else {
+                                    block[..bpb].copy_from_slice(src);
+                                    swap_endian(&mut block[..bpb], t.endian);
+                                    &block[..bpb]
+                                };
+                                let x0 = (bx * bw) as usize;
+                                if bw_usize == 1 {
+                                    if x0 < w && y0 < strip_h {
+                                        let o = (y0 * w + x0) * 4;
+                                        out_strip[o..o + 4].copy_from_slice(&swizzle(
+                                            texel(t.format, bytes),
+                                            t.swizzle,
+                                            0,
+                                            255,
+                                        ));
+                                    }
+                                } else {
+                                    let texels = decode_block(t.format, bytes);
+                                    for (i, c) in
+                                        texels.iter().enumerate().take(bw_usize * bw_usize)
+                                    {
+                                        let (x, y) = (x0 + i % bw_usize, y0 + i / bw_usize);
+                                        if x < w && y < strip_h {
+                                            let o = (y * w + x) * 4;
+                                            out_strip[o..o + 4]
+                                                .copy_from_slice(&swizzle(*c, t.swizzle, 0, 255));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            return Some(out);
+        }
+    }
     let bw = for_each_block(data, t, |bx, by, z, block| {
         let slice = z * h * w;
         // Uncompressed formats skip the 16-texel block: most of the time on video frames.
@@ -326,6 +405,56 @@ pub fn k16_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     let scale = if t.integer { 1.0 } else { 1.0 / 65535.0 };
     let (w, h, layers) = (t.width as usize, t.height as usize, t.layers() as usize);
     let mut out = vec![0u8; w * h * layers * 16];
+    // Fast path for 2D linear k_16 (e.g. JD2015's 320x240 Kinect silhouette, uploaded 30x/s).
+    if layers == 1 && t.dimension <= 1 && !t.tiled && !t.packed_mips {
+        let pitch = t.pitch.max(t.width) as usize;
+        let row_bytes = (pitch * 2).next_multiple_of(256);
+        let swap16 = t.endian == 1;
+        let identity_swz = t.swizzle == 0x688;
+        for y in 0..h {
+            let src_off = y * row_bytes;
+            let Some(src_row) = data.get(src_off..src_off + w * 2) else {
+                continue;
+            };
+            let dst_row = &mut out[y * w * 16..(y + 1) * w * 16];
+            if identity_swz {
+                for (dst, src) in dst_row
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(src_row.as_chunks::<2>().0)
+                {
+                    let raw = if swap16 {
+                        u16::from_be_bytes(*src)
+                    } else {
+                        u16::from_le_bytes(*src)
+                    };
+                    let b = (f32::from(raw) * scale).to_le_bytes();
+                    dst[0..4].copy_from_slice(&b);
+                    dst[4..8].copy_from_slice(&b);
+                    dst[8..12].copy_from_slice(&b);
+                    dst[12..16].copy_from_slice(&b);
+                }
+            } else {
+                for (dst, src) in dst_row
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(src_row.as_chunks::<2>().0)
+                {
+                    let raw = if swap16 {
+                        u16::from_be_bytes(*src)
+                    } else {
+                        u16::from_le_bytes(*src)
+                    };
+                    let v = f32::from(raw) * scale;
+                    let px = swizzle([v; 4], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
+                    dst.copy_from_slice(px.as_flattened());
+                }
+            }
+        }
+        return Some(out);
+    }
     for_each_block(data, t, |(x, _), y, z, b| {
         let v = f32::from(u16::from_le_bytes([b[0], b[1]])) * scale;
         let px = swizzle([v; 4], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
@@ -1123,6 +1252,90 @@ mod tests {
             let g = f32::from_le_bytes(rgba32[4..8].try_into().unwrap());
             assert!((r - 0.25).abs() < 1e-5, "format={format} depth={r}");
             assert!((g - (0x5A as f32 / 255.0)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn parallel_dxt5_and_rgba8_decode_matches_scalar_for_each_block() {
+        for &(format, endian, tiled, w, h) in &[
+            (20u32, 1u32, true, 256u32, 256u32),
+            (6, 2, true, 256, 256),
+            (18, 1, false, 320, 240),
+        ] {
+            let t = TextureFetch {
+                format,
+                endian,
+                tiled,
+                pitch: w.next_multiple_of(32),
+                width: w,
+                height: h,
+                depth: 1,
+                dimension: 1,
+                swizzle: 2 | (1 << 3) | (3 << 9),
+                ..TextureFetch::default()
+            };
+            let ext = t.guest_extent().expect("extent");
+            let data: Vec<u8> = (0..ext).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+            let par = to_rgba8(&data, &t).expect("parallel decode");
+            let mut scalar = vec![0u8; (w * h * 4) as usize];
+            for_each_block(&data, &t, |(bx, bw), by, _z, block| {
+                if bw == 1 {
+                    if bx < w as usize && by < h as usize {
+                        let o = (by * w as usize + bx) * 4;
+                        scalar[o..o + 4].copy_from_slice(&swizzle(
+                            super::texel(t.format, block),
+                            t.swizzle,
+                            0,
+                            255,
+                        ));
+                    }
+                } else {
+                    let texels = decode_block(t.format, block);
+                    for (i, c) in texels.iter().enumerate().take(bw * bw) {
+                        let (x, y) = (bx + i % bw, by + i / bw);
+                        if x < w as usize && y < h as usize {
+                            let o = (y * w as usize + x) * 4;
+                            scalar[o..o + 4].copy_from_slice(&swizzle(*c, t.swizzle, 0, 255));
+                        }
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                par, scalar,
+                "parallel decode mismatch for fmt={format} tiled={tiled} {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_k16_fast_path_matches_for_each_block() {
+        for &(endian, integer, swz) in &[(1u32, true, 0x688u32), (0, false, (4 << 3) | (5 << 9))] {
+            let t = TextureFetch {
+                format: 24,
+                endian,
+                tiled: false,
+                pitch: 384,
+                width: 320,
+                height: 240,
+                depth: 1,
+                dimension: 1,
+                swizzle: swz,
+                integer,
+                ..TextureFetch::default()
+            };
+            let ext = t.guest_extent().expect("k16 extent");
+            let data: Vec<u8> = (0..ext).map(|i| ((i * 41 + 9) & 0xFF) as u8).collect();
+            let fast = k16_to_rgba32f(&data, &t).expect("fast k16");
+            let scale = if integer { 1.0 } else { 1.0 / 65535.0 };
+            let mut slow = vec![0u8; 320 * 240 * 16];
+            for_each_block(&data, &t, |(x, _), y, _z, b| {
+                let v = f32::from(u16::from_le_bytes([b[0], b[1]])) * scale;
+                let px = swizzle([v; 4], t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
+                slow[(y * 320 + x) * 16..][..16].copy_from_slice(px.as_flattened());
+            })
+            .unwrap();
+            assert_eq!(fast, slow, "k16 mismatch endian={endian} int={integer}");
         }
     }
 }

@@ -176,11 +176,16 @@ impl InputSystem {
         }
 
         // Virtual player-0 gamepad backed by keyboard so menus work without a physical controller.
+        // `GetAsyncKeyState` sees keys typed in any window: a scripted run reads only its script.
         if idx == 0 && self.keyboard_fallback {
             self.packet_counter = self.packet_counter.wrapping_add(1);
             return Ok(ControllerState {
                 packet_number: self.packet_counter,
-                gamepad: poll_keyboard_gamepad(),
+                gamepad: if self.script.is_empty() {
+                    poll_keyboard_gamepad()
+                } else {
+                    GamepadState::default()
+                },
             });
         }
 
@@ -275,6 +280,24 @@ pub fn scripted_buttons(script: &[(f32, u16)], t: f32) -> u16 {
         .fold(0, |b, &(_, x)| b | x)
 }
 
+/// True while the window in front belongs to this process: keys typed in a browser or any
+/// other window are not the player's.
+#[cfg(windows)]
+fn game_in_front() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let mut pid = 0u32;
+    // SAFETY: plain calls; `pid` is a valid out pointer.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        !hwnd.is_null()
+            && GetWindowThreadProcessId(hwnd, &mut pid) != 0
+            && pid == GetCurrentProcessId()
+    }
+}
+
 #[cfg(windows)]
 fn key_down(vk: i32) -> bool {
     // SAFETY: `GetAsyncKeyState` is thread-safe and takes any virtual key code.
@@ -283,6 +306,9 @@ fn key_down(vk: i32) -> bool {
 
 #[cfg(windows)]
 fn poll_keyboard_gamepad() -> GamepadState {
+    if !game_in_front() {
+        return GamepadState::default();
+    }
     let mut b = 0u16;
     if key_down(i32::from(VK_UP)) {
         b |= buttons::DPAD_UP;
@@ -314,6 +340,24 @@ fn poll_keyboard_gamepad() -> GamepadState {
 #[cfg(not(windows))]
 fn poll_keyboard_gamepad() -> GamepadState {
     GamepadState::default()
+}
+
+/// Virtual-key codes of keys the gamepad mapping leaves free.
+pub mod keys {
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
+    pub const HOME: u16 = 0x24;
+}
+
+/// True while key `vk` is held with the game's window in front.
+#[cfg(windows)]
+pub fn game_key_down(vk: u16) -> bool {
+    game_in_front() && key_down(i32::from(vk))
+}
+
+#[cfg(not(windows))]
+pub fn game_key_down(_vk: u16) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -45,49 +45,49 @@ pub fn depth_pixel(p: [f32; 3], width: usize, height: usize) -> [f32; 2] {
 /// Each pixel holds depth in mm << 3, plus with `index` the player index (slot + 1) in the low
 /// 3 bits; 0 where nobody is (the Kinect's "unknown"). Nearest body part wins.
 pub fn player_depth(f: &SkeletonFrame, width: usize, height: usize, index: bool) -> Vec<u16> {
+    let mut out = vec![0u16; width * height];
     let mut mm = vec![u16::MAX; width * height];
-    let mut who = vec![0u16; width * height];
+    let scale = FOCAL_320 * width as f32 / 320.0;
     for (slot, s) in f.skeletons.iter().enumerate().filter(|(_, s)| s.state == 2) {
+        let player_bits = if index { slot as u16 + 1 } else { 0 };
         for (a, b, radius) in BONES {
             let (ja, jb) = (s.joints[a], s.joints[b]);
             let (pa, pb) = (
                 depth_pixel(ja, width, height),
                 depth_pixel(jb, width, height),
             );
-            let z = (ja[2] + jb[2]) / 2.0;
-            let r = radius * FOCAL_320 * width as f32 / 320.0 / z.max(0.1);
+            let z = (ja[2] + jb[2]) * 0.5;
+            let r = radius * scale / z.max(0.1);
+            let r2 = r * r;
             let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
-            let len2 = (dx * dx + dy * dy).max(1e-6);
+            let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-6);
+            let dz = jb[2] - ja[2];
             let x0 = (pa[0].min(pb[0]) - r).floor().max(0.0) as usize;
             let x1 = ((pa[0].max(pb[0]) + r).ceil().max(0.0) as usize).min(width);
             let y0 = (pa[1].min(pb[1]) - r).floor().max(0.0) as usize;
             let y1 = ((pa[1].max(pb[1]) + r).ceil().max(0.0) as usize).min(height);
             for y in y0..y1 {
+                let py = y as f32 + 0.5 - pa[1];
+                let row = y * width;
+                let py_dy = py * dy;
                 for x in x0..x1 {
-                    let (px, py) = (x as f32 + 0.5 - pa[0], y as f32 + 0.5 - pa[1]);
-                    let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
+                    let px = x as f32 + 0.5 - pa[0];
+                    let t = ((px * dx + py_dy) * inv_len2).clamp(0.0, 1.0);
                     let (ex, ey) = (px - t * dx, py - t * dy);
-                    if ex * ex + ey * ey > r * r {
+                    if ex * ex + ey * ey > r2 {
                         continue;
                     }
-                    let d = ((ja[2] + (jb[2] - ja[2]) * t) * 1000.0).clamp(400.0, 8000.0) as u16;
-                    let i = y * width + x;
+                    let d = ((ja[2] + dz * t) * 1000.0).clamp(400.0, 8000.0) as u16;
+                    let i = row + x;
                     if d < mm[i] {
                         mm[i] = d;
-                        who[i] = slot as u16 + 1;
+                        out[i] = (d << 3) | player_bits;
                     }
                 }
             }
         }
     }
-    mm.iter()
-        .zip(&who)
-        .map(|(&d, &p)| match (d, index) {
-            (u16::MAX, _) => 0,
-            (d, true) => d << 3 | p,
-            (d, false) => d << 3,
-        })
-        .collect()
+    out
 }
 
 #[cfg(test)]

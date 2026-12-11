@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use xenrust_audio::AudioSystem;
@@ -70,6 +70,41 @@ struct DirectFuncTable {
 /// Maximum guest code span (in 4-byte instruction slots = 32 MiB) covered by [`DirectFuncTable`].
 const MAX_DIRECT_FUNC_SLOTS: usize = 8 * 1024 * 1024;
 
+/// Lock-free handle cache size for fast `object_ptr(handle)` lookups on dispatcher objects
+/// (`0x8000_0004 + 4 * slot`), eliminating global mutex contention across VP8 worker threads.
+const FAST_DISPATCHER_HANDLES: usize = 16_384;
+/// Number of shards for the `critical_sections` map (`RtlEnterCriticalSection`/`RtlLeaveCriticalSection`).
+const CS_SHARDS: usize = 64;
+/// Lock-free per-ordinal import counter table size per library (`xboxkrnl`, `xam`).
+const IMPORT_HIST_SLOTS: usize = 0x1000;
+
+#[inline]
+fn fast_handle_slot(handle: u32) -> Option<usize> {
+    let rel = handle.checked_sub(0x8000_0004)?;
+    if rel & 3 != 0 {
+        return None;
+    }
+    let idx = (rel >> 2) as usize;
+    (idx < FAST_DISPATCHER_HANDLES).then_some(idx)
+}
+
+#[inline]
+fn cs_shard(addr: u32) -> usize {
+    ((addr >> 4).wrapping_mul(0x9E37_79B1) as usize) & (CS_SHARDS - 1)
+}
+
+/// Atomic NUI skeleton snapshot so skeleton frames and depth streams always observe one consistent
+/// `(frame, frame_number, timestamp_ms)` and share the 320x240 depth rasterization.
+#[derive(Default)]
+struct NuiState {
+    frame: SkeletonFrame,
+    number: u32,
+    ms: u64,
+    depth_320_cache: Option<(u32, Vec<u16>)>,
+    /// The cache holds a real Kinect's measured depth, not a rasterized silhouette.
+    measured: bool,
+}
+
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
 pub struct XenRuntime {
     pub memory: GuestMemory,
@@ -80,20 +115,23 @@ pub struct XenRuntime {
     /// Guest physical block of the 64-byte `XMA_CONTEXT_DATA` slots `XMACreateContext` hands out.
     pub xma_contexts: u32,
     pub input: Mutex<InputSystem>,
-    handles: Mutex<HandleTable>,
+    handles: RwLock<HandleTable>,
+    /// Lock-free mirror of `KernelObject::Dispatcher(ptr)` handles (`0` = empty or non-dispatcher).
+    dispatcher_handles: Box<[AtomicU32]>,
     threads_by_tid: Mutex<BTreeMap<u32, Arc<Mutex<KernelThread>>>>,
-    critical_sections: Mutex<BTreeMap<u32, Arc<KernelMutant>>>,
+    critical_sections: [RwLock<HashMap<u32, Arc<KernelMutant>>>; CS_SHARDS],
     /// Signals and waits for every guest `DISPATCHER_HEADER` (events, semaphores, mutants, threads).
     pub dispatcher: Dispatcher,
     tls_bitmap: Mutex<Vec<bool>>,
     next_tid: AtomicU32,
     start_time: Instant,
     nui_streaming: AtomicBool,
-    latest_skeleton: Mutex<SkeletonFrame>,
+    nui_state: Mutex<NuiState>,
     /// Guest event the game set with `NuiSetFrameEndEvent` (0 = none); signalled per skeleton.
     nui_frame_event: AtomicU32,
-    nui_frame_number: AtomicU32,
-    nui_frame_ms: AtomicU64,
+    /// The game opened its Kinect tuner (pause menu "Kinect Config"): the camera thread tilts
+    /// the Kinect to frame the player.
+    kinect_tune: AtomicBool,
     /// NUI depth streams: `handle -> (frame, pixels, skeleton frame number last delivered)`.
     pub nui_images: Mutex<BTreeMap<u32, (u32, u32, u32)>>,
     /// Probed guest functions: `addr -> (calls, ms of the first call, ms of the last call)`.
@@ -125,7 +163,7 @@ pub struct XenRuntime {
     cp_wake_seq: Mutex<u64>,
     cp_wake_cv: Condvar,
     audio_thread_started: AtomicBool,
-    latest_frame: Mutex<Option<PresentedFrame>>,
+    latest_frame: Mutex<Option<Arc<PresentedFrame>>>,
     /// Where `LoadShader` microcode is saved (`--dump-shaders`), one file per distinct shader.
     shader_dump_dir: OnceLock<std::path::PathBuf>,
     /// Draw count per Xenos primitive type.
@@ -140,7 +178,10 @@ pub struct XenRuntime {
     xam_procedures: Mutex<BTreeMap<u32, u16>>,
     spawned_threads: Mutex<Vec<(u32, u32, u32)>>,
     opened_files: Mutex<Vec<(String, bool)>>,
-    import_histogram: Mutex<BTreeMap<(u32, u16), u64>>,
+    /// Lock-free per-ordinal call counts for `xboxkrnl` (0) and `xam` (1), ordinals `< 0x1000`.
+    import_counts: [Box<[AtomicU64]>; 2],
+    /// Fallback histogram for out-of-range ordinals / unknown library ids.
+    import_histogram_overflow: Mutex<BTreeMap<(u32, u16), u64>>,
     import_call_count: AtomicU64,
 }
 
@@ -157,18 +198,21 @@ impl XenRuntime {
             audio: AudioSystem::new(),
             xma_contexts,
             input: Mutex::new(InputSystem::default()),
-            handles: Mutex::new(HandleTable::new()),
+            handles: RwLock::new(HandleTable::new()),
+            dispatcher_handles: (0..FAST_DISPATCHER_HANDLES)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             threads_by_tid: Mutex::new(BTreeMap::new()),
-            critical_sections: Mutex::new(BTreeMap::new()),
+            critical_sections: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             dispatcher: Dispatcher::new(),
             tls_bitmap: Mutex::new(vec![false; 256]),
             next_tid: AtomicU32::new(1),
             start_time: Instant::now(),
             nui_streaming: AtomicBool::new(false),
-            latest_skeleton: Mutex::new(SkeletonFrame::default()),
+            nui_state: Mutex::new(NuiState::default()),
             nui_frame_event: AtomicU32::new(0),
-            nui_frame_number: AtomicU32::new(0),
-            nui_frame_ms: AtomicU64::new(0),
+            kinect_tune: AtomicBool::new(false),
             nui_images: Mutex::new(BTreeMap::new()),
             probes: Mutex::new(BTreeMap::new()),
             title_id: AtomicU32::new(0),
@@ -207,7 +251,17 @@ impl XenRuntime {
             xam_procedures: Mutex::new(BTreeMap::new()),
             spawned_threads: Mutex::new(Vec::new()),
             opened_files: Mutex::new(Vec::new()),
-            import_histogram: Mutex::new(BTreeMap::new()),
+            import_counts: [
+                (0..IMPORT_HIST_SLOTS)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                (0..IMPORT_HIST_SLOTS)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ],
+            import_histogram_overflow: Mutex::new(BTreeMap::new()),
             import_call_count: AtomicU64::new(0),
         })
     }
@@ -427,20 +481,42 @@ impl XenRuntime {
             .len()
     }
 
-    /// Updates the latest native Kinect `SkeletonFrame` delivered by `crates/kinect`.
-    pub fn update_skeleton(&self, frame: SkeletonFrame) {
-        *self
-            .latest_skeleton
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = frame;
-        let ms = (self.start_time.elapsed().as_millis() as u64)
-            .max(self.nui_frame_ms.load(Ordering::Relaxed) + 1);
-        self.nui_frame_ms.store(ms, Ordering::Relaxed);
-        self.nui_frame_number.fetch_add(1, Ordering::Relaxed);
+    /// Updates the latest native Kinect `SkeletonFrame` delivered by `crates/kinect`, stamping
+    /// `liTimeStamp` from the exact camera capture instant `captured_at` so variable pose
+    /// inference latency never distorts `dt` in the game's velocity/move classifier.
+    pub fn update_skeleton_at(&self, frame: SkeletonFrame, captured_at: Instant) {
+        self.update_kinect_at(frame, None, captured_at);
+    }
+
+    /// Like [`Self::update_skeleton_at`], with a real Kinect's 320x240 depth picture
+    /// (mm << 3 | player index) for the depth streams instead of a rasterized silhouette.
+    pub fn update_kinect_at(
+        &self,
+        frame: SkeletonFrame,
+        depth_320: Option<Vec<u16>>,
+        captured_at: Instant,
+    ) {
+        {
+            let mut st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+            let raw_ms = captured_at
+                .saturating_duration_since(self.start_time)
+                .as_millis() as u64;
+            let ms = raw_ms.max(st.ms.saturating_add(1));
+            st.frame = frame;
+            st.ms = ms;
+            st.number = st.number.wrapping_add(1);
+            st.measured = depth_320.is_some();
+            st.depth_320_cache = depth_320.map(|d| (st.number, d));
+        }
         let ev = self.nui_frame_event.load(Ordering::Relaxed);
         if ev != 0 {
             self.dispatcher.set(&self.memory, ev);
         }
+    }
+
+    /// Updates the latest native Kinect `SkeletonFrame` using the current wall clock as capture time.
+    pub fn update_skeleton(&self, frame: SkeletonFrame) {
+        self.update_skeleton_at(frame, Instant::now());
     }
 
     /// The guest event object to signal after each new skeleton (`NuiSetFrameEndEvent`).
@@ -448,12 +524,54 @@ impl XenRuntime {
         self.nui_frame_event.store(obj, Ordering::Relaxed);
     }
 
+    /// Asks the camera thread to tilt the Kinect so the player is framed.
+    pub fn request_kinect_tune(&self) {
+        self.kinect_tune.store(true, Ordering::Release);
+    }
+
+    /// True once per request since the last call.
+    pub fn take_kinect_tune_request(&self) -> bool {
+        self.kinect_tune.swap(false, Ordering::AcqRel)
+    }
+
     /// Frame number and time stamp (ms, strictly increasing) of the latest skeleton.
     pub fn nui_frame_stamp(&self) -> (u32, u64) {
-        (
-            self.nui_frame_number.load(Ordering::Relaxed),
-            self.nui_frame_ms.load(Ordering::Relaxed),
-        )
+        let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.number, st.ms)
+    }
+
+    /// Atomic snapshot `(frame, frame_number, timestamp_ms)` of the latest skeleton.
+    pub fn latest_skeleton_snapshot(&self) -> (SkeletonFrame, u32, u64) {
+        let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.frame.clone(), st.number, st.ms)
+    }
+
+    /// Returns the 320x240 depth+player-index buffer for `number`, rasterizing once per skeleton
+    /// frame and caching so Stream 0 (depth+index) and Stream 3 (depth-only) share the work.
+    pub fn nui_depth_320(&self, number: u32, skel: &SkeletonFrame) -> Vec<u16> {
+        {
+            let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+            // Measured depth is newest-wins: never rasterize over a real picture.
+            if let Some((cached_num, ref buf)) = st.depth_320_cache
+                && (cached_num == number || st.measured)
+            {
+                return buf.clone();
+            }
+        }
+        let buf = xenrust_kinect::depth::player_depth(skel, 320, 240, true);
+        let mut st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.number == number {
+            st.depth_320_cache = Some((number, buf.clone()));
+        }
+        buf
+    }
+
+    /// True while the depth streams carry a real Kinect's measured depth.
+    pub fn nui_depth_measured(&self) -> bool {
+        self.nui_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .measured
     }
 
     /// Counts one entry into the probed guest function `addr`.
@@ -474,9 +592,10 @@ impl XenRuntime {
     }
 
     pub fn latest_skeleton(&self) -> SkeletonFrame {
-        self.latest_skeleton
+        self.nui_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .frame
             .clone()
     }
 
@@ -485,14 +604,24 @@ impl XenRuntime {
     }
 
     pub fn insert_object(&self, obj: KernelObject) -> u32 {
-        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        h.insert(obj)
+        let fast_ptr = match &obj {
+            KernelObject::Dispatcher(p) => *p,
+            _ => 0,
+        };
+        let mut h = self.handles.write().unwrap_or_else(|e| e.into_inner());
+        let handle = h.insert(obj);
+        if fast_ptr != 0
+            && let Some(slot) = fast_handle_slot(handle)
+        {
+            self.dispatcher_handles[slot].store(fast_ptr, Ordering::Release);
+        }
+        handle
     }
 
     /// `XamNotifyCreateListener`. Like Xenia, the first system listener starts with `XN_SYS_UI`
     /// off, `XN_SYS_SIGNINCHANGED` and `XN_SYS_STORAGEDEVICESCHANGED`: titles wait for them.
     pub fn create_notify_listener(&self, areas: u64) -> u32 {
-        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = self.handles.write().unwrap_or_else(|e| e.into_inner());
         let mut listener = NotifyListener {
             areas,
             queue: Vec::new(),
@@ -510,7 +639,7 @@ impl XenRuntime {
 
     /// Queues a notification on every listener that takes its area.
     pub fn broadcast_notification(&self, id: u32, data: u32) {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         for l in h.notify_listeners() {
             l.lock().unwrap_or_else(|e| e.into_inner()).push(id, data);
         }
@@ -518,7 +647,7 @@ impl XenRuntime {
 
     /// `XNotifyGetNext` on a listener handle.
     pub fn next_notification(&self, handle: u32, match_id: u32) -> Option<(u32, u32)> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
             KernelObject::NotifyListener(l) => {
                 l.lock().unwrap_or_else(|e| e.into_inner()).pop(match_id)
@@ -528,13 +657,22 @@ impl XenRuntime {
     }
 
     pub fn close_handle(&self, handle: u32) -> bool {
-        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = self.handles.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = fast_handle_slot(handle) {
+            self.dispatcher_handles[slot].store(0, Ordering::Release);
+        }
         h.remove(handle)
     }
 
     /// The guest object a handle names: a dispatcher header, or a thread's KTHREAD.
     pub fn object_ptr(&self, handle: u32) -> Option<u32> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = fast_handle_slot(handle) {
+            let p = self.dispatcher_handles[slot].load(Ordering::Acquire);
+            if p != 0 {
+                return Some(p);
+            }
+        }
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
             KernelObject::Dispatcher(p) => Some(*p),
             KernelObject::Thread(t) => {
@@ -550,13 +688,23 @@ impl XenRuntime {
 
     /// A second handle to the object `handle` names.
     pub fn duplicate_handle(&self, handle: u32) -> Option<u32> {
-        let mut h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = self.handles.write().unwrap_or_else(|e| e.into_inner());
         let obj = h.get(handle)?.clone();
-        Some(h.insert(obj))
+        let fast_ptr = match &obj {
+            KernelObject::Dispatcher(p) => *p,
+            _ => 0,
+        };
+        let new_h = h.insert(obj);
+        if fast_ptr != 0
+            && let Some(slot) = fast_handle_slot(new_h)
+        {
+            self.dispatcher_handles[slot].store(fast_ptr, Ordering::Release);
+        }
+        Some(new_h)
     }
 
     pub fn get_thread(&self, handle: u32) -> Option<Arc<Mutex<KernelThread>>> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
             KernelObject::Thread(t) => Some(Arc::clone(t)),
             _ => None,
@@ -564,7 +712,7 @@ impl XenRuntime {
     }
 
     pub fn get_file(&self, handle: u32) -> Option<Arc<Mutex<KernelFile>>> {
-        let h = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
             KernelObject::File(f) => Some(Arc::clone(f)),
             _ => None,
@@ -573,14 +721,46 @@ impl XenRuntime {
 
     /// Returns (or creates) the host recursive mutex backing a guest `RTL_CRITICAL_SECTION` address.
     pub fn critical_section(&self, cs_addr: u32) -> Arc<KernelMutant> {
-        let mut map = self
-            .critical_sections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let shard = &self.critical_sections[cs_shard(cs_addr)];
+        if let Some(cs) = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cs_addr)
+        {
+            return Arc::clone(cs);
+        }
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(cs_addr)
                 .or_insert_with(|| Arc::new(KernelMutant::new(None))),
         )
+    }
+
+    /// The guest thread whose KTHREAD is at `kthread`.
+    pub fn thread_by_kthread(&self, kthread: u32) -> Option<Arc<Mutex<KernelThread>>> {
+        let threads = self
+            .threads_by_tid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        threads
+            .values()
+            .find(|t| t.lock().unwrap_or_else(|e| e.into_inner()).kthread_addr == kthread)
+            .cloned()
+    }
+
+    /// `(tid, start address, priority increment, affinity)` of every guest thread created.
+    pub fn thread_priorities(&self) -> Vec<(u32, u32, i32, u32)> {
+        let threads = self
+            .threads_by_tid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        threads
+            .values()
+            .map(|t| {
+                let g = t.lock().unwrap_or_else(|e| e.into_inner());
+                (g.thread_id, g.start_addr, g.priority, g.affinity)
+            })
+            .collect()
     }
 
     pub fn register_thread_by_tid(&self, tid: u32, thread: Arc<Mutex<KernelThread>>) {
@@ -1034,8 +1214,12 @@ impl XenRuntime {
                     for cpu in queued {
                         rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 1, cpu);
                     }
-                    if Instant::now() >= next_vblank {
+                    let now = Instant::now();
+                    if now >= next_vblank {
                         next_vblank += frame;
+                        if now.saturating_duration_since(next_vblank) > Duration::from_millis(100) {
+                            next_vblank = now + frame;
+                        }
                         if rt.cp_thread_started.load(Ordering::Acquire) {
                             rt.cp_vblanks.fetch_add(1, Ordering::AcqRel);
                             rt.wake_cp();
@@ -1089,7 +1273,7 @@ impl XenRuntime {
         self.swap_count.load(Ordering::Relaxed)
     }
 
-    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+    pub fn latest_frame(&self) -> Option<Arc<PresentedFrame>> {
         self.latest_frame
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1104,10 +1288,20 @@ impl XenRuntime {
     }
 
     pub fn import_histogram(&self) -> BTreeMap<(u32, u16), u64> {
-        self.import_histogram
+        let mut out = self
+            .import_histogram_overflow
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        for (lib_id, slots) in self.import_counts.iter().enumerate() {
+            for (ord, counter) in slots.iter().enumerate() {
+                let n = counter.load(Ordering::Relaxed);
+                if n > 0 {
+                    *out.entry((lib_id as u32, ord as u16)).or_default() += n;
+                }
+            }
+        }
+        out
     }
 
     pub fn import_call_count(&self) -> u64 {
@@ -1176,12 +1370,12 @@ impl XenRuntime {
                     }
                 };
                 *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(PresentedFrame {
+                    Some(Arc::new(PresentedFrame {
                         width: w,
                         height: h,
                         rgba,
                         frame_index,
-                    });
+                    }));
                 self.swap_count.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1217,9 +1411,11 @@ impl XenRuntime {
     /// Dispatches an import call (`lib_id`: 0 = `xboxkrnl.exe`, 1 = `xam.xex`).
     pub fn handle_import(&self, ctx: &mut CpuContext, lib_id: u32, ordinal: u16) {
         let n = self.import_call_count.fetch_add(1, Ordering::Relaxed);
-        {
+        if (lib_id as usize) < self.import_counts.len() && (ordinal as usize) < IMPORT_HIST_SLOTS {
+            self.import_counts[lib_id as usize][ordinal as usize].fetch_add(1, Ordering::Relaxed);
+        } else {
             let mut hist = self
-                .import_histogram
+                .import_histogram_overflow
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *hist.entry((lib_id, ordinal)).or_insert(0) += 1;

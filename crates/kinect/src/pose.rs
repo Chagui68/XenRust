@@ -104,16 +104,22 @@ fn align_rect(kp0: [f32; 2], kp1: [f32; 2]) -> Rect {
     }
 }
 
-fn pixel(rgb: &[u8], x: i64, y: i64, ch: usize, replicate: bool) -> f64 {
+#[inline]
+fn sample_rgb(rgb: &[u8], x: i64, y: i64, replicate: bool) -> [i64; 3] {
     let (w, h) = (WIDTH as i64, HEIGHT as i64);
     let (x, y) = if replicate {
         (x.clamp(0, w - 1), y.clamp(0, h - 1))
     } else if x < 0 || y < 0 || x >= w || y >= h {
-        return 0.0;
+        return [0, 0, 0];
     } else {
         (x, y)
     };
-    f64::from(rgb[(y as usize * WIDTH + x as usize) * 3 + ch])
+    let i = (y as usize * WIDTH + x as usize) * 3;
+    [
+        i64::from(rgb[i]),
+        i64::from(rgb[i + 1]),
+        i64::from(rgb[i + 2]),
+    ]
 }
 
 /// ImageToTensorOpenCvConverter: corners of the rotated ROI (pixels: cx, cy, w, h, rad) ->
@@ -136,26 +142,72 @@ fn warp(
     let s = size as f64;
     let du = [f64::from(p2[0] - p1[0]) / s, f64::from(p2[1] - p1[1]) / s];
     let dv = [f64::from(p0[0] - p1[0]) / s, f64::from(p0[1] - p1[1]) / s];
-    let mut out = vec![0f32; 3 * size * size];
+    let plane = size * size;
+    let mut out = vec![0f32; 3 * plane];
+    let (r_out, gb_out) = out.split_at_mut(plane);
+    let (g_out, b_out) = gb_out.split_at_mut(plane);
+    let (w_lim, h_lim) = (WIDTH as i64 - 1, HEIGHT as i64 - 1);
+    let row_stride = WIDTH * 3;
     for v in 0..size {
+        let base_x = f64::from(p1[0]) + v as f64 * dv[0];
+        let base_y = f64::from(p1[1]) + v as f64 * dv[1];
+        let dst_row = v * size;
         for u in 0..size {
-            let sx = f64::from(p1[0]) + u as f64 * du[0] + v as f64 * dv[0];
-            let sy = f64::from(p1[1]) + u as f64 * du[1] + v as f64 * dv[1];
+            let sx = base_x + u as f64 * du[0];
+            let sy = base_y + u as f64 * du[1];
             // OpenCV fixed point: source position in 1/32 px, 15-bit bilinear weights
             let (xq, yq) = (
                 (sx * 32.0).round_ties_even() as i64,
                 (sy * 32.0).round_ties_even() as i64,
             );
             let (x0, y0, ax, ay) = (xq >> 5, yq >> 5, xq & 31, yq & 31);
-            for ch in 0..3 {
-                let p = |x, y| pixel(rgb, x, y, ch, replicate) as i64;
-                let val = p(x0, y0) * (32 - ax) * (32 - ay)
-                    + p(x0 + 1, y0) * ax * (32 - ay)
-                    + p(x0, y0 + 1) * (32 - ax) * ay
-                    + p(x0 + 1, y0 + 1) * ax * ay;
-                let val = ((val * 32 + (1 << 14)) >> 15).clamp(0, 255);
-                out[ch * size * size + v * size + u] = val as f32 * scale + offset;
-            }
+            let w00 = (32 - ax) * (32 - ay);
+            let w10 = ax * (32 - ay);
+            let w01 = (32 - ax) * ay;
+            let w11 = ax * ay;
+            let (p00, p10, p01, p11) = if x0 >= 0 && x0 < w_lim && y0 >= 0 && y0 < h_lim {
+                let i00 = y0 as usize * row_stride + x0 as usize * 3;
+                let i01 = i00 + row_stride;
+                (
+                    [
+                        i64::from(rgb[i00]),
+                        i64::from(rgb[i00 + 1]),
+                        i64::from(rgb[i00 + 2]),
+                    ],
+                    [
+                        i64::from(rgb[i00 + 3]),
+                        i64::from(rgb[i00 + 4]),
+                        i64::from(rgb[i00 + 5]),
+                    ],
+                    [
+                        i64::from(rgb[i01]),
+                        i64::from(rgb[i01 + 1]),
+                        i64::from(rgb[i01 + 2]),
+                    ],
+                    [
+                        i64::from(rgb[i01 + 3]),
+                        i64::from(rgb[i01 + 4]),
+                        i64::from(rgb[i01 + 5]),
+                    ],
+                )
+            } else {
+                (
+                    sample_rgb(rgb, x0, y0, replicate),
+                    sample_rgb(rgb, x0 + 1, y0, replicate),
+                    sample_rgb(rgb, x0, y0 + 1, replicate),
+                    sample_rgb(rgb, x0 + 1, y0 + 1, replicate),
+                )
+            };
+            let idx = dst_row + u;
+            let vr = ((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * 32 + (1 << 14))
+                >> 15;
+            let vg = ((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * 32 + (1 << 14))
+                >> 15;
+            let vb = ((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * 32 + (1 << 14))
+                >> 15;
+            r_out[idx] = vr.clamp(0, 255) as f32 * scale + offset;
+            g_out[idx] = vg.clamp(0, 255) as f32 * scale + offset;
+            b_out[idx] = vb.clamp(0, 255) as f32 * scale + offset;
         }
     }
     out
@@ -319,11 +371,28 @@ pub struct PoseEstimator {
     prev: Vec<(Rect, Smoother)>,
     smooth: bool,
     frame: u64,
+    /// Regions found to hold no person, skipped by the detector until the frame given.
+    ignored: Vec<(Rect, u64)>,
 }
 
-/// While someone is tracked, look for people only every this many frames (~3 times a second):
-/// the detector takes ~20 ms on the iGPU, which every frame would cost a third of the FPS.
+/// Detector re-scan interval (frames) while at least one tracking slot is free.
 const DETECT_EVERY: u64 = 10;
+/// Detector re-scan interval (frames) once all `num_poses` slots are actively tracked:
+/// checking every ~2 s avoids periodic +7..25 ms detector spikes during single-player dancing
+/// while still letting a new player stepping into the centre take over.
+const DETECT_EVERY_FULL: u64 = 60;
+
+fn should_detect(frame: u64, tracked: usize, num_poses: usize) -> bool {
+    if tracked == 0 {
+        return true;
+    }
+    let period = if tracked >= num_poses {
+        DETECT_EVERY_FULL
+    } else {
+        DETECT_EVERY
+    };
+    frame.is_multiple_of(period)
+}
 
 /// How much a person stands in the play area: big in the camera (near it) and central.
 fn play_score(r: &Rect) -> f32 {
@@ -372,14 +441,41 @@ fn associate(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// Try DirectML on the high-performance (discrete) GPU first; fall back to CPU if DirectML
-    /// is unavailable. On the user's laptop the GTX 1650 takes ~18 ms per frame against ~35 ms
-    /// on the Intel GPU, which caps tracking under 30 per second.
-    /// shortcut: the game will use the same GPU once XenRust renders (part 6); measure then.
+    /// is unavailable. Benchmarked on this laptop: GTX 1650 takes ~9-12 ms/frame vs ~37-45 ms
+    /// on the Intel UHD iGPU and ~21 ms on CPU(2).
     Auto,
     /// DirectML on a specific DXGI adapter index (or MinimumPower if None).
     DirectMl(Option<i32>),
     /// CPU execution provider with the given intra-op thread count.
     Cpu(usize),
+}
+
+impl Backend {
+    /// Selects a backend from `XENRUST_POSE_BACKEND` (`auto`/`dgpu`, `igpu`, `dml:N`, `cpu`,
+    /// `cpu:N`), defaulting to [`Backend::Auto`].
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var("XENRUST_POSE_BACKEND") else {
+            return Self::Auto;
+        };
+        Self::parse_spec(&raw)
+    }
+
+    fn parse_spec(spec: &str) -> Self {
+        let s = spec.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "auto" | "dgpu" => Self::Auto,
+            "igpu" | "dml" => Self::DirectMl(None),
+            "cpu" => Self::Cpu(2),
+            _ if s.starts_with("dml:") => s[4..]
+                .parse::<i32>()
+                .map_or(Self::DirectMl(None), |id| Self::DirectMl(Some(id))),
+            _ if s.starts_with("cpu:") => {
+                let n = s[4..].parse::<usize>().unwrap_or(2).clamp(1, 8);
+                Self::Cpu(n)
+            }
+            _ => Self::Auto,
+        }
+    }
 }
 
 impl PoseEstimator {
@@ -476,7 +572,17 @@ impl PoseEstimator {
             // smoothing, or a second player's avatar shakes.
             smooth: true,
             frame: 0,
+            ignored: Vec::new(),
         })
+    }
+
+    /// Drops the people being tracked as not people (a wreath or a picture on the wall, as the
+    /// caller's depth check found) and skips their regions for 5 s, so the detector looks for
+    /// the real player instead of finding them again.
+    pub fn reject(&mut self) {
+        let until = self.frame + 150;
+        self.ignored
+            .extend(self.prev.drain(..).map(|(r, _)| (r, until)));
     }
 
     /// PoseDetectorGraph: whole frame -> expanded pose ROIs, best detection first.
@@ -631,11 +737,19 @@ impl PoseEstimator {
         // The detector runs while nobody is tracked, and every DETECT_EVERY frames to find
         // people who step in (even with every slot taken).
         self.frame += 1;
-        let det = if self.prev.is_empty() || self.frame.is_multiple_of(DETECT_EVERY) {
+        let mut det = if should_detect(self.frame, self.prev.len(), self.num_poses) {
             self.detect(rgb)?
         } else {
             Vec::new()
         };
+        let frame = self.frame;
+        self.ignored.retain(|&(_, until)| frame < until);
+        det.retain(|r| {
+            !self
+                .ignored
+                .iter()
+                .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING)
+        });
         let rois = associate(std::mem::take(&mut self.prev), det, self.num_poses);
         let mut poses = Vec::new();
         for (roi, mut sm) in rois {
@@ -787,6 +901,162 @@ mod tests {
             }
             let ms = t.elapsed().as_secs_f64() * 1000.0 / (frames.len() - 1) as f64;
             eprintln!("{players} player(s): {ms:.1} ms/frame");
+        }
+    }
+
+    /// Benchmark `detect()` and `landmarks()` separately across DirectML (dGPU vs iGPU) and CPU
+    /// without opening a webcam:
+    /// `cargo test --release -p xenrust-kinect -- --ignored benchmark_backends --nocapture`.
+    #[test]
+    #[ignore]
+    fn benchmark_backends() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        // Synthetic 640x480 RGB image with non-trivial gradient pattern.
+        let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let i = (y * WIDTH + x) * 3;
+                rgb[i] = (x & 0xFF) as u8;
+                rgb[i + 1] = (y & 0xFF) as u8;
+                rgb[i + 2] = ((x ^ y) & 0xFF) as u8;
+            }
+        }
+        let roi = Rect {
+            xc: 0.5,
+            yc: 0.5,
+            w: 0.5,
+            h: 0.65,
+            rot: 0.0,
+        };
+        for backend in [
+            Backend::Auto,
+            Backend::DirectMl(None),
+            Backend::DirectMl(Some(0)),
+            Backend::DirectMl(Some(1)),
+            Backend::Cpu(2),
+            Backend::Cpu(4),
+        ] {
+            let Ok(mut est) = PoseEstimator::new_with_backend(&models, 1, backend) else {
+                eprintln!("{backend:?}: unavailable");
+                continue;
+            };
+            // Warm up both sessions.
+            let _ = est.detect(&rgb);
+            let _ = est.landmarks(&rgb, roi);
+            let n = 30usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                let _ = est.detect(&rgb);
+            }
+            let det_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t1 = std::time::Instant::now();
+            for _ in 0..n {
+                let _ = est.landmarks(&rgb, roi);
+            }
+            let lm_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let steady_10 = lm_ms + det_ms / 10.0;
+            let steady_60 = lm_ms + det_ms / 60.0;
+            eprintln!(
+                "{backend:?}: detect={det_ms:.1} ms, landmarks={lm_ms:.1} ms, steady(every10)={steady_10:.1} ms, steady(every60)={steady_60:.1} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn detector_rescans_less_frequently_when_all_slots_are_tracked() {
+        assert!(should_detect(1, 0, 1), "always detect when nobody tracked");
+        assert!(!should_detect(10, 1, 1), "skip frame 10 when 1/1 tracked");
+        assert!(should_detect(60, 1, 1), "re-scan every 60 frames when full");
+        assert!(should_detect(10, 1, 2), "re-scan every 10 when slot free");
+    }
+
+    #[test]
+    fn backend_spec_parses_env_overrides() {
+        assert_eq!(Backend::parse_spec("auto"), Backend::Auto);
+        assert_eq!(Backend::parse_spec("dgpu"), Backend::Auto);
+        assert_eq!(Backend::parse_spec("igpu"), Backend::DirectMl(None));
+        assert_eq!(Backend::parse_spec("dml:1"), Backend::DirectMl(Some(1)));
+        assert_eq!(Backend::parse_spec("cpu"), Backend::Cpu(2));
+        assert_eq!(Backend::parse_spec("cpu:4"), Backend::Cpu(4));
+    }
+
+    #[test]
+    fn fast_warp_matches_reference_bilinear_for_rotated_and_bordered_rois() {
+        let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let i = (y * WIDTH + x) * 3;
+                rgb[i] = ((x * 3 + y) & 0xFF) as u8;
+                rgb[i + 1] = ((x ^ (y * 5)) & 0xFF) as u8;
+                rgb[i + 2] = ((y * 7 + 13) & 0xFF) as u8;
+            }
+        }
+        let ref_warp =
+            |roi: [f32; 5], size: usize, replicate: bool, scale: f32, offset: f32| -> Vec<f32> {
+                let [cx, cy, w, h, rot] = roi;
+                let ang = f64::from(rot * 180.0 / std::f32::consts::PI).to_radians();
+                let (b, a) = (ang.cos() as f32 * 0.5, ang.sin() as f32 * 0.5);
+                let p0 = [cx - a * h - b * w, cy + b * h - a * w];
+                let p1 = [cx + a * h - b * w, cy - b * h - a * w];
+                let p2 = [2.0 * cx - p0[0], 2.0 * cy - p0[1]];
+                let s = size as f64;
+                let du = [f64::from(p2[0] - p1[0]) / s, f64::from(p2[1] - p1[1]) / s];
+                let dv = [f64::from(p0[0] - p1[0]) / s, f64::from(p0[1] - p1[1]) / s];
+                let px = |x: i64, y: i64, ch: usize| -> i64 {
+                    let (w, h) = (WIDTH as i64, HEIGHT as i64);
+                    let (x, y) = if replicate {
+                        (x.clamp(0, w - 1), y.clamp(0, h - 1))
+                    } else if x < 0 || y < 0 || x >= w || y >= h {
+                        return 0;
+                    } else {
+                        (x, y)
+                    };
+                    i64::from(rgb[(y as usize * WIDTH + x as usize) * 3 + ch])
+                };
+                let mut out = vec![0f32; 3 * size * size];
+                for v in 0..size {
+                    for u in 0..size {
+                        let sx = f64::from(p1[0]) + u as f64 * du[0] + v as f64 * dv[0];
+                        let sy = f64::from(p1[1]) + u as f64 * du[1] + v as f64 * dv[1];
+                        let (xq, yq) = (
+                            (sx * 32.0).round_ties_even() as i64,
+                            (sy * 32.0).round_ties_even() as i64,
+                        );
+                        let (x0, y0, ax, ay) = (xq >> 5, yq >> 5, xq & 31, yq & 31);
+                        for ch in 0..3 {
+                            let val = px(x0, y0, ch) * (32 - ax) * (32 - ay)
+                                + px(x0 + 1, y0, ch) * ax * (32 - ay)
+                                + px(x0, y0 + 1, ch) * (32 - ax) * ay
+                                + px(x0 + 1, y0 + 1, ch) * ax * ay;
+                            let val = ((val * 32 + (1 << 14)) >> 15).clamp(0, 255);
+                            out[ch * size * size + v * size + u] = val as f32 * scale + offset;
+                        }
+                    }
+                }
+                out
+            };
+        for &(roi, size, rep, sc, off) in &[
+            (
+                [320.0, 240.0, 640.0, 640.0, 0.0],
+                32,
+                false,
+                2.0 / 255.0,
+                -1.0,
+            ),
+            (
+                [310.0, 230.0, 420.0, 420.0, 0.35],
+                32,
+                true,
+                1.0 / 255.0,
+                0.0,
+            ),
+            ([10.0, 10.0, 200.0, 200.0, -0.2], 24, true, 1.0 / 255.0, 0.0),
+        ] {
+            assert_eq!(
+                warp(&rgb, roi, size, rep, sc, off),
+                ref_warp(roi, size, rep, sc, off),
+                "warp mismatch for roi={roi:?} rep={rep}"
+            );
         }
     }
 

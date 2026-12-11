@@ -130,6 +130,12 @@ pub struct CommandProcessor {
     pub renderer: Option<Box<crate::xenos::XenosRenderer>>,
     active_vs: Vec<u32>,
     active_ps: Vec<u32>,
+    active_vs_hash: u64,
+    active_ps_hash: u64,
+    /// Monotonic counter bumped whenever any ALU constant register (`0x4000..0x4800`) is written.
+    alu_consts_gen: u64,
+    /// Reusable per-depth Type-3 PM4 packet payload buffers (eliminates millions of heap allocs).
+    payload_scratch: [Vec<u32>; 5],
 }
 
 impl Default for CommandProcessor {
@@ -166,22 +172,38 @@ impl CommandProcessor {
             renderer: None,
             active_vs: Vec::new(),
             active_ps: Vec::new(),
+            active_vs_hash: 0,
+            active_ps_hash: 0,
+            alu_consts_gen: 1,
+            payload_scratch: std::array::from_fn(|_| Vec::new()),
         }
     }
 
     fn set_shader(&mut self, stage: ShaderStage, dwords: &[u32]) {
-        let active = if stage == ShaderStage::Vertex {
-            &mut self.active_vs
+        let hash = crate::xenos::hash_words(dwords);
+        if stage == ShaderStage::Vertex {
+            self.active_vs.clear();
+            self.active_vs.extend_from_slice(dwords);
+            self.active_vs_hash = hash;
         } else {
-            &mut self.active_ps
-        };
-        active.clear();
-        active.extend_from_slice(dwords);
+            self.active_ps.clear();
+            self.active_ps.extend_from_slice(dwords);
+            self.active_ps_hash = hash;
+        }
     }
 
     fn render(&mut self, mem: &GuestMemory, call: crate::xenos::DrawCall) {
         if let Some(r) = self.renderer.as_mut() {
-            r.draw(&self.regs, mem, &call, &self.active_vs, &self.active_ps);
+            r.draw_with_hints(
+                &self.regs,
+                mem,
+                &call,
+                &self.active_vs,
+                &self.active_ps,
+                self.active_vs_hash,
+                self.active_ps_hash,
+                self.alu_consts_gen,
+            );
         }
     }
 
@@ -349,9 +371,15 @@ impl CommandProcessor {
         std::mem::take(&mut self.pending_commands)
     }
 
+    #[inline]
     fn write_reg(&mut self, idx: usize, val: u32) {
-        if let Some(slot) = self.regs.get_mut(idx) {
+        if let Some(slot) = self.regs.get_mut(idx)
+            && *slot != val
+        {
             *slot = val;
+            if (reg::SHADER_CONSTANT_ALU_BASE..reg::SHADER_CONSTANT_FETCH_BASE).contains(&idx) {
+                self.alu_consts_gen = self.alu_consts_gen.wrapping_add(1);
+            }
         }
     }
 
@@ -403,18 +431,26 @@ impl CommandProcessor {
                 let predicate = (pkt & 1) != 0;
                 let opcode = ((pkt >> 8) & 0x7F) as u8;
                 let count = (((pkt >> 16) & 0x3FFF) + 1) as usize;
-                let mut payload = Vec::with_capacity(count.min(65_536));
+                let slot = (depth as usize).min(self.payload_scratch.len() - 1);
+                let mut payload = std::mem::take(&mut self.payload_scratch[slot]);
+                payload.clear();
+                payload.reserve(count.min(65_536).saturating_sub(payload.capacity()));
                 for _ in 0..count {
                     let Some(w) = stream.next_u32() else {
                         break;
                     };
                     payload.push(w);
                 }
-                if predicate && (self.bin_select & self.bin_mask) == 0 && opcode != pm4_op::XE_SWAP
+                let ok = if predicate
+                    && (self.bin_select & self.bin_mask) == 0
+                    && opcode != pm4_op::XE_SWAP
                 {
-                    return true;
-                }
-                return self.execute_type3(opcode, &payload, mem, depth);
+                    true
+                } else {
+                    self.execute_type3(opcode, &payload, mem, depth)
+                };
+                self.payload_scratch[slot] = payload;
+                return ok;
             }
             _ => {}
         }

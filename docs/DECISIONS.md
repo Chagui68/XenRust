@@ -570,3 +570,182 @@ cubemap y el ciclo completo render-profundidad -> resolve `k_24_8`/`k_24_8_FLOAT
 clear) pasan en verde; el workspace alcanza **186/186 tests** con `fmt` y `clippy -D warnings`
 limpios. Quedan sin implementar únicamente los niveles mip no-base (los shaders y texturas de JD2015
 usan nivel base / cola empaquetada).
+
+## ADR-032: Kinect para Xbox 360 propio por WinUSB, sin el SDK 1.8
+Status: accepted (2026-12-10)
+Context: El usuario tiene un Kinect para Xbox 360 conectado y quiere usarlo con el port. El SDK
+1.8 está instalado pero su driver de cámara `kinectcamera.sys` (1.6.0.476) no arranca: con la
+Integridad de memoria (HVCI) activada Windows lo bloquea (código 39, CodeIntegrity 3111). El
+usuario pidió no depender del SDK por ser un driver antiguo. El motor (045E:02B0) y dos interfaces
+del audio ya usan WinUSB por el INF del SDK; solo la cámara (045E:02AE) queda bloqueada.
+Decision: `crates/kinect` habla el protocolo USB del Kinect 360 (OpenKinect/libfreenect, Apache
+2.0, como referencia) en Rust sobre WinUSB, compatible con HVCI: `usb.rs` (todo el `unsafe`:
+dispositivo, control, bulk, isócrono con 8 transferencias de 32 paquetes), `kinect360.rs`
+(comandos "GM"/"RB" de la cámara, registros de inicio de profundidad 11 bits y Bayer, ensamblado
+de paquetes con resincronización, 11 bits a mm con el ajuste de Burrus, Bayer GRBG a RGB, motor,
+LED y acelerómetro por el dispositivo motor o por el de audio en modelos nuevos) y `fusion.rs`
+(registro profundidad a color con la calibración media de Burrus; cada articulación de MediaPipe
+toma la profundidad medida en su píxel, mediana 9x9, salvo que difiera >0.35 m del modelo del
+cuerpo; la silueta del jugador para el juego sale de un flood fill de la profundidad desde el
+torso, cortado en los pies). `Kinect::open_sensor` usa el color del Kinect para MediaPipe y la
+profundidad para medir; `KinectFrame.depth` lleva la imagen 320x240 del juego (mm << 3 | jugador)
+y `XenRuntime::update_kinect_at` la entrega a los streams de profundidad (80x60 se remuestrea de
+la de 320x240). `jd2015_native.exe run --kinect` lo usa y cae a la webcam si no abre;
+`kinect-view --kinect` muestra color o profundidad y mueve motor y LED. La webcam sigue por
+defecto. Instalación (Zadig a WinUSB solo para la cámara): `docs/KINECT_USB.md`.
+Consequences: Probado en el hardware del usuario: el motor responde por WinUSB (acelerómetro ~1 g
+en y, inclinación de -1.5° a -0.5°, LED). Con la cámara pasada a WinUSB con Zadig 2.9 (aparece
+como "Xbox NUI Camera"): 30 cuadros de color por segundo con profundidad en cada uno, y
+`kinect-view --kinect` da 30 esqueletos/s con 12 ms de retraso. Calibración media (milímetros de
+error por unidad), un solo jugador. Ghidra 12.2 y Zadig quedaron en `tools/` (ignorado por git).
+
+## ADR-033: Las articulaciones adivinadas no se mueven solas
+Status: accepted (2026-12-10)
+Context: Con la webcam el juego daba "Perfect" con el jugador quieto; con el jugador falso quieto
+daba fallos. Medido en vivo con la webcam (`tracker::tests::webcam_jitter`, solo números): con las
+manos fuera de cuadro MediaPipe las adivina (visibilidad baja) y la conjetura salta 18 cm por
+cuadro ida y vuelta (697 saltos >4.2 cm en 300 cuadros); el filtro de quietud pasaba todo salto
+>4.2 cm como baile, así que el juego recibía manos a ~5 m/s.
+Decision: En `Tracker`, las articulaciones vistas (estado 2) siguen con el filtro de quietud de
+siempre; las adivinadas (estado 1) siguen el paso filtrado de la cadera y se acercan a la
+conjetura con el alfa de quietud, sin pasar saltos.
+Consequences: Misma medición tras el cambio: pasos de mano/muñeca p50 0.5 cm, máx 2.1 cm, 0
+cuadros >4.2 cm (antes p50 14.7 cm, 269 cuadros). Una mano que aparece pasa al filtro normal y
+alcanza su posición real en un cuadro si se movió más de 4.2 cm. Falta la prueba física del
+usuario de pie quieto durante una canción con las manos a la vista.
+
+## ADR-034: Letra de las canciones: opción LYRICS del perfil y relleno karaoke con borde
+Status: accepted (2026-12-10)
+Context: En "Happy" no salía la letra (karaoke abajo a la izquierda). Dos causas:
+1. Traza por dibujo (`XENOS_TRACE_EVERY=900`) en tres cuadros de la canción: el juego no emitía
+   ningún dibujo de letra; los ~72 `prim 1` por cuadro con máscara 0 ya se saltaban cuando la letra
+   salía (`frames_v2`, `052d3e4`). Los cuadros guardados muestran la letra hasta `frames_g1`
+   (2026-12-09) y nunca desde `frames_g4`. En `frames_g3` (cuadros 03617 a 03679) un guion
+   `XENRUST_PRESS` abrió OPTIONS (START en el carrusel) y desmarcó LYRICS; el juego lo guardó en
+   el perfil de `generated/saves` (ADR-024), que cargan todas las corridas siguientes.
+2. Con LYRICS marcada, las dos líneas salían enteras en color (cian y magenta) sin el avance al
+   ritmo. El shader de la letra (`vs dd62f9f8`, `ps d7a04350`) mezcla blanco y el color de la canción
+   (`c258`) según una máscara blanca de 16x16 con clamp X = 6 (`CLAMP_TO_BORDER`): las letras ya
+   cantadas caen dentro de la máscara y las pendientes fuera, en el color de borde. El sampler
+   pasaba todo clamp >= 2 a `ClampToEdge`, así que todo caía en blanco y toda la línea se coloreaba.
+Decision: LYRICS se vuelve a marcar desde el menú del juego (START, UP, A, B en el carrusel; con el
+jugador falso el foco entra en TUTORIALS), así el juego reescribe su propio perfil; respaldo del
+perfil anterior en `generated/saves_backup_lyrics_off/`. En el `savedata`, el byte 455 (desde 1)
+es LYRICS y el 463 es TUTORIALS (1 = marcada). En `crates/gpu`, el dispositivo pide
+`ADDRESS_MODE_CLAMP_TO_BORDER` si el adaptador lo tiene, y el sampler traduce el clamp 6 a
+`ClampToBorder` con el color de borde del fetch (dword 5, bits 0-1: 1 blanco opaco, el resto negro
+transparente). Los modos espejo-una-vez y a-medio-texel siguen en `ClampToEdge`.
+Consequences: Test `clamp_to_border_samples_the_border_color_outside_the_texture` (rojo antes del
+cambio). Workspace 211 passed, 0 failed, 9 ignored; clippy limpio. En "Happy" sin ventana la letra
+sale como en la consola: línea actual blanca que se llena de cian al ritmo, siguiente línea en gris,
+con el micrófono. Las corridas automáticas comparten el perfil con el usuario: un guion que pulse en
+OPTIONS lo cambia para siempre. Antes de buscar un fallo de render en algo del HUD que desaparece,
+revisar las casillas de OPTIONS en los cuadros.
+
+## ADR-035: Con el Kinect, solo cuenta lo que mide como una persona; el tuner del juego inclina el sensor
+Status: accepted (2026-12-10)
+Context: Con el Kinect el juego "detectaba una pared" y calificaba mal. El log de la partida
+alternaba jugador y "nobody in view" y la distancia saltaba (0.7-2.7 m). Un cuadro del sensor
+(`fusion::tests::kinect_snapshot`) mostró que MediaPipe tomaba una corona navideña de la pared por
+una persona en 59 de 60 cuadros sin nadie delante; con un solo lugar de jugador, competía con el
+jugador real. Además el demosaico daba un color por bloque 2x2 (320x240 efectivos) y el botón
+"Kinect Config" del menú de pausa llamaba a `XamShowNuiTroubleshooterUI` (0x046B) /
+`XamShowNuiGuideUI` (0x0356), stubs sin efecto.
+Decision: `fusion::is_person`: con la profundidad medida, el torso (centro de hombros a centro de
+cadera) debe medir 0.28-1.0 m (la corona: 0.19 m); si no, `PoseEstimator::reject` suelta ese
+seguimiento e ignora la región 5 s para que el detector encuentre al jugador. Demosaico bilineal
+GRBG a resolución completa. Las dos llamadas del tuner piden al hilo del Kinect
+(`XenRuntime::request_kinect_tune`) que incline el motor hasta centrar al jugador de cabeza a pies
+(`xenrust_kinect::centring_tilt`, hasta 4 movimientos con 1.5 s entre cada uno); sin nadie, nivela
+el sensor.
+Consequences: En vivo, sin nadie delante: 0 de 120 cuadros con jugador (antes la corona en 59 de
+60). Sigue a 30 fps con el demosaico nuevo. El tuner no muestra interfaz: el resultado sale en la
+consola (`[kinect] Kinect tuner: ...`). El jugador debe estar a 1.8-3 m: más cerca las manos salen
+del cuadro y quedan adivinadas. Falta la prueba física en una canción.
+
+## ADR-036: El juego corre con prioridad de proceso por encima de lo normal; las prioridades de hilo del juego no se aplican
+Status: accepted (2026-12-10)
+Context: En "Black Widow" el video del bailarín se congelaba por ratos y en "Happy" caía en
+tramos (`run_vp8_burst.log`: 169-170 s, 176 s, 187-194 s, 199 s). Hipótesis inicial: el kernel
+ignora `KeSetBasePriorityThread` (0x0099) y `KeSetAffinityThread` (0x0097). Herramientas nuevas:
+`tools/thread_cpu.ps1` (CPU por hilo del host una vez por segundo, con nombre `xenrust-guest-N`,
+prioridad Windows, % de CPU de toda la máquina y procesos externos con 100+ ms) y
+`tools/measure_song.ps1 -Song happy|bw` (jugador falso, `XENRUST_VIDEO_FPS`, resumen de planos
+`k_8` por segundo de canción). Black Widow está 11 canciones a la derecha de Happy en el carrusel
+y empieza a los ~136 s. Medido en un i5-10300H (4C/8T) con el usuario usando el equipo (Minecraft,
+Brave, la app de Claude):
+1. Los tres hilos VP8 (`0x82CFF2F0`, p. ej. tid 44/46/47) gastan 0.5-0.7 núcleos cada uno; el hilo
+   principal ~0.5 y `xenrust-gpu-cp` ~0.55. En los segundos con caída los hilos VP8 bajan a
+   0.2-0.4 núcleos, los swaps bajan a 28-50 y la CPU de la máquina sube a 80-96% mientras el juego
+   usa *menos*: otro proceso se lleva 3-4 CPUs lógicas. Black Widow con prioridades y afinidad:
+   segundos con caída = 39.9% de CPU externa media; segundos sanos = 21.9% (17 de 19 caídas con
+   más de 25% externo). Los culpables cambiaban según lo que hiciera el usuario: `javaw`
+   (Minecraft, 1.1 núcleos fijos con ráfagas de 3.7), `brave` (1.0-1.6), `claude` (1.5).
+2. VP8 reparte las filas de macrobloques entre los tres hilos y cada uno espera la fila de arriba
+   con `Sleep(0)` (`0x82CFE9F8`, ADR-030); si Windows desaloja a uno durante un cuanto, el cuadro
+   llega tarde y Pleo no lo copia (atraso de 1 cuadro) o salta ~1 s (`SeekAhead`, atraso > 5).
+3. Las prioridades que pide el juego son relativas a sus propios hilos (VP8 a +0, varios a +16/+17
+   = tiempo crítico) y no lo protegen de otros programas.
+Decision: `raise_process_priority` en `crates/runner/src/main.rs` (`cmd_run`, ventana y sin
+ventana) pone el proceso en `ABOVE_NORMAL_PRIORITY_CLASS`: todos sus hilos (juego, GPU, audio,
+Kinect) se adelantan a los programas de prioridad normal, y su orden interno no cambia.
+`KeSetBasePriorityThread`/`KeSetAffinityThread` siguen guardándose sin aplicarse. Se probaron y
+descartaron: aplicarlas en el host (incremento -2..2 a `SetThreadPriority`, 16 o más como
+`THREAD_PRIORITY_TIME_CRITICAL`, bit i del hilo Xenon como CPU lógica i con
+`SetThreadAffinityMask`): sin mejora (68.7 planos/s, 27 s bajo 70); y con la clase de proceso, las
+prioridades por hilo no cambian nada (74.8 contra 74.8). Además, en `crates/input`, con
+`XENRUST_PRESS` el pad 0 ignora el teclado: `GetAsyncKeyState` ve las teclas de cualquier ventana
+y un Enter y un Espacio tecleados en otra aplicación abrieron OPTIONS en una corrida sin ventana
+(podían cambiar el perfil del usuario, ADR-034).
+Consequences: Black Widow (210 s de canción, mismas condiciones de escritorio): sin el cambio
+74.0 y 68.1 planos/s con 10 y 33 s bajo 70 (congelamientos de 5 s en 261-265 y de 40 s en
+298-347); con prioridades y afinidad 68.7 y 27 s; con la clase de proceso 74.8 planos/s y 2 s bajo
+70 en dos corridas, sin caída en 48 s con más de 25% de CPU externa, incluida una ráfaga de
+Minecraft de 3-4 núcleos (194-198 s: 72-78 planos/s). Happy (128-296 s, sin el arranque): sin el
+cambio 70.9 planos/s, 23 s bajo 70 y 15 bajo 60 (cinco congelamientos, con `brave` a 1.0-1.6
+núcleos, la app de Claude a 1.5 y `ShellHost`); con el cambio 75.0 planos/s, 6 s bajo 70 (todos a
+69, un cuadro) y 0 bajo 60. En otra corrida con el cambio hubo un congelamiento en 153-160 s con la
+máquina al 100% durante 9 s y ~3 núcleos de procesos que `Get-Process` no puede leer (por eso el
+muestreador pasó a los contadores `Process`, que ven `System` y `MsMpEng`): con todas las CPU
+lógicas ocupadas, los hilos VP8 comparten núcleo físico (SMT) con esa carga y la prioridad no lo
+evita; esa corrida quedó en 72.9 planos/s y 5 s bajo 60. Quedan dos tirones que no son esta causa:
+el arranque del video (2-6 s, igual en todas las corridas) y
+~151 s de Black Widow (1 s a 60-66 planos, swaps 47-49, `xenrust-gpu-cp` 781 ms y el hilo
+principal 641 ms en ese segundo, sin carga externa: trabajo propio de esa escena). Un programa de
+prioridad alta o tiempo real, o uno que sature todas las CPU con prioridad por encima de lo normal,
+puede seguir tumbando el video. Test `a_game_run_outranks_normal_priority_programs`.
+
+## ADR-037: Kinect que reabre tras un cierre sucio, teclado solo con el juego al frente, silueta pegada a los huesos y tuner que espera al jugador
+Status: accepted (2026-12-10)
+Context: Tras cerrar el juego, la siguiente partida con `--kinect` no recibía color ("Kinect sends
+no colour frames") y no detectaba la mano: el proceso sale sin apagar los streams y la cámara,
+que seguía enviando, no arranca el color si se lo pide mientras envía. El teclado se leía con
+`GetAsyncKeyState`, que ve teclas escritas en cualquier ventana (un navegador movía el juego).
+Una pared lateral a la profundidad del jugador entraba en su silueta. El botón "Kinect Guide"
+(`XamShowNuiGuideUI`) sí llegaba al tuner, pero sin nadie frente al sensor (el jugador en el
+teclado) nivelaba y terminaba al instante.
+Decision: Al abrir, el stream de color se apaga (`0x05 = 0`) antes de configurarlo, como ya se
+hacía con la profundidad. El gamepad virtual del teclado solo lee teclas si la ventana al frente
+es de este proceso. La silueta se rellena cada 2 píxeles (lo que toma la imagen 320x240) y solo
+con puntos a <= 0.3 m de algún hueso del esqueleto. El tuner pone el LED amarillo, espera hasta
+15 s a que el jugador se ponga delante, inclina y vuelve a verde.
+Consequences: Probado: un proceso que usa el Kinect, matado en pleno stream, y uno nuevo recibe 91
+cuadros de color en 3 s. Los gamepads XInput se siguen leyendo sin foco (como en Windows). La
+silueta puede incluir hasta 0.3 m de pared pegada al cuerpo.
+
+## ADR-038: Con el Kinect inclinado, gravedad y piso del acelerómetro; inclinación manual con teclas
+Status: accepted (2026-12-10)
+Context: Tras el auto-calibrado (sensor inclinado) los pies del jugador salían enormes en la
+silueta. El recorte del piso y el plano de piso del tracker usaban la y de la cámara como altura,
+y la gravedad que recibe el juego era siempre (0, 1, 0): con la cámara inclinada, el piso detrás
+de los pies quedaba "más alto" que los pies y entraba en la silueta, y el juego veía el cuerpo
+inclinado. El usuario además pidió una forma manual de subir o bajar el sensor sin interfaz.
+Decision: `MotorState::up()` da el arriba en el espacio Kinect desde el acelerómetro (medido: 3.5
+grados hacia abajo leen z = -0.067 g = sin(-3.5)); `Kinect` lo relee una vez por segundo y lo pasa
+a `Tracker::track` (gravedad del cuadro = arriba; plano de piso = arriba y la altura de los pies
+a lo largo de él) y a `fusion::nui_depth` (altura de cada píxel a lo largo de arriba; el piso se
+corta desde 1 cm por encima de los pies, antes 2 cm por debajo). Con la ventana del juego al
+frente, RePág / AvPág inclinan 2 grados e Inicio nivela (`xenrust_input::game_key_down`).
+Consequences: Tests: el piso alrededor de los pies queda fuera con la cámara inclinada 12 grados;
+el juego recibe la gravedad inclinada y un piso a la altura real de la cámara. Se pierde hasta
+1 cm de suela en la silueta. Sin prueba física del usuario todavía.

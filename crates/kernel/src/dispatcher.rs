@@ -20,10 +20,44 @@ pub mod kind {
     pub const SYNCHRONIZATION_TIMER: u8 = 9;
 }
 
-#[derive(Default)]
+const WAIT_BUCKETS: usize = 64;
+
+struct WaitCounts {
+    buckets: [u32; WAIT_BUCKETS],
+    multi: u32,
+}
+
+impl Default for WaitCounts {
+    fn default() -> Self {
+        Self {
+            buckets: [0; WAIT_BUCKETS],
+            multi: 0,
+        }
+    }
+}
+
+#[inline]
+fn wait_bucket(obj: u32) -> usize {
+    ((obj >> 4).wrapping_mul(0x9E37_79B1) as usize) & (WAIT_BUCKETS - 1)
+}
+
 pub struct Dispatcher {
-    lock: Mutex<()>,
-    cv: Condvar,
+    lock: Mutex<WaitCounts>,
+    /// Per-object-bucket condvars for single-object waits (`objs.len() == 1`), preventing
+    /// every `set()` / `release_semaphore()` from waking all ~35 idle guest threads at once.
+    buckets: [Condvar; WAIT_BUCKETS],
+    /// Condvar for multi-object waits (`WaitForMultipleObjects`).
+    multi_cv: Condvar,
+}
+
+impl Default for Dispatcher {
+    fn default() -> Self {
+        Self {
+            lock: Mutex::new(WaitCounts::default()),
+            buckets: std::array::from_fn(|_| Condvar::new()),
+            multi_cv: Condvar::new(),
+        }
+    }
 }
 
 impl Dispatcher {
@@ -31,39 +65,50 @@ impl Dispatcher {
         Self::default()
     }
 
+    #[inline]
+    fn notify_obj(&self, counts: &WaitCounts, obj: u32) {
+        let b = wait_bucket(obj);
+        if counts.buckets[b] > 0 {
+            self.buckets[b].notify_all();
+        }
+        if counts.multi > 0 {
+            self.multi_cv.notify_all();
+        }
+    }
+
     /// Writes a fresh header: type, signal state, and an empty wait list pointing at itself.
     pub fn init(&self, mem: &GuestMemory, obj: u32, kind: u8, signal: i32) {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind, signal);
-        self.cv.notify_all();
+        self.notify_obj(&g, obj);
     }
 
     pub fn init_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32, limit: i32) {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind::SEMAPHORE, count);
         mem.write_be_u32(obj + SEMAPHORE_LIMIT, limit as u32);
-        self.cv.notify_all();
+        self.notify_obj(&g, obj);
     }
 
     /// `owner` 0 leaves the mutant free (signal 1); otherwise that thread holds it once.
     pub fn init_mutant(&self, mem: &GuestMemory, obj: u32, owner: u32) {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind::MUTANT, if owner == 0 { 1 } else { 0 });
         mem.write_be_u32(obj + MUTANT_OWNER, owner);
-        self.cv.notify_all();
+        self.notify_obj(&g, obj);
     }
 
     /// Signals the object and returns its previous signal state.
     pub fn set(&self, mem: &GuestMemory, obj: u32) -> i32 {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         set_signal(mem, obj, 1);
-        self.cv.notify_all();
+        self.notify_obj(&g, obj);
         prev
     }
 
     pub fn reset(&self, mem: &GuestMemory, obj: u32) -> i32 {
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         set_signal(mem, obj, 0);
         prev
@@ -71,25 +116,25 @@ impl Dispatcher {
 
     /// Adds `count`, capped at the semaphore's limit; returns the previous count.
     pub fn release_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32) -> i32 {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         let limit = mem.read_be_u32(obj + SEMAPHORE_LIMIT) as i32;
         let next = prev.saturating_add(count);
         set_signal(mem, obj, if limit > 0 { next.min(limit) } else { next });
-        self.cv.notify_all();
+        self.notify_obj(&g, obj);
         prev
     }
 
     /// Drops one hold if `thread` owns the mutant; returns the previous signal state.
     pub fn release_mutant(&self, mem: &GuestMemory, obj: u32, thread: u32) -> i32 {
-        let _g = self.lock.lock().unwrap();
+        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         if mem.read_be_u32(obj + MUTANT_OWNER) == thread && prev < 1 {
             set_signal(mem, obj, prev + 1);
             if prev + 1 == 1 {
                 mem.write_be_u32(obj + MUTANT_OWNER, 0);
             }
-            self.cv.notify_all();
+            self.notify_obj(&g, obj);
         }
         prev
     }
@@ -105,7 +150,8 @@ impl Dispatcher {
         timeout: Option<Duration>,
     ) -> u32 {
         let deadline = timeout.map(|t| Instant::now() + t);
-        let mut g = self.lock.lock().unwrap();
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let single_bucket = (objs.len() == 1).then(|| wait_bucket(objs[0]));
         loop {
             if wait_all {
                 if objs.iter().all(|&o| is_signaled(mem, o, thread)) {
@@ -127,7 +173,22 @@ impl Dispatcher {
                 }
                 None => POLL,
             };
-            g = self.cv.wait_timeout(g, slice).unwrap().0;
+            if let Some(b) = single_bucket {
+                g.buckets[b] += 1;
+                g = self.buckets[b]
+                    .wait_timeout(g, slice)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                g.buckets[b] -= 1;
+            } else {
+                g.multi += 1;
+                g = self
+                    .multi_cv
+                    .wait_timeout(g, slice)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                g.multi -= 1;
+            }
         }
     }
 }
@@ -275,5 +336,29 @@ mod tests {
         });
         assert_eq!(d.wait(&mem, &o, false, 1, None), 0);
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn bucketed_dispatcher_wakes_distinct_single_and_multi_waiters() {
+        let (mem, o) = objects(4);
+        let d = Arc::new(Dispatcher::new());
+        for &obj in &o {
+            d.init(&mem, obj, kind::SYNCHRONIZATION_EVENT, 0);
+        }
+        let d1 = Arc::clone(&d);
+        let m1 = Arc::clone(&mem);
+        let o0 = o[0];
+        let t1 = std::thread::spawn(move || d1.wait(&m1, &[o0], false, 1, None));
+
+        let d2 = Arc::clone(&d);
+        let m2 = Arc::clone(&mem);
+        let pair = [o[1], o[2]];
+        let t2 = std::thread::spawn(move || d2.wait(&m2, &pair, false, 2, None));
+
+        std::thread::sleep(Duration::from_millis(15));
+        d.set(&mem, o[2]);
+        d.set(&mem, o[0]);
+        assert_eq!(t1.join().unwrap(), 0);
+        assert_eq!(t2.join().unwrap(), 1, "multi-waiter woke on o[2] (index 1)");
     }
 }

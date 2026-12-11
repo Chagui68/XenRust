@@ -9,3 +9,5 @@ publish = false
 minifb = "0.29.0"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31", "directml"] }
+# The Kinect 360 over WinUSB (crates/kinect/src/usb.rs).
+windows-sys = { version = "0.59", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Usb", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }

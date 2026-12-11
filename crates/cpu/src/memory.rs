@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -48,9 +48,6 @@ impl std::error::Error for MemoryError {}
 /// Tracks virtual/physical heap bump allocations and committed 64 KiB granules inside
 /// the reserved 4 GiB Xbox 360 address space.
 struct MemoryBookkeeping {
-    /// Maps 4 KiB physical page index (`pa >> 12`, `0..0x20000`) -> virtual base address
-    /// where that physical page is mapped (`0xA000_0000`, `0xC000_0000`, or `0xE000_0000`).
-    phys_to_va: Vec<u32>,
     /// Next free address for system/user 4 KiB heap (`0x0001_0000..0x3FFF_FFFF`).
     next_virt_4k: u32,
     /// Next free address for user 64 KiB heap (`0x4000_0000..0x6FFF_FFFF`).
@@ -70,9 +67,13 @@ pub struct GuestMemory {
     base: *mut u8,
     /// The physical RAM section mapped at every `PHYSICAL_VIEWS` address (0 when borrowed).
     section: usize,
-    /// Whether each 64 KiB granule is committed; outside `book` so `is_committed` never waits.
+    /// Whether each 64 KiB granule is committed; outside `book` so `is_committed` and the
+    /// already-committed fast path in `commit` never take a lock.
     /// Empty for a borrowed view, which treats everything as committed.
     committed: Vec<AtomicBool>,
+    /// Lock-free 4 KiB physical page index (`pa >> 12`, `0..0x20000`) -> virtual base address
+    /// (`0xA000_0000`, `0xC000_0000`, or `0xE000_0000`), so GPU `physical_to_virtual` never locks.
+    phys_to_va: Vec<AtomicU32>,
     book: Mutex<MemoryBookkeeping>,
 }
 
@@ -90,8 +91,8 @@ impl GuestMemory {
             base,
             section,
             committed: (0..granules).map(|_| AtomicBool::new(false)).collect(),
+            phys_to_va: (0..0x2_0000).map(|_| AtomicU32::new(0)).collect(),
             book: Mutex::new(MemoryBookkeeping {
-                phys_to_va: vec![0; 0x2_0000],
                 next_virt_4k: 0x0002_0000,
                 next_virt_64k: 0x4000_0000,
                 next_stack_top: 0x7EF0_0000,
@@ -108,8 +109,8 @@ impl GuestMemory {
             base,
             section: 0,
             committed: Vec::new(),
+            phys_to_va: Vec::new(),
             book: Mutex::new(MemoryBookkeeping {
-                phys_to_va: Vec::new(),
                 next_virt_4k: 0,
                 next_virt_64k: 0,
                 next_stack_top: 0,
@@ -138,12 +139,17 @@ impl GuestMemory {
 
     /// Commits `[guest_addr, guest_addr + size)` as readable and writable guest memory.
     pub fn commit(&self, guest_addr: u32, size: u32) -> Result<(), MemoryError> {
-        if size == 0 {
+        if size == 0 || self.committed.is_empty() {
             return Ok(());
         }
         let start_g = (guest_addr / COMMIT_GRANULE) as usize;
         let end_addr = u64::from(guest_addr) + u64::from(size);
         let end_g = end_addr.div_ceil(u64::from(COMMIT_GRANULE)).min(0x1_0000) as usize;
+
+        // Lock-free fast path: the overwhelming majority of reads/writes hit committed granules.
+        if (start_g..end_g).all(|g| self.committed[g].load(Ordering::Acquire)) {
+            return Ok(());
+        }
 
         // Held so two commits of one granule do not both map it.
         let _book = self.book.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,8 +269,10 @@ impl GuestMemory {
             let va = 0xA000_0000u32 + phys;
             let first_page = (phys >> 12) as usize;
             let page_count = (size >> 12) as usize;
-            for p in first_page..(first_page + page_count).min(book.phys_to_va.len()) {
-                book.phys_to_va[p] = 0xA000_0000 + ((p as u32) << 12);
+            let end_page = (first_page + page_count).min(self.phys_to_va.len());
+            for (offset, slot) in self.phys_to_va[first_page..end_page].iter().enumerate() {
+                let p = first_page + offset;
+                slot.store(0xA000_0000 + ((p as u32) << 12), Ordering::Release);
             }
             book.allocations.insert(va, size);
             (va, phys)
@@ -287,18 +295,71 @@ impl GuestMemory {
         guest_addr & 0x1FFF_FFFF
     }
 
-    /// Resolves a 29-bit physical address back to the mapped guest virtual address.
+    /// Resolves a 29-bit physical address back to the mapped guest virtual address (lock-free).
+    #[inline]
     pub fn physical_to_virtual(&self, phys_addr: u32) -> u32 {
         let pa = phys_addr & 0x1FFF_FFFF;
         let page = (pa >> 12) as usize;
         let off = pa & 0xFFF;
-        let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&va_page) = book.phys_to_va.get(page)
-            && va_page != 0
-        {
-            return va_page + off;
+        if let Some(slot) = self.phys_to_va.get(page) {
+            let va_page = slot.load(Ordering::Acquire);
+            if va_page != 0 {
+                return va_page + off;
+            }
         }
         0xA000_0000 + pa
+    }
+
+    /// Zero-copy 4-lane striped 64-bit hash over `[guest_addr, guest_addr + len)` directly in
+    /// guest memory, avoiding heap copies when checking whether cached GPU textures changed.
+    pub fn hash_bytes_at(&self, guest_addr: u32, len: usize) -> u64 {
+        const P1: u64 = 0x9E37_79B1_85EB_CA87;
+        const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+        const P3: u64 = 0x1656_67B1_9E37_79F9;
+        const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+        if len == 0 {
+            return 0xCBF2_9CE4_8422_2325;
+        }
+        let max_len = (GUEST_SPACE_SIZE - guest_addr as usize).min(len);
+        let _ = self.commit(guest_addr, max_len.min(u32::MAX as usize) as u32);
+        let mut h0 = 0xCBF2_9CE4_8422_2325u64 ^ (max_len as u64);
+        let mut h1 = h0.wrapping_mul(P1);
+        let mut h2 = h1.wrapping_mul(P2);
+        let mut h3 = h2.wrapping_mul(P3);
+        // SAFETY: `commit` ensures `[guest_addr, guest_addr + max_len)` is mapped and readable.
+        // Using `read_unaligned` via raw pointer avoids forming a shared `&[u8]` slice.
+        unsafe {
+            let mut p = self.base.add(guest_addr as usize).cast_const();
+            let mut rem = max_len;
+            while rem >= 32 {
+                let w0 = p.cast::<u64>().read_unaligned();
+                let w1 = p.add(8).cast::<u64>().read_unaligned();
+                let w2 = p.add(16).cast::<u64>().read_unaligned();
+                let w3 = p.add(24).cast::<u64>().read_unaligned();
+                h0 = (h0 ^ w0).wrapping_mul(P1).rotate_left(27);
+                h1 = (h1 ^ w1).wrapping_mul(P2).rotate_left(31);
+                h2 = (h2 ^ w2).wrapping_mul(P3).rotate_left(23);
+                h3 = (h3 ^ w3).wrapping_mul(P4).rotate_left(29);
+                p = p.add(32);
+                rem -= 32;
+            }
+            while rem >= 8 {
+                let w = p.cast::<u64>().read_unaligned();
+                h0 = (h0 ^ w).wrapping_mul(P1).rotate_left(27);
+                p = p.add(8);
+                rem -= 8;
+            }
+            while rem > 0 {
+                h1 = (h1 ^ u64::from(*p)).wrapping_mul(P2).rotate_left(13);
+                p = p.add(1);
+                rem -= 1;
+            }
+        }
+        let mut h = h0 ^ h1.rotate_left(17) ^ h2.rotate_left(33) ^ h3.rotate_left(49);
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h
     }
 
     /// Copies a byte slice into guest virtual memory, committing pages as needed.

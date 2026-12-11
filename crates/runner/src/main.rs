@@ -7,8 +7,9 @@
 //!   addresses) count their calls, printed at the end of `run`.
 //! - `xenrust link [obj-path] [--out generated/jd2015_native.exe]`: links the recompiled `.obj`
 //!   against the pure-Rust runtime to produce a standalone native Windows x64 game executable.
-//! - `xenrust run [xex-or-iso] [--window] [--webcam] [--trace] [--timeout-secs N]`: executes the
-//!   linked native x86-64 game (with optional live `winit`/`wgpu` 1280x720 window and webcam Kinect).
+//! - `xenrust run [xex-or-iso] [--window] [--webcam|--kinect] [--trace] [--timeout-secs N]`:
+//!   executes the linked native x86-64 game (with optional live `winit`/`wgpu` 1280x720 window,
+//!   and the webcam Kinect or a real Kinect for Xbox 360 over WinUSB, docs/KINECT_USB.md).
 //! - `xenrust boot [xex-or-iso] [--steps N] [--webcam] [--trace]`: runs the reference interpreter
 //!   boot verifier for step-by-step diagnostics.
 
@@ -231,6 +232,82 @@ fn default_game_path() -> PathBuf {
     PathBuf::from("../Native-port/Just Dance 2015/out/extracted/default.xex")
 }
 
+/// Manual Kinect tilt from the game window: PageUp / PageDown move it 2 degrees, Home levels it.
+/// `held` is each key's state last frame; `last` the tilt last asked for (the motor reads its
+/// angle late while it moves).
+fn manual_tilt(
+    kinect: &xenrust_kinect::Kinect,
+    held: &mut [bool; 3],
+    last: &mut Option<(i32, Instant)>,
+) {
+    use xenrust_input::keys::{HOME, PAGE_DOWN, PAGE_UP};
+    let Some(k) = kinect.sensor() else {
+        return;
+    };
+    for (i, (key, step)) in [(PAGE_UP, Some(2)), (PAGE_DOWN, Some(-2)), (HOME, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let down = xenrust_input::game_key_down(key);
+        if down && !held[i] {
+            let now = match *last {
+                Some((t, at)) if at.elapsed() < Duration::from_secs(2) => t,
+                _ => k.motor_state().map_or(0, |m| m.tilt_deg.round() as i32),
+            };
+            let max = xenrust_kinect::kinect360::TILT_MAX;
+            let target = step.map_or(0, |s| (now + s).clamp(-max, max));
+            match k.set_tilt(target) {
+                Ok(()) => println!(
+                    "[kinect] tilt {target} degrees (PageUp/PageDown in the game window, Home levels)"
+                ),
+                Err(e) => println!("[kinect] tilt: {e}"),
+            }
+            *last = Some((target, Instant::now()));
+        }
+        held[i] = down;
+    }
+}
+
+/// One step of the pause menu's Kinect tuner: tilts the Kinect toward the player (the motor is
+/// slow: one move, then the caller waits), waits for the player until `give_up`, then levels
+/// it. Some(moves made) while it goes on; the LED is yellow until it ends green.
+fn tune_step(
+    kinect: &xenrust_kinect::Kinect,
+    skel: &xenrust_kinect::frame::SkeletonFrame,
+    moves: u32,
+    give_up: Instant,
+) -> Option<u32> {
+    use xenrust_kinect::kinect360::Led;
+    let Some(k) = kinect.sensor() else {
+        println!("[kinect] Kinect tuner: the webcam has no motor; run with --kinect");
+        return None;
+    };
+    let done = |msg: String| {
+        println!("[kinect] Kinect tuner: {msg}");
+        let _ = k.set_led(Led::Green);
+        None
+    };
+    let now = match k.motor_state() {
+        Ok(m) => m.tilt_deg,
+        Err(e) => return done(e.to_string()),
+    };
+    let Some(target) = xenrust_kinect::centring_tilt(skel, now) else {
+        if Instant::now() < give_up {
+            return Some(moves);
+        }
+        let _ = k.set_tilt(0);
+        return done("nobody stepped in front; levelled the Kinect".into());
+    };
+    if (target as f32 - now).abs() < 2.0 || moves >= 4 {
+        return done(format!("{now:.0} degrees frames the player"));
+    }
+    println!("[kinect] Kinect tuner: tilting {now:.0} -> {target} degrees");
+    if let Err(e) = k.set_tilt(target) {
+        return done(e.to_string());
+    }
+    Some(moves + 1)
+}
+
 fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     if let Some(fake) = std::env::var_os("XENRUST_FAKE_PLAYER") {
         let hand = fake == "hand";
@@ -258,17 +335,57 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     }
     let models_dir = PathBuf::from("models");
     let rt_cam = Arc::clone(rt);
-    match xenrust_kinect::Kinect::open(0, &models_dir) {
+    let opened = if std::env::args().any(|a| a == "--kinect") {
+        xenrust_kinect::Kinect::open_sensor(&models_dir).or_else(|e| {
+            eprintln!("Kinect for Xbox 360 unavailable ({e}); using the webcam");
+            xenrust_kinect::Kinect::open(0, &models_dir)
+        })
+    } else {
+        xenrust_kinect::Kinect::open(0, &models_dir)
+    };
+    match opened {
         Ok(mut kinect) => {
-            println!("Native webcam Kinect active (ADR-003/ADR-007)");
+            if kinect.sensor().is_some() {
+                println!("Kinect for Xbox 360 active over WinUSB, measured depth (ADR-032)");
+            } else {
+                println!("Native webcam Kinect active (ADR-003/ADR-007)");
+            }
             std::thread::spawn(move || {
                 let (mut since, mut frames) = (Instant::now(), 0u32);
+                let mut lat_ms: Vec<f32> = Vec::with_capacity(64);
+                // Kinect tuner in progress: moves made, next check (the motor settling), and
+                // until when it waits for someone to step in front.
+                let mut tune: Option<(u32, Instant, Instant)> = None;
+                let (mut keys_held, mut last_tilt) = ([false; 3], None);
                 loop {
                     match kinect.next_frame() {
                         Ok(frame) => {
+                            manual_tilt(&kinect, &mut keys_held, &mut last_tilt);
+                            if rt_cam.take_kinect_tune_request()
+                                && let Some(k) = kinect.sensor()
+                            {
+                                println!(
+                                    "[kinect] Kinect tuner: stand 2-3 m in front of the Kinect; it tilts to frame you"
+                                );
+                                let _ = k.set_led(xenrust_kinect::kinect360::Led::Yellow);
+                                let now = Instant::now();
+                                tune = Some((0, now, now + Duration::from_secs(15)));
+                            }
+                            if let Some((moves, at, give_up)) = tune
+                                && Instant::now() >= at
+                            {
+                                tune =
+                                    tune_step(&kinect, &frame.skeletons, moves, give_up).map(|m| {
+                                        let wait = if m > moves { 1500 } else { 500 };
+                                        (m, Instant::now() + Duration::from_millis(wait), give_up)
+                                    });
+                            }
                             frames += 1;
+                            lat_ms.push(frame.latency.as_secs_f32() * 1000.0);
                             if since.elapsed() >= Duration::from_secs(2) {
                                 let fps = frames as f32 / since.elapsed().as_secs_f32();
+                                lat_ms.sort_by(f32::total_cmp);
+                                let med_lat = lat_ms.get(lat_ms.len() / 2).copied().unwrap_or(0.0);
                                 let seen = xenrust_kinect::describe(&frame.skeletons);
                                 // Mean brightness: a dark room or a covered lens shows here.
                                 let light = frame.rgb.iter().map(|&v| u64::from(v)).sum::<u64>()
@@ -279,11 +396,12 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
                                     ""
                                 };
                                 println!(
-                                    "[kinect] {fps:.0} fps, brightness {light}/255{dark}, {seen}"
+                                    "[kinect] {fps:.0} fps, latency {med_lat:.0} ms, brightness {light}/255{dark}, {seen}"
                                 );
                                 (since, frames) = (Instant::now(), 0);
+                                lat_ms.clear();
                             }
-                            rt_cam.update_skeleton(frame.skeletons);
+                            rt_cam.update_kinect_at(frame.skeletons, frame.depth, frame.arrived);
                         }
                         Err(e) => {
                             eprintln!("[kinect] {e}");
@@ -541,6 +659,10 @@ struct WindowApp {
     window: Option<Arc<Window>>,
     presenter: Option<SurfacePresenter>,
     tick: u64,
+    last_presented_frame: Option<u64>,
+    last_seen_swap: u64,
+    needs_present: bool,
+    last_standby: Instant,
 }
 
 impl ApplicationHandler for WindowApp {
@@ -555,8 +677,13 @@ impl ApplicationHandler for WindowApp {
         let size = win.inner_size();
         match SurfacePresenter::new(Arc::clone(&win), size.width, size.height) {
             Ok(p) => {
-                println!("Windowed wgpu presenter active on GPU: {}", p.adapter_name);
+                println!(
+                    "Windowed wgpu presenter active on GPU: {} ({:?})",
+                    p.adapter_name,
+                    p.present_mode()
+                );
                 self.presenter = Some(p);
+                self.needs_present = true;
             }
             Err(e) => {
                 eprintln!("Failed to initialize windowed wgpu presenter: {e}");
@@ -576,17 +703,25 @@ impl ApplicationHandler for WindowApp {
             WindowEvent::Resized(new_size) => {
                 if let Some(p) = &mut self.presenter {
                     p.resize(new_size.width, new_size.height);
+                    self.needs_present = true;
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.tick = self.tick.wrapping_add(1);
                 if let Some(p) = &mut self.presenter {
-                    let _ = if let Some(frame) = self.rt.latest_frame() {
-                        p.present_rgba(frame.width, frame.height, &frame.rgba)
+                    if let Some(frame) = self.rt.latest_frame() {
+                        if self.needs_present
+                            || self.last_presented_frame != Some(frame.frame_index)
+                        {
+                            let _ = p.present_rgba(frame.width, frame.height, &frame.rgba);
+                            self.last_presented_frame = Some(frame.frame_index);
+                            self.needs_present = false;
+                        }
                     } else {
+                        self.tick = self.tick.wrapping_add(1);
                         let standby = render_standby_frame(&self.rt, 640, 360, self.tick);
-                        p.present_rgba(640, 360, &standby)
-                    };
+                        let _ = p.present_rgba(640, 360, &standby);
+                        self.needs_present = false;
+                    }
                 }
             }
             _ => {}
@@ -594,12 +729,21 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(16),
-        ));
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        let swaps = self.rt.swap_count();
+        let has_new_frame = swaps != self.last_seen_swap;
+        let standby_due = swaps == 0 && self.last_standby.elapsed() >= Duration::from_millis(33);
+        if has_new_frame || standby_due || self.needs_present {
+            self.last_seen_swap = swaps;
+            if standby_due {
+                self.last_standby = Instant::now();
+            }
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(4),
+        ));
     }
 }
 
@@ -634,6 +778,14 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     println!("Guest threads:   {} spawned", threads.len());
     for (tid, start, param) in threads.iter().take(20) {
         println!("  tid={tid} start=0x{start:08X} param=0x{param:08X}");
+    }
+    // What each thread asked for with KeSetBasePriorityThread / KeSetAffinityThread.
+    for (tid, start, prio, aff) in rt.thread_priorities() {
+        if prio != 0 || aff != 0x3F {
+            println!(
+                "  priority tid={tid} start=0x{start:08X} increment={prio} affinity=0x{aff:02X}"
+            );
+        }
     }
     for (addr, calls, first_ms, last_ms) in rt.probe_counts() {
         println!("Probe 0x{addr:08X}: {calls} calls, first at {first_ms} ms, last at {last_ms} ms");
@@ -878,6 +1030,8 @@ fn cmd_run(
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::new();
     #[cfg(windows)]
+    raise_process_priority();
+    #[cfg(windows)]
     install_fault_diagnostics(rt.memory.base_ptr());
     rt.enable_native_threads();
     maybe_start_webcam(&rt, enable_webcam);
@@ -937,6 +1091,10 @@ fn cmd_run(
             window: None,
             presenter: None,
             tick: 0,
+            last_presented_frame: None,
+            last_seen_swap: 0,
+            needs_present: true,
+            last_standby: Instant::now(),
         };
         event_loop.run_app(&mut app)?;
     } else {
@@ -946,24 +1104,31 @@ fn cmd_run(
         let video_fps = std::env::var_os("XENRUST_VIDEO_FPS").is_some();
         let (mut next_count, mut last_planes, mut last_swaps) =
             (Instant::now() + Duration::from_secs(1), 0, 0);
+        // Other textures uploaded and texture decode time: drops follow CPU bursts.
+        let (mut last_other, mut last_decode) = (0, Duration::ZERO);
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             if video_fps && Instant::now() >= next_count {
                 next_count += Duration::from_secs(1);
                 let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
-                let planes = g
-                    .renderer
-                    .as_ref()
-                    .map_or(0, |r| r.stats.uploads.get(&2).copied().unwrap_or(0));
-                let swaps = g.renderer.as_ref().map_or(0, |r| r.stats.swaps);
+                let stats = g.renderer.as_ref().map(|r| &r.stats);
+                let planes = stats.map_or(0, |s| s.uploads.get(&2).copied().unwrap_or(0));
+                let other = stats.map_or(0, |s| s.uploads.values().sum::<u64>()) - planes;
+                let decode = stats
+                    .and_then(|s| s.time.get("texture decode").copied())
+                    .unwrap_or_default();
+                let swaps = stats.map_or(0, |s| s.swaps);
                 println!(
-                    "[video] {}s: {} k_8 planes, {} swaps",
+                    "[video] {}s: {} k_8 planes, {} swaps, {} other uploads, {} ms texture decode",
                     t0.elapsed().as_secs(),
                     planes - last_planes,
                     swaps - last_swaps,
+                    other - last_other,
+                    (decode - last_decode).as_millis(),
                 );
                 last_planes = planes;
                 last_swaps = swaps;
+                (last_other, last_decode) = (other, decode);
             }
             if let Some(dir) = &dump_dir
                 && Instant::now() >= next_dump
@@ -1129,6 +1294,18 @@ fn cmd_boot(
 }
 
 #[cfg(windows)]
+/// The game outranks normal-priority programs (builds, browsers, other games): VP8's three
+/// decode threads wait on each other's macroblock rows, so one of them preempted for a Windows
+/// quantum stalls the frame and Pleo drops it (ADR-036).
+fn raise_process_priority() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: the current-process pseudo-handle is always valid.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
+#[cfg(windows)]
 /// Requests 1 ms Windows system timer resolution for the duration of a game run so `VdSwap`
 /// pacing, XAudio 5.3 ms frames, and `KeDelayExecutionThread(1ms)` do not oversleep to 15.6 ms.
 struct HighResTimerGuard(bool);
@@ -1215,7 +1392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "run" => {
             let windowed = args.iter().any(|a| a == "--window");
-            let webcam = args.iter().any(|a| a == "--webcam");
+            let webcam = args.iter().any(|a| a == "--webcam" || a == "--kinect");
             let trace = args.iter().any(|a| a == "--trace");
             let timeout_secs = args
                 .windows(2)
@@ -1246,7 +1423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .find(|w| w[0] == "--steps")
                 .and_then(|w| w[1].parse::<usize>().ok())
                 .unwrap_or(50_000);
-            let webcam = args.iter().any(|a| a == "--webcam");
+            let webcam = args.iter().any(|a| a == "--webcam" || a == "--kinect");
             let trace = args.iter().any(|a| a == "--trace");
             cmd_boot(&path, max_steps, webcam, trace)
         }
@@ -1296,5 +1473,17 @@ mod tests {
         }
         // Boot Just Dance 2015 from its real entry point 0x82B7_B178 for 25,000 instructions!
         cmd_boot(&path, 25_000, false, false).expect("JD2015 boot smoke test must succeed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_game_run_outranks_normal_priority_programs() {
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass,
+        };
+        raise_process_priority();
+        // SAFETY: the current-process pseudo-handle is always valid.
+        let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS);
     }
 }

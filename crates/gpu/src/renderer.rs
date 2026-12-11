@@ -27,10 +27,12 @@ impl fmt::Display for GpuError {
 impl std::error::Error for GpuError {}
 
 /// The device asks for filterable 32-bit float textures where the adapter has them: k_16
-/// textures keep their low bits (the Kinect player index) only that way.
+/// textures keep their low bits (the Kinect player index) only that way. Clamp-to-border
+/// samplers draw the karaoke fill of the lyrics (ADR-034).
 fn device_descriptor(adapter: &wgpu::Adapter) -> DeviceDescriptor<'static> {
     DeviceDescriptor {
-        required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
+        required_features: adapter.features()
+            & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER),
         ..DeviceDescriptor::default()
     }
 }
@@ -271,6 +273,18 @@ impl SurfacePresenter {
             .first()
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+        // `VdSwap` (`SwapPacer`, ADR-020) already paces frames to the Xbox 360's 60 Hz vblank.
+        // Prefer low-latency non-blocking presentation (`Mailbox` / `FifoRelaxed` / `Immediate`)
+        // over `Fifo` so the window thread never double-VSyncs or queues stale frames.
+        let present_mode = [
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Fifo,
+        ]
+        .into_iter()
+        .find(|m| caps.present_modes.contains(m))
+        .unwrap_or(wgpu::PresentMode::Fifo);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -278,8 +292,8 @@ impl SurfacePresenter {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: Vec::new(),
         };
@@ -410,6 +424,11 @@ impl SurfacePresenter {
             ],
         });
         (texture, bind_group)
+    }
+
+    /// Active wgpu swapchain present mode.
+    pub fn present_mode(&self) -> wgpu::PresentMode {
+        self.config.present_mode
     }
 
     /// Reconfigures the swapchain after a window resize.

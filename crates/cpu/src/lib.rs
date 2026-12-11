@@ -44,6 +44,23 @@ mod tests {
         assert_eq!(mem.physical_to_virtual(pa), phys_va);
         mem.write_be_u64(phys_va, 0xDEAD_BEEF_CAFE_BABE);
         assert_eq!(mem.read_be_u64(phys_va), 0xDEAD_BEEF_CAFE_BABE);
+
+        // Zero-copy 4-lane hash detects any single-byte flip across head, body, and unaligned tail.
+        let buf_va = mem.alloc_system(0x2000, 0x1000).expect("alloc hash buf");
+        let len = 4111usize; // non-multiple of 32 and 8
+        let mut data: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        mem.write_bytes(buf_va, &data).expect("write data");
+        let h0 = mem.hash_bytes_at(buf_va, len);
+        assert_eq!(h0, mem.hash_bytes_at(buf_va, len), "deterministic hash");
+        for &pos in &[0usize, 17, 1024, len - 9, len - 1] {
+            data[pos] ^= 0x01;
+            mem.write_u8(buf_va + pos as u32, data[pos]);
+            let h1 = mem.hash_bytes_at(buf_va, len);
+            assert_ne!(h1, h0, "byte flip at {pos} must change hash");
+            data[pos] ^= 0x01;
+            mem.write_u8(buf_va + pos as u32, data[pos]);
+        }
+        assert_eq!(mem.hash_bytes_at(buf_va, len), h0);
     }
 
     #[test]

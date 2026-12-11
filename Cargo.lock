@@ -4339,6 +4339,7 @@ dependencies = [
  "minifb",
  "nokhwa",
  "ort",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

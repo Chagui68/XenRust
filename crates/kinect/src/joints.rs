@@ -53,14 +53,18 @@ pub fn skeleton_from_pose(p: &Pose) -> Skeleton {
     let v = (p.image[L_HIP].y + p.image[R_HIP].y) * 0.5 * HEIGHT as f32;
     let hip = [-(u - CX) * z / FOCAL_PX, -(v - CY) * z / FOCAL_PX, z];
     // MediaPipe world (x toward image right, y down, z away) turned into Kinect space.
+    let points = p
+        .world
+        .map(|w| [hip[0] - w[0], hip[1] - w[1], hip[2] + w[2]]);
+    skeleton_from_points(&points, &p.image.map(|l| l.visibility))
+}
+
+/// The Kinect skeleton for MediaPipe's 33 points already in Kinect space, with their
+/// visibilities (the Kinect sensor measures the points; the webcam estimates them).
+pub fn skeleton_from_points(points: &[[f32; 3]; 33], visibility: &[f32; 33]) -> Skeleton {
     let one = |i: usize| {
-        let w = p.world[i];
-        let state = if p.image[i].visibility >= VISIBLE {
-            2
-        } else {
-            1
-        };
-        ([hip[0] - w[0], hip[1] - w[1], hip[2] + w[2]], state)
+        let state = if visibility[i] >= VISIBLE { 2 } else { 1 };
+        (points[i], state)
     };
     let mid = |a: usize, b: usize| {
         let ((pa, sa), (pb, sb)) = (one(a), one(b));

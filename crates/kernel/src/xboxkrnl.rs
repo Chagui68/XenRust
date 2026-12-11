@@ -465,10 +465,23 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0
             }
         }
+        // KeSetAffinityThread(thread, affinity, previous_ptr) / KeSetBasePriorityThread(thread,
+        // increment) -> previous: kept per thread; the host ignores them (ADR-036).
+        0x0097 | 0x0099 => rt.thread_by_kthread(a0).map_or(0, |t| {
+            let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
+            if ordinal == 0x0097 {
+                if a2 != 0 {
+                    mem.write_be_u32(a2, g.affinity);
+                }
+                u64::from(std::mem::replace(&mut g.affinity, a1))
+            } else {
+                u64::from(std::mem::replace(&mut g.priority, a1 as i32) as u32)
+            }
+        }),
         // Remaining sync/DPC/APC/spinlock/priority stubs that cleanly succeed
         0x004D | 0x0054 | 0x005D | 0x005F | 0x006B | 0x006C | 0x006D | 0x006F | 0x0075 | 0x007A
-        | 0x007B | 0x007D | 0x0089 | 0x0090 | 0x0095 | 0x0097 | 0x0099 | 0x009A | 0x00A6
-        | 0x00B1 | 0x00B4 | 0x01DF => 0,
+        | 0x007B | 0x007D | 0x0089 | 0x0090 | 0x0095 | 0x009A | 0x00A6 | 0x00B1 | 0x00B4
+        | 0x01DF => 0,
 
         // =========================================================================
         // File I/O & Object Manager (37)

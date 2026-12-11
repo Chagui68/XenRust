@@ -1,11 +1,15 @@
-//! XenRust's native Kinect: webcam to Xbox 360 Kinect skeleton frames.
+//! XenRust's native Kinect: a webcam, or a real Kinect for Xbox 360 over WinUSB, to Xbox 360
+//! Kinect skeleton frames.
 
 pub mod camera;
 pub mod depth;
 pub mod frame;
+pub mod fusion;
 pub mod joints;
+pub mod kinect360;
 pub mod pose;
 pub mod tracker;
+pub mod usb;
 
 use std::error::Error;
 use std::path::Path;
@@ -13,64 +17,139 @@ use std::time::{Duration, Instant};
 
 use camera::Webcam;
 use frame::SkeletonFrame;
+use kinect360::Kinect360;
 use pose::{Backend, PoseEstimator};
 use tracker::Tracker;
 
+/// Where the pictures come from.
+enum Source {
+    Webcam(Webcam),
+    /// The Kinect and the arrival of its last colour frame.
+    Sensor(Box<Kinect360>, Option<Instant>),
+}
+
 /// The native Kinect: camera, pose estimation and tracker, one skeleton frame per camera frame.
 pub struct Kinect {
-    cam: Webcam,
+    source: Source,
     pose: PoseEstimator,
     tracker: Tracker,
     start: Instant,
     last_ts_ms: i64,
     last_arrived: Option<Instant>,
+    /// Up in camera space (the Kinect's accelerometer once it tilts) and when it was read.
+    up: [f32; 3],
+    up_read: Option<Instant>,
 }
 
-/// One result: the skeleton frame, the camera image it came from, and how long after the
-/// camera delivered that image the skeleton was ready.
+/// One result: the skeleton frame, the camera image it came from, the camera capture instant,
+/// and how long after the camera delivered that image the skeleton was ready.
 pub struct KinectFrame {
     pub skeletons: SkeletonFrame,
     pub rgb: Vec<u8>,
+    /// With a Kinect: the game's 320x240 depth picture (mm << 3 | player index), measured.
+    pub depth: Option<Vec<u16>>,
+    pub arrived: Instant,
     pub latency: Duration,
 }
 
 impl Kinect {
     /// Opens camera `camera` (0 = the laptop's own) and the pose models in `models`, for one
-    /// person, with pose estimation on the integrated GPU when DirectML is available.
+    /// person, using `XENRUST_POSE_BACKEND` if set or [`Backend::Auto`] otherwise.
     pub fn open(camera: u32, models: &Path) -> Result<Self, Box<dyn Error>> {
         // Models first: the camera thread never ends once started.
-        let pose = PoseEstimator::new_with_backend(models, 1, Backend::Auto)?;
-        let start = Instant::now();
-        Ok(Kinect {
-            cam: Webcam::open(camera)?,
+        let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        Ok(Self::with(Source::Webcam(Webcam::open(camera)?), pose))
+    }
+
+    /// Opens a Kinect for Xbox 360 on the WinUSB driver (docs/KINECT_USB.md): its colour
+    /// camera finds the joints, its depth camera measures how far away they are.
+    pub fn open_sensor(models: &Path) -> Result<Self, Box<dyn Error>> {
+        let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        let sensor = Kinect360::open()?;
+        Ok(Self::with(Source::Sensor(Box::new(sensor), None), pose))
+    }
+
+    fn with(source: Source, pose: PoseEstimator) -> Self {
+        Kinect {
+            source,
             pose,
             tracker: Tracker::default(),
-            start,
+            start: Instant::now(),
             last_ts_ms: -1,
             last_arrived: None,
-        })
+            up: [0.0, 1.0, 0.0],
+            up_read: None,
+        }
+    }
+
+    /// The Kinect, for its motor and LED; None with a webcam.
+    pub fn sensor(&self) -> Option<&Kinect360> {
+        match &self.source {
+            Source::Sensor(k, _) => Some(k),
+            Source::Webcam(_) => None,
+        }
     }
 
     /// Waits for the next camera frame and returns its skeleton frame.
     pub fn next_frame(&mut self) -> Result<KinectFrame, Box<dyn Error>> {
-        let frame = self.cam.read()?;
-        let since_start = frame
-            .arrived
-            .saturating_duration_since(self.start)
-            .as_millis();
+        let (rgb, arrived, depth_mm) = match &mut self.source {
+            Source::Webcam(cam) => {
+                let f = cam.read()?;
+                (f.rgb, f.arrived, None)
+            }
+            Source::Sensor(k, last) => {
+                let (rgb, t, depth) = k.next(*last, Duration::from_secs(2))?;
+                *last = Some(t);
+                (rgb, t, depth)
+            }
+        };
+        let since_start = arrived.saturating_duration_since(self.start).as_millis();
         // Pose tracking needs strictly increasing timestamps.
         let ts_ms = (since_start as i64).max(self.last_ts_ms + 1);
         self.last_ts_ms = ts_ms;
-        let dt_s = self.last_arrived.map_or(0.0, |t| {
-            frame.arrived.saturating_duration_since(t).as_secs_f32()
-        });
-        self.last_arrived = Some(frame.arrived);
-        let poses = self.pose.process(&frame.rgb, ts_ms)?;
-        let skeletons = self.tracker.frame(&poses, dt_s);
+        let dt_s = self
+            .last_arrived
+            .map_or(0.0, |t| arrived.saturating_duration_since(t).as_secs_f32());
+        self.last_arrived = Some(arrived);
+        let poses = self.pose.process(&rgb, ts_ms)?;
+        let (skeletons, depth) = match &depth_mm {
+            None => (self.tracker.frame(&poses, dt_s), None),
+            Some(d) => {
+                // Measured depth needs no hip depth smoothing; a torso the depth camera cannot
+                // see (too close, too far) falls back to the size estimate. Something not the
+                // size of a person (a wreath on the wall) is dropped so the real player is found.
+                let s = match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
+                    Some((_, Some(s))) if fusion::is_person(&s) => Some(s),
+                    Some((_, Some(_))) => {
+                        self.pose.reject();
+                        None
+                    }
+                    Some((p, None)) => Some(joints::skeleton_from_pose(p)),
+                    None => None,
+                };
+                // Once a second: the motor may have tilted the camera (Kinect Config).
+                if let Source::Sensor(k, _) = &self.source
+                    && self
+                        .up_read
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    if let Ok(m) = k.motor_state() {
+                        self.up = m.up();
+                    }
+                    self.up_read = Some(Instant::now());
+                }
+                let f = self.tracker.track(s, dt_s, false, self.up);
+                let player = &f.skeletons[0];
+                let nui = fusion::nui_depth(d, (player.state == 2).then_some(player), 0, self.up);
+                (f, Some(nui))
+            }
+        };
         Ok(KinectFrame {
             skeletons,
-            rgb: frame.rgb,
-            latency: frame.arrived.elapsed(),
+            rgb,
+            depth,
+            arrived,
+            latency: arrived.elapsed(),
         })
     }
 }
@@ -81,6 +160,18 @@ impl Kinect {
 /// itself: a frozen skeleton pauses about 4 s in, this sway (2.2 px is 1 cm at 2.5 m) about 24 s.
 pub fn standing_player(phase: f32) -> SkeletonFrame {
     Tracker::default().frame(&[joints::synthetic(2.5, 2.2 * phase.sin())], 0.033)
+}
+
+/// Kinect motor tilt (degrees from level, as [`Kinect360::set_tilt`] takes) that centres the
+/// tracked player, head to feet, in the camera's view from `current_deg`; None with nobody
+/// tracked. Feet the camera does not see are MediaPipe's guess, close enough to aim.
+pub fn centring_tilt(f: &SkeletonFrame, current_deg: f32) -> Option<i32> {
+    use frame::joint::{FOOT_L, FOOT_R, HEAD};
+    let s = f.skeletons.iter().find(|s| s.state == 2)?;
+    let up = |p: [f32; 3]| p[1].atan2(p[2].max(0.1)).to_degrees();
+    let centre = (up(s.joints[HEAD]) + (up(s.joints[FOOT_L]) + up(s.joints[FOOT_R])) / 2.0) / 2.0;
+    let max = (kinect360::TILT_MAX - 4) as f32;
+    Some((current_deg + centre).round().clamp(-max, max) as i32)
 }
 
 /// One line on what the game gets from the camera (`--webcam` runs): distance, floor, and where
@@ -193,6 +284,23 @@ mod tests {
         assert!(span(0) > 0.3 && span(1) > 0.3, "circles: {hands:?}");
     }
 
+    #[test]
+    fn the_tuner_tilts_toward_the_player_and_holds_when_centred() {
+        let f = standing_player(0.0);
+        let level = centring_tilt(&f, 0.0).unwrap();
+        assert!(
+            level.abs() <= 2,
+            "a player 0.85 m below a level camera is centred: {level}"
+        );
+        // The same player 0.5 m higher at 2.5 m: about 11 degrees up, from wherever it was.
+        let mut up = f;
+        for j in &mut up.skeletons[0].joints {
+            j[1] += 0.5;
+        }
+        assert_eq!(centring_tilt(&up, 5.0), Some(5 + 11 + level));
+        assert_eq!(centring_tilt(&SkeletonFrame::default(), 3.0), None);
+    }
+
     fn median(mut v: Vec<f32>) -> f32 {
         v.sort_by(f32::total_cmp);
         v[v.len() / 2]
@@ -239,5 +347,31 @@ mod tests {
                 median(latency)
             );
         }
+    }
+
+    /// Needs a Kinect on WinUSB: 4 s of skeletons, counting frames with a tracked player and
+    /// where. With nobody in front, decorations on the wall must not count.
+    /// `cargo test --release -p xenrust-kinect -- --ignored sensor_players_live --nocapture`
+    #[test]
+    #[ignore]
+    fn sensor_players_live() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut k = Kinect::open_sensor(&models).unwrap();
+        let (mut frames, mut tracked, mut z) = (0, 0, vec![]);
+        while frames < 120 {
+            let f = k.next_frame().unwrap();
+            frames += 1;
+            let s = &f.skeletons.skeletons[0];
+            if s.state == 2 {
+                tracked += 1;
+                z.push(s.position[2]);
+            }
+        }
+        let zs = if z.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{:.2} m", median(z))
+        };
+        println!("{tracked} of {frames} frames with a player, median distance {zs}");
     }
 }

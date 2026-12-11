@@ -263,8 +263,15 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x0873 => 1, // XamNuiIdentityGetSessionId
-        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0356 | 0x046B
-        | 0x0470 | 0x0472 | 0x0477 | 0x0478 | 0x0479 | 0x047A => 0,
+        0x0356 | 0x046B => {
+            // XamShowNuiGuideUI / XamShowNuiTroubleshooterUI (the pause menu's Kinect tuner): no
+            // system UI here; the Kinect tilts itself to frame the player instead.
+            println!("[kinect] game opened the Kinect tuner (ordinal {ordinal:#06x})");
+            rt.request_kinect_tune();
+            0
+        }
+        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0470 | 0x0472
+        | 0x0477 | 0x0478 | 0x0479 | 0x047A => 0,
 
         // =========================================================================
         // XAM Messaging (`XMsgInProcessCall` / `0xFE` NUI app messages)
@@ -653,7 +660,7 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     // reports the fetch constant's pitch, so both must agree.
     let pitch = (w * 2).next_multiple_of(256);
     let mem = &rt.memory;
-    let (number, ms) = rt.nui_frame_stamp();
+    let (skel, number, ms) = rt.latest_skeleton_snapshot();
     let mut images = rt.nui_images.lock().unwrap_or_else(|e| e.into_inner());
     if let std::collections::btree_map::Entry::Vacant(e) = images.entry(stream) {
         let frame = mem.alloc_system(0x80, 0x40).ok()?;
@@ -681,12 +688,24 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
         return None;
     }
     *last = number;
-    let depth = xenrust_kinect::depth::player_depth(
-        &rt.latest_skeleton(),
-        w as usize,
-        h as usize,
-        kind != 4,
-    );
+    let depth = if (w, h) == (320, 240) || rt.nui_depth_measured() {
+        let mut d = rt.nui_depth_320(number, &skel);
+        if (w, h) != (320, 240) {
+            // Nearest pixel of the measured 320x240 picture.
+            let (w, h) = (w as usize, h as usize);
+            d = (0..w * h)
+                .map(|i| d[(i / w) * 240 / h * 320 + (i % w) * 320 / w])
+                .collect();
+        }
+        if kind == 4 {
+            for px in &mut d {
+                *px &= !7;
+            }
+        }
+        d
+    } else {
+        xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, kind != 4)
+    };
     let mut rows = vec![0u8; (pitch * h) as usize];
     for (row, line) in rows
         .chunks_mut(pitch as usize)
@@ -716,10 +735,10 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
             // HRESULT NuiSkeletonGetNextFrame(DWORD dwMillisecondsToWait, NUI_SKELETON_FRAME *pFrame)
             let frame_ptr = ctx.r[4] as u32;
             if frame_ptr != 0 {
-                let bytes = rt.latest_skeleton().to_xbox_bytes();
+                let (skel, number, ms) = rt.latest_skeleton_snapshot();
+                let bytes = skel.to_xbox_bytes();
                 let _ = rt.memory.write_bytes(frame_ptr, &bytes);
                 // liTimeStamp (+0x00) and dwFrameNumber (+0x08) of NUI_SKELETON_FRAME.
-                let (number, ms) = rt.nui_frame_stamp();
                 rt.memory.write_be_u64(frame_ptr, ms);
                 rt.memory.write_be_u32(frame_ptr + 8, number);
                 ctx.r[3] = 0; // S_OK

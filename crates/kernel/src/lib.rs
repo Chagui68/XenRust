@@ -233,6 +233,20 @@ mod tests {
         assert_eq!(rt.memory.read_be_u32(ov), 0, "XAM_OVERLAPPED.result");
     }
 
+    #[test]
+    fn the_games_kinect_tuner_asks_the_camera_thread_to_tilt_once() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        assert!(!rt.take_kinect_tune_request());
+        rt.handle_import(&mut ctx, 1, 0x046B); // XamShowNuiTroubleshooterUI
+        assert_eq!(ctx.r[3], 0);
+        assert!(rt.take_kinect_tune_request());
+        assert!(!rt.take_kinect_tune_request(), "one request, one tune");
+    }
+
     /// An empty folder under `target/` for one test's saves.
     fn test_save_root(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1013,6 +1027,187 @@ mod tests {
             "one frame per skeleton"
         );
         assert_eq!(next(&mut ctx, color), (0x8301_0001, 0), "no colour picture");
+    }
+
+    #[test]
+    fn nui_capture_timestamps_preserve_camera_dt_and_share_320x240_depth() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        let skel_buf = rt.memory.alloc_system(FRAME_SIZE as u32, 16).unwrap();
+
+        // Simulate two camera frames captured exactly 33 ms apart, even if delivered after
+        // variable pose inference delays.
+        let t_base = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let player = xenrust_kinect::standing_player(0.0);
+        rt.update_skeleton_at(player.clone(), t_base);
+        assert_eq!(
+            nui_hook_call(
+                &rt,
+                &mut ctx,
+                nui_hook::SKELETON_GET_NEXT_FRAME,
+                &[0, skel_buf]
+            ),
+            0
+        );
+        let ts1 = rt.memory.read_be_u64(skel_buf);
+        let num1 = rt.memory.read_be_u32(skel_buf + 8);
+
+        rt.update_skeleton_at(
+            player.clone(),
+            t_base + std::time::Duration::from_millis(33),
+        );
+        assert_eq!(
+            nui_hook_call(
+                &rt,
+                &mut ctx,
+                nui_hook::SKELETON_GET_NEXT_FRAME,
+                &[0, skel_buf]
+            ),
+            0
+        );
+        let ts2 = rt.memory.read_be_u64(skel_buf);
+        let num2 = rt.memory.read_be_u32(skel_buf + 8);
+        assert_eq!(num2, num1 + 1);
+        assert_eq!(ts2 - ts1, 33, "liTimeStamp must reflect camera capture dt");
+
+        // Open both 320x240 depth+player (kind=0) and 320x240 depth-only (kind=4) streams:
+        // Stream 3 reuses Stream 0's rasterization with low 3 player-index bits cleared.
+        let mut open = |kind: u32, res: u32, at: u32| {
+            assert_eq!(
+                nui_hook_call(
+                    &rt,
+                    &mut ctx,
+                    nui_hook::IMAGE_STREAM_OPEN,
+                    &[kind, res, 0, 1, 0, at]
+                ),
+                0
+            );
+            rt.memory.read_be_u32(at)
+        };
+        let (s_idx, s_plain) = (open(0, 1, out), open(4, 1, out + 4));
+        let mut fetch_stream = |stream: u32| {
+            rt.memory.write_be_u32(out + 8, 0);
+            assert_eq!(
+                nui_hook_call(
+                    &rt,
+                    &mut ctx,
+                    nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
+                    &[stream, 0, out + 8]
+                ),
+                0
+            );
+            let f = rt.memory.read_be_u32(out + 8);
+            assert_eq!(rt.memory.read_be_u64(f), ts2);
+            assert_eq!(rt.memory.read_be_u32(f + 8), num2);
+            let tex = rt.memory.read_be_u32(f + 0x14);
+            let fetch = std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+            xenrust_gpu::texture::TextureFetch::decode(fetch).base
+        };
+        let base_idx = fetch_stream(s_idx);
+        let base_plain = fetch_stream(s_plain);
+        let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
+        let [u, v] = xenrust_kinect::depth::depth_pixel(spine, 320, 240);
+        let off = v as u32 * 768 + u as u32 * 2;
+        let px_idx = rt.memory.read_be_u16(base_idx + off);
+        let px_plain = rt.memory.read_be_u16(base_plain + off);
+        assert_eq!(px_idx & 7, 1, "stream 0 has player index 1");
+        assert_eq!(px_plain & 7, 0, "stream 3 masks off player index");
+        assert_eq!(
+            px_idx & !7,
+            px_plain,
+            "stream 0 and 3 share identical depth"
+        );
+    }
+
+    #[test]
+    fn a_real_kinects_measured_depth_reaches_every_depth_stream() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        // Left half: player 1 at 1 m; right half: wall at 3 m.
+        let (near, far) = (1000 << 3 | 1, 3000 << 3);
+        let depth = (0..320 * 240)
+            .map(|i| if i % 320 < 160 { near } else { far })
+            .collect();
+        let player = xenrust_kinect::standing_player(0.0);
+        rt.update_kinect_at(player, Some(depth), std::time::Instant::now());
+        for (at, res, w) in [(out, 1, 320u32), (out + 4, 0, 80)] {
+            assert_eq!(
+                nui_hook_call(
+                    &rt,
+                    &mut ctx,
+                    nui_hook::IMAGE_STREAM_OPEN,
+                    &[0, res, 0, 1, 0, at]
+                ),
+                0
+            );
+            let stream = rt.memory.read_be_u32(at);
+            assert_eq!(
+                nui_hook_call(
+                    &rt,
+                    &mut ctx,
+                    nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
+                    &[stream, 0, out + 8]
+                ),
+                0
+            );
+            let f = rt.memory.read_be_u32(out + 8);
+            let tex = rt.memory.read_be_u32(f + 0x14);
+            let fetch = std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+            let base = xenrust_gpu::texture::TextureFetch::decode(fetch).base;
+            let row = base + 10 * (w * 2).next_multiple_of(256);
+            assert_eq!(
+                rt.memory.read_be_u16(row + w / 2),
+                near,
+                "{w}: measured, not drawn"
+            );
+            assert_eq!(rt.memory.read_be_u16(row + 3 * w / 2), far, "{w}");
+        }
+    }
+
+    #[test]
+    fn lock_free_handle_cache_sharded_cs_and_import_counters_match_semantics() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let obj = rt.memory.alloc_system(0x20, 16).unwrap();
+        let h1 = rt.insert_object(KernelObject::Dispatcher(obj));
+        assert_eq!(rt.object_ptr(h1), Some(obj));
+        let h2 = rt
+            .duplicate_handle(h1)
+            .expect("duplicate dispatcher handle");
+        assert_eq!(rt.object_ptr(h2), Some(obj));
+        assert!(rt.close_handle(h1));
+        assert_eq!(
+            rt.object_ptr(h1),
+            None,
+            "closed handle must clear fast cache"
+        );
+        assert_eq!(rt.object_ptr(h2), Some(obj), "duplicate remains valid");
+
+        // Sharded critical sections return the same Arc across lookups.
+        let cs_a = rt.critical_section(0x8200_1000);
+        let cs_b = rt.critical_section(0x8200_1000);
+        let cs_c = rt.critical_section(0x8200_1040);
+        assert!(std::sync::Arc::ptr_eq(&cs_a, &cs_b));
+        assert!(!std::sync::Arc::ptr_eq(&cs_a, &cs_c));
+
+        // Lock-free import histogram records both xboxkrnl and xam ordinals accurately.
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        rt.handle_import(&mut ctx, 0, 0x01C6); // VdIsHSIOTrainingSucceeded
+        rt.handle_import(&mut ctx, 0, 0x01C6);
+        rt.handle_import(&mut ctx, 1, 0x004B); // NetDll_XNetGetEthernetLinkStatus
+        let hist = rt.import_histogram();
+        assert_eq!(hist.get(&(0, 0x01C6)), Some(&2));
+        assert_eq!(hist.get(&(1, 0x004B)), Some(&1));
     }
 
     #[test]

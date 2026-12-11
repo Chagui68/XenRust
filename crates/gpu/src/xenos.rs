@@ -59,6 +59,10 @@ const DRAW_STRIDE: usize = 768;
 const MAX_BATCH_DRAWS: usize = 512;
 const INITIAL_VDATA_BYTES: usize = 4 * 1024 * 1024;
 const INITIAL_VLIST_WORDS: usize = 131_072;
+/// Soft VRAM budget for cached decoded guest textures; stale entries (>3 s unused) are evicted
+/// once cached textures exceed this cap so song/scene transitions never exhaust 4 GiB GPUs.
+const MAX_CACHED_TEX_BYTES: usize = 256 * 1024 * 1024;
+const TEX_EVICT_AGE_SWAPS: u64 = 180;
 
 static NEXT_TEX_ID: AtomicU64 = AtomicU64::new(10);
 fn alloc_tex_id() -> u64 {
@@ -375,6 +379,8 @@ type BindGroupKey = (u64, u64, Vec<(u32, u64, u32)>);
 struct CachedTexture {
     hash: u64,
     epoch: u64,
+    last_used: u64,
+    bytes: usize,
     target: Target,
     /// The [`Resolved::generation`] it was copied from; 0 when decoded from guest memory.
     source: u64,
@@ -444,6 +450,9 @@ pub struct XenosRenderer {
     targets: HashMap<(u32, u32, wgpu::TextureFormat), Target>,
     depths: HashMap<(u32, u32), Target>,
     textures: HashMap<[u32; 6], CachedTexture>,
+    cached_tex_bytes: usize,
+    /// `(alu_consts_gen, consts_off)` of the last ALU block staged in `consts_stage`.
+    last_consts_gen: Option<(u64, u32)>,
     samplers: HashMap<u32, wgpu::Sampler>,
     /// White 2D, 3D and cube textures for fetches not decoded yet.
     placeholders: [(wgpu::TextureView, u64); 3],
@@ -548,6 +557,8 @@ impl XenosRenderer {
             targets: HashMap::new(),
             depths: HashMap::new(),
             textures: HashMap::new(),
+            cached_tex_bytes: 0,
+            last_consts_gen: None,
             samplers: HashMap::new(),
             placeholders,
             cpu_epoch: 1,
@@ -574,6 +585,25 @@ impl XenosRenderer {
         vs: &[u32],
         ps: &[u32],
     ) {
+        let vh = if vs.is_empty() { 0 } else { hash_words(vs) };
+        let ph = if ps.is_empty() { 0 } else { hash_words(ps) };
+        self.draw_with_hints(regs, mem, call, vs, ps, vh, ph, 0);
+    }
+
+    /// One `DRAW_INDX` with precomputed shader hashes and an ALU-constants generation tag from
+    /// `CommandProcessor`, avoiding redundant hashing and duplicate 8 KiB constant uploads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_hints(
+        &mut self,
+        regs: &[u32],
+        mem: &GuestMemory,
+        call: &DrawCall,
+        vs: &[u32],
+        ps: &[u32],
+        vs_hash: u64,
+        ps_hash: u64,
+        alu_consts_gen: u64,
+    ) {
         if self.tracing() {
             eprintln!(
                 "[trace f{}] mode {} surf {:08X} color {:08X} dinfo {:08X} stn {:08X} prim {} n {} mask {:X} blend {:08X} depth {:08X} copy {:08X} dest {:08X} dinfo2 {:08X}",
@@ -594,9 +624,31 @@ impl XenosRenderer {
             );
         }
         match regs[RB_MODECONTROL] & 7 {
-            4 | 5 => self.draw_primitives(regs, mem, call, vs, ps),
+            4 | 5 => {
+                self.draw_primitives(regs, mem, call, vs, ps, vs_hash, ps_hash, alu_consts_gen)
+            }
             6 => self.resolve(regs, mem),
             _ => self.skip("edram mode"),
+        }
+    }
+
+    /// Evicts stale textures when total cached GPU texture bytes exceed [`MAX_CACHED_TEX_BYTES`].
+    fn maybe_evict_textures(&mut self) {
+        if self.cached_tex_bytes <= MAX_CACHED_TEX_BYTES {
+            return;
+        }
+        let now = self.stats.swaps;
+        let before = self.textures.len();
+        self.textures.retain(|_, c| {
+            if c.source == 0 && now.saturating_sub(c.last_used) > TEX_EVICT_AGE_SWAPS {
+                self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(c.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        if self.textures.len() != before {
+            self.bind_groups.clear();
         }
     }
 
@@ -605,6 +657,7 @@ impl XenosRenderer {
     pub fn take_frame(&mut self, phys: u32) -> Option<(u32, u32, Vec<u8>)> {
         self.stats.swaps += 1;
         self.cpu_epoch += 1;
+        self.maybe_evict_textures();
         if let Some(r) = self.resolved.get(&phys) {
             self.swap_hits += 1;
             let (target, w, h) = (r.target.clone(), r.w, r.h);
@@ -790,6 +843,7 @@ impl XenosRenderer {
                 .write_buffer(&self.consts_buf, 0, &self.consts_stage);
             self.consts_stage.clear();
         }
+        self.last_consts_gen = None;
         if !self.draw_stage.is_empty() {
             self.queue.write_buffer(&self.draw_buf, 0, &self.draw_stage);
             self.draw_stage.clear();
@@ -826,6 +880,7 @@ impl XenosRenderer {
         *self.stats.skipped.entry(why).or_default() += 1;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_primitives(
         &mut self,
         regs: &[u32],
@@ -833,12 +888,16 @@ impl XenosRenderer {
         call: &DrawCall,
         vs: &[u32],
         ps: &[u32],
+        vs_hash: u64,
+        ps_hash: u64,
+        alu_consts_gen: u64,
     ) {
         let start = Instant::now();
-        self.draw_inner(regs, mem, call, vs, ps);
+        self.draw_inner(regs, mem, call, vs, ps, vs_hash, ps_hash, alu_consts_gen);
         *self.stats.time.entry("draw").or_default() += start.elapsed();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_inner(
         &mut self,
         regs: &[u32],
@@ -846,6 +905,9 @@ impl XenosRenderer {
         call: &DrawCall,
         vs: &[u32],
         ps: &[u32],
+        vs_hash: u64,
+        ps_hash_in: u64,
+        alu_consts_gen: u64,
     ) {
         let pitch = regs[RB_SURFACE_INFO] & 0x3FFF;
         let (sx, sy) = msaa_scale(regs);
@@ -877,11 +939,10 @@ impl XenosRenderer {
             return self.skip("no shader");
         }
         if !matches!(call.prim, 4 | 5 | 6 | 8 | 13) {
-            let (vh, ph) = (hash_words(vs), hash_words(ps));
             let key = (
                 call.prim,
-                vh,
-                ph,
+                vs_hash,
+                ps_hash_in,
                 regs[RB_SURFACE_INFO],
                 regs[RB_COLOR_MASK],
             );
@@ -896,11 +957,10 @@ impl XenosRenderer {
         let reset = ((faces >> 21) & 1 != 0)
             .then(|| regs[VGT_MULTI_PRIM_IB_RESET_INDX] & if wide { 0xFF_FFFF } else { 0xFFFF });
         let Some(mut vlist) = assemble(call.prim, &indices, reset) else {
-            let (vh, ph) = (hash_words(vs), hash_words(ps));
             let key = (
                 call.prim,
-                vh,
-                ph,
+                vs_hash,
+                ps_hash_in,
                 regs[RB_SURFACE_INFO],
                 regs[RB_COLOR_MASK],
             );
@@ -917,7 +977,6 @@ impl XenosRenderer {
             .filter(|e| **e & 0x8000_0000 == 0)
             .for_each(|e| *e = e.wrapping_add(offset) & 0x00FF_FFFF);
 
-        let vs_hash = hash_words(vs);
         let Some((vs_mod, vs_t)) = self.shader(ShaderStage::Vertex, vs_hash, vs) else {
             return self.skip("vertex shader");
         };
@@ -932,11 +991,10 @@ impl XenosRenderer {
             };
             (D24S8_CLEAR_PS_HASH, self.d24s8_clear_ps.clone(), empty_ps)
         } else {
-            let ph = hash_words(ps);
-            let Some((pm, pt)) = self.shader(ShaderStage::Pixel, ph, ps) else {
+            let Some((pm, pt)) = self.shader(ShaderStage::Pixel, ps_hash_in, ps) else {
                 return self.skip("pixel shader");
             };
-            (ph, pm, pt)
+            (ps_hash_in, pm, pt)
         };
         let Some(program) = self.program((vs_hash, &vs_t), (ps_hash, &ps_t)) else {
             return self.skip("texture bindings");
@@ -1064,7 +1122,17 @@ impl XenosRenderer {
         }
 
         // Flush batch if any staging arena would overflow, and grow storage arenas if a single draw needs more.
-        if self.consts_stage.len() + CONSTS_STRIDE > MAX_BATCH_DRAWS * CONSTS_STRIDE
+        let reuse_consts_off = (alu_consts_gen != 0)
+            .then_some(self.last_consts_gen)
+            .flatten()
+            .filter(|&(g, _)| g == alu_consts_gen)
+            .map(|(_, off)| off);
+        let needed_consts = if reuse_consts_off.is_some() {
+            0
+        } else {
+            CONSTS_STRIDE
+        };
+        if self.consts_stage.len() + needed_consts > MAX_BATCH_DRAWS * CONSTS_STRIDE
             || self.draw_stage.len() + DRAW_STRIDE > MAX_BATCH_DRAWS * DRAW_STRIDE
             || self.vdata_stage.len() + needed_vdata_bytes > self.vdata_cap
             || self.vlist_stage.len() + vlist.len() > self.vlist_cap_words
@@ -1127,14 +1195,19 @@ impl XenosRenderer {
         d[146] = (regs[PA_CL_VTE_CNTL] >> 8) & 7;
         d[147] = regs[RB_STENCILREFMASK] & 0xFF;
 
-        let consts_off = self.consts_stage.len() as u32;
-        for &w in &regs[ALU_CONSTS..FETCH_CONSTS] {
-            self.consts_stage.extend_from_slice(&w.to_le_bytes());
-        }
+        let consts_off = if alu_consts_gen != 0
+            && let Some((g, off)) = self.last_consts_gen
+            && g == alu_consts_gen
+        {
+            off
+        } else {
+            let off = self.consts_stage.len() as u32;
+            push_u32_le_slice(&mut self.consts_stage, &regs[ALU_CONSTS..FETCH_CONSTS]);
+            self.last_consts_gen = (alu_consts_gen != 0).then_some((alu_consts_gen, off));
+            off
+        };
         let draw_off = self.draw_stage.len() as u32;
-        for &w in &d {
-            self.draw_stage.extend_from_slice(&w.to_le_bytes());
-        }
+        push_u32_le_slice(&mut self.draw_stage, &d);
         self.draw_stage.resize(draw_off as usize + DRAW_STRIDE, 0);
 
         let vlist_first = self.vlist_stage.len() as u32;
@@ -1613,10 +1686,11 @@ impl XenosRenderer {
             return fallback(self);
         }
         if !hits_resolve
-            && let Some(c) = self.textures.get(&f)
+            && let Some(c) = self.textures.get_mut(&f)
             && c.epoch == self.cpu_epoch
             && c.source == 0
         {
+            c.last_used = self.stats.swaps;
             return (c.target.view.clone(), c.target.id);
         }
         if dim == 1
@@ -1638,16 +1712,20 @@ impl XenosRenderer {
         if bad_dims {
             return fallback(self);
         }
-        self.tex_scratch.resize(len, 0);
-        mem.read_bytes_into(mem.physical_to_virtual(t.base), &mut self.tex_scratch);
-        let hash = hash_bytes(&self.tex_scratch);
+        // Zero-copy hash directly over guest RAM before touching `tex_scratch`: unchanged static
+        // textures skip the multi-megabyte guest-to-scratch copy on every frame.
+        let va = mem.physical_to_virtual(t.base);
+        let hash = mem.hash_bytes_at(va, len);
         if let Some(c) = self.textures.get_mut(&f)
             && c.hash == hash
             && c.source == 0
         {
             c.epoch = self.cpu_epoch;
+            c.last_used = self.stats.swaps;
             return (c.target.view.clone(), c.target.id);
         }
+        self.tex_scratch.resize(len, 0);
+        mem.read_bytes_into(va, &mut self.tex_scratch);
         let start = Instant::now();
         // k_16 and k_24_8/k_24_8_FLOAT keep full precision where the device can filter floats.
         let (format, bpp, pixels) = match self
@@ -1717,15 +1795,22 @@ impl XenosRenderer {
                 depth_or_array_layers: layers,
             },
         );
-        self.textures.insert(
+        let tex_bytes =
+            (t.width as usize) * (t.height as usize) * (layers as usize) * (bpp as usize);
+        if let Some(old) = self.textures.insert(
             f,
             CachedTexture {
                 hash,
                 epoch: self.cpu_epoch,
+                last_used: self.stats.swaps,
+                bytes: tex_bytes,
                 target: tex.clone(),
                 source: 0,
             },
-        );
+        ) {
+            self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(old.bytes);
+        }
+        self.cached_tex_bytes = self.cached_tex_bytes.saturating_add(tex_bytes);
         (tex.view, tex.id)
     }
 
@@ -1743,6 +1828,7 @@ impl XenosRenderer {
             && c.source == generation
         {
             c.epoch = epoch;
+            c.last_used = self.stats.swaps;
             return Some((c.target.view.clone(), c.target.id));
         }
         let reuse = self.textures.get(&f).map(|c| c.target.clone()).filter(|d| {
@@ -1764,15 +1850,19 @@ impl XenosRenderer {
             )
         });
         self.blit(&src, &dst, resolve_swizzle(info, t));
-        self.textures.insert(
+        if let Some(old) = self.textures.insert(
             f,
             CachedTexture {
                 hash: 0,
                 epoch,
+                last_used: self.stats.swaps,
+                bytes: 0,
                 target: dst.clone(),
                 source: generation,
             },
-        );
+        ) {
+            self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(old.bytes);
+        }
         Some((dst.view, dst.id))
     }
 
@@ -1917,16 +2007,29 @@ impl XenosRenderer {
     }
 
     fn sampler(&mut self, f: [u32; 6]) -> (wgpu::Sampler, u32) {
-        let key = ((f[0] >> 10) & 0x1FF) | ((f[3] >> 19) & 0xF) << 9;
+        // Clamp x/y/z, mag/min filter, border color (fetch dword 5 bits 0-1).
+        let key = ((f[0] >> 10) & 0x1FF) | ((f[3] >> 19) & 0xF) << 9 | (f[5] & 3) << 13;
         let device = &self.device;
+        let border = device
+            .features()
+            .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
         let smp = self
             .samplers
             .entry(key)
             .or_insert_with(|| {
+                // shortcut: the mirror-once and halfway modes clamp to the edge; add them if a
+                // texture shows wrong.
                 let address = |m: u32| match m & 7 {
                     0 => wgpu::AddressMode::Repeat,
                     1 => wgpu::AddressMode::MirrorRepeat,
+                    6 if border => wgpu::AddressMode::ClampToBorder,
                     _ => wgpu::AddressMode::ClampToEdge,
+                };
+                // shortcut: the two YCbCr blacks read as transparent black.
+                let border_color = if key >> 13 == 1 {
+                    wgpu::SamplerBorderColor::OpaqueWhite
+                } else {
+                    wgpu::SamplerBorderColor::TransparentBlack
                 };
                 let filter = |m: u32| {
                     if m & 3 == 0 {
@@ -1942,6 +2045,7 @@ impl XenosRenderer {
                     address_mode_w: address(key >> 6),
                     mag_filter: filter(key >> 9),
                     min_filter: filter(key >> 11),
+                    border_color: Some(border_color),
                     ..Default::default()
                 })
             })
@@ -2043,12 +2147,11 @@ impl XenosRenderer {
             } else {
                 [0; 4]
             };
-            let fill: Vec<u8> = value
-                .iter()
-                .copied()
-                .cycle()
-                .take((w * h * bpp) as usize)
-                .collect();
+            let total = (w * h * bpp) as usize;
+            self.tex_scratch.resize(total, 0);
+            for chunk in self.tex_scratch.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&value);
+            }
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &target.tex,
@@ -2060,7 +2163,7 @@ impl XenosRenderer {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &fill,
+                &self.tex_scratch,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * bpp),
@@ -2961,10 +3064,32 @@ fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: Texels) -
 /// `(prim, vs hash, ps hash, RB_SURFACE_INFO, RB_COLOR_MASK)`.
 pub type UnsupportedKey = (u32, u64, u64, u32, u32);
 
-fn words_to_bytes(w: &[u32]) -> Vec<u8> {
-    w.iter().flat_map(|v| v.to_le_bytes()).collect()
+#[inline]
+fn push_u32_le_slice(dst: &mut Vec<u8>, words: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `words` is a valid initialized `[u32]` slice, and on little-endian hosts
+        // its byte representation is already little-endian `u8` bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) };
+        dst.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(words.len() * 4);
+        for &w in words {
+            dst.extend_from_slice(&w.to_le_bytes());
+        }
+    }
 }
 
+fn words_to_bytes(w: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w.len() * 4);
+    push_u32_le_slice(&mut out, w);
+    out
+}
+
+#[cfg(test)]
 fn hash_bytes(b: &[u8]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64 ^ b.len() as u64;
     let (chunks, rest) = b.as_chunks::<8>();
@@ -2979,7 +3104,7 @@ fn hash_bytes(b: &[u8]) -> u64 {
     h
 }
 
-fn hash_words(w: &[u32]) -> u64 {
+pub(crate) fn hash_words(w: &[u32]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64 ^ (w.len() * 4) as u64;
     let (pairs, rest) = w.as_chunks::<2>();
     for &[lo, hi] in pairs {
@@ -3831,6 +3956,97 @@ mod tests {
     }
 
     #[test]
+    fn clamp_to_border_samples_the_border_color_outside_the_texture() {
+        // JD2015's karaoke mask: sung glyphs sample inside a white 16x16 texture, unsung ones
+        // past its edge get the border (ADR-034). Clamping to the edge colored whole lines.
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        if !gpu
+            .device
+            .features()
+            .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
+        {
+            eprintln!("no clamp-to-border on this adapter: skipped");
+            return;
+        }
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+        let tex = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+        mem.write_bytes(tex, &[255, 0, 0, 255].repeat(32 * 32))
+            .unwrap();
+        let rect = mem.alloc_physical(0x1000, 0x1000).expect("rect");
+        for (i, f) in [0.0f32, 0.0, 32.0, 0.0, 32.0, 32.0].iter().enumerate() {
+            mem.write_be_u32(rect + (i * 4) as u32, f.to_bits());
+        }
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
+        let vs = shader(
+            4,
+            0b0101,
+            &[vfetch(1, 8, 0), vfetch(2, 8, 4), mov(62, 1), mov(0, 2)],
+        );
+        // tfetch2D r0, r0.xy, tf1; oC0 = r0.
+        let tfetch = [1 | 1 << 20 | 0b01_00 << 26, 0b011_010_001_000, 1 << 14];
+        let ps = shader(2, 0b0001, &[tfetch, mov(0, 0)]);
+
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_SURFACE_INFO] = 64;
+        r[RB_COLOR_MASK] = 0xFFFF;
+        r[RB_BLENDCONTROL0] = 1 | (1 << 16);
+        r[PA_SC_WINDOW_SCISSOR_BR] = 64 | (64 << 16);
+        r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | (8192 << 16);
+        r[PA_SU_VTX_CNTL] = 1;
+        r[RB_COLORCONTROL] = 7;
+        let mut tf1 = fetch_8888(phys(tex), 32, 32, 32, 0, IDENTITY);
+        tf1[0] |= 6 << 10 | 2 << 13; // clamp x to border, y to edge
+        tf1[5] |= 1; // border color: opaque white
+        r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+
+        // u = 0.5 inside the texture, u = 1.5 past its right edge.
+        for (x0, u) in [(0.0f32, 0.5f32), (8.0, 1.5)] {
+            let x1 = x0 + 8.0;
+            for (i, v) in [[x0, 0.0], [x1, 0.0], [x1, 8.0]].iter().enumerate() {
+                let words = [v[0], v[1], 0.0, 1.0, u, 0.5, 0.0, 0.0];
+                for (j, f) in words.iter().enumerate() {
+                    mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
+                }
+            }
+            r[RB_MODECONTROL] = 4;
+            r[FETCH_CONSTS] = phys(vb) | 3;
+            r[FETCH_CONSTS + 1] = 2 | (24 << 2);
+            let call = DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            };
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+        }
+
+        r[RB_MODECONTROL] = 6;
+        r[FETCH_CONSTS] = phys(rect) | 3;
+        r[FETCH_CONSTS + 1] = 2 | (6 << 2);
+        r[RB_COPY_CONTROL] = 1 << 20;
+        r[RB_COPY_DEST_BASE] = phys(dest);
+        r[RB_COPY_DEST_PITCH] = 64 | (64 << 16);
+        r[RB_COPY_DEST_INFO] = 6 << 7;
+        let call = DrawCall {
+            prim: 8,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        gpu.sync_resolves(&mem);
+        assert_eq!(texel_at(&mem, phys(dest), 4, 4), [255, 0, 0, 255], "inside");
+        assert_eq!(
+            texel_at(&mem, phys(dest), 12, 4),
+            [255, 255, 255, 255],
+            "past the edge: the border color"
+        );
+    }
+
+    #[test]
     fn volume_3d_texture_uploads_and_samples_across_depth_slices() {
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
@@ -4290,5 +4506,49 @@ mod tests {
             "depth resolve must not be skipped: {:?}",
             gpu.stats.skipped
         );
+    }
+
+    #[test]
+    fn texture_lru_evicts_stale_entries_when_over_budget() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            return;
+        };
+        let dummy = make_texture(
+            &gpu.device,
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let stale_key = [1u32, 0, 0, 0, 0, 0];
+        let fresh_key = [2u32, 0, 0, 0, 0, 0];
+        gpu.textures.insert(
+            stale_key,
+            CachedTexture {
+                hash: 11,
+                epoch: 1,
+                last_used: 0,
+                bytes: MAX_CACHED_TEX_BYTES,
+                target: dummy.clone(),
+                source: 0,
+            },
+        );
+        gpu.textures.insert(
+            fresh_key,
+            CachedTexture {
+                hash: 22,
+                epoch: 500,
+                last_used: 490,
+                bytes: 64 * 1024 * 1024,
+                target: dummy,
+                source: 0,
+            },
+        );
+        gpu.cached_tex_bytes = MAX_CACHED_TEX_BYTES + 64 * 1024 * 1024;
+        gpu.stats.swaps = 500;
+        gpu.maybe_evict_textures();
+        assert!(!gpu.textures.contains_key(&stale_key), "stale evicted");
+        assert!(gpu.textures.contains_key(&fresh_key), "fresh kept");
+        assert_eq!(gpu.cached_tex_bytes, 64 * 1024 * 1024);
     }
 }
