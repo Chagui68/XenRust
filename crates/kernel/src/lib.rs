@@ -2,11 +2,13 @@
 
 pub mod content;
 pub mod dispatcher;
+pub mod ldi;
 pub mod objects;
 pub mod runtime;
 pub mod vfs;
 pub mod xam;
 pub mod xboxkrnl;
+pub mod xctd;
 
 pub use objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
@@ -14,8 +16,8 @@ pub use objects::{
 };
 pub use runtime::{
     FuncTableEntry, PresentedFrame, RecompiledFn, RuntimeInterpreterHooks, XenRuntime,
-    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
-    xenrust_mmio_write32, xenrust_timebase,
+    current_guest_ctx, xenrust_call_hook, xenrust_call_import, xenrust_call_indirect,
+    xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
 };
 pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
 pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
@@ -25,6 +27,7 @@ pub use xboxkrnl::{JD2015_XBOXKRNL_ORDINALS, dispatch_xboxkrnl};
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use xenrust_cpu::CpuContext;
     use xenrust_kinect::frame::{FRAME_SIZE, SkeletonFrame};
     use xenrust_xex::XexImage;
@@ -42,11 +45,13 @@ mod tests {
                 guest_addr: 0x8200_0104,
                 _pad: 0,
                 host_fn: f2,
+                tail_fn: 0,
             },
             FuncTableEntry {
                 guest_addr: 0x8200_0000,
                 _pad: 0,
                 host_fn: f1,
+                tail_fn: 0,
             },
         ]);
         assert!(rt.lookup_compiled(0x8200_0000).is_some());
@@ -78,11 +83,13 @@ mod tests {
                 guest_addr: 0x8200_0000,
                 _pad: 0,
                 host_fn: f1,
+                tail_fn: 0,
             },
             FuncTableEntry {
                 guest_addr: 0x9000_0000,
                 _pad: 0,
                 host_fn: f2,
+                tail_fn: 0,
             },
         ]);
         assert_eq!(
@@ -422,7 +429,8 @@ mod tests {
         ctx.r[3..5].copy_from_slice(&[u64::from(save), 0]);
         rt.handle_import(&mut ctx, 1, 0x025A);
         assert_eq!(ctx.r[3], 0);
-        assert_eq!(open(&mut ctx, 3), 0xC000_0034, "OBJECT_NAME_NOT_FOUND");
+        // No `save:` device any more: the path, not just the name, is missing (as NT and Xenia).
+        assert_eq!(open(&mut ctx, 3), 0xC000_003A, "OBJECT_PATH_NOT_FOUND");
         assert!(package.join("savedata").is_file());
 
         assert_eq!(
@@ -959,6 +967,176 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_listener_is_signalled_while_it_has_notifications() {
+        // Kinect Sports waits on its listener handle before XNotifyGetNext; a listener that never
+        // blocks turned that thread into a spin of 4 M calls a second.
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        init_thread_context(&mut ctx, &thread);
+        let poll = rt.memory.alloc_system(8, 8).unwrap();
+        let wait = |ctx: &mut CpuContext, h: u32| {
+            ctx.r[3..7].copy_from_slice(&[h, 0, 0, poll].map(u64::from));
+            rt.handle_import(ctx, 0, 0x00FD);
+            ctx.r[3] as u32
+        };
+        // The first system listener starts with three sign-in/storage notifications.
+        let h = rt.create_notify_listener(1);
+        assert_eq!(wait(&mut ctx, h), 0);
+        while rt.next_notification(h, 0).is_some() {}
+        assert_eq!(wait(&mut ctx, h), status::TIMEOUT, "empty queue");
+        rt.broadcast_notification(0x0A, 1);
+        assert_eq!(wait(&mut ctx, h), 0, "a new notification");
+    }
+
+    #[test]
+    fn a_thread_that_suspends_itself_waits_for_resume() {
+        // Kinect Sports' job workers SuspendThread themselves until the scheduler resumes them.
+        let rt = Arc::new(XenRuntime::new().expect("create runtime"));
+        let mut thread =
+            setup_guest_thread(&rt.memory, 9, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+                .expect("setup thread");
+        thread.started = true;
+        let thread_arc = Arc::new(std::sync::Mutex::new(thread.clone()));
+        let h = rt.insert_object(KernelObject::Thread(Arc::clone(&thread_arc)));
+        let prev = rt.memory.alloc_system(8, 4).unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = {
+            let (rt, done) = (Arc::clone(&rt), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut ctx =
+                    CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+                init_thread_context(&mut ctx, &thread);
+                ctx.r[3..5].copy_from_slice(&[u64::from(h), u64::from(prev)]);
+                rt.handle_import(&mut ctx, 0, 0x00FC); // NtSuspendThread(self)
+                done.store(true, std::sync::atomic::Ordering::Release);
+                ctx.r[3]
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !done.load(std::sync::atomic::Ordering::Acquire),
+            "still suspended"
+        );
+        let thread2 = setup_guest_thread(&rt.memory, 10, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        init_thread_context(&mut ctx, &thread2);
+        ctx.r[3..5].copy_from_slice(&[u64::from(h), 0]);
+        rt.handle_import(&mut ctx, 0, 0x00F5); // NtResumeThread
+        assert_eq!(worker.join().unwrap(), 0);
+        assert_eq!(rt.memory.read_be_u32(prev), 0, "was running");
+    }
+
+    #[test]
+    fn io_completion_ports_and_timers_wake_their_waiters() {
+        let rt = Arc::new(XenRuntime::new().expect("create runtime"));
+        rt.enable_native_threads();
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        init_thread_context(&mut ctx, &thread);
+        let buf = rt.memory.alloc_system(0x80, 16).unwrap();
+        let call = |ctx: &mut CpuContext, ord: u16, args: &[u32]| {
+            for (i, a) in args.iter().enumerate() {
+                ctx.r[3 + i] = u64::from(*a);
+            }
+            rt.handle_import(ctx, 0, ord);
+            ctx.r[3] as u32
+        };
+        let (poll, wait_1s) = (buf + 0x40, buf + 0x48);
+        rt.memory.write_be_u64(wait_1s, (-10_000_000i64) as u64);
+
+        // NtCreateIoCompletion, NtSetIoCompletion(key 7, apc 8, status 0, 42 bytes), Remove.
+        assert_eq!(call(&mut ctx, 0x00D3, &[buf, 0, 0, 1]), 0);
+        let port = rt.memory.read_be_u32(buf);
+        let (key, apc, iosb) = (buf + 0x10, buf + 0x14, buf + 0x18);
+        assert_eq!(
+            call(&mut ctx, 0x00F4, &[port, key, apc, iosb, poll]),
+            status::TIMEOUT
+        );
+        assert_eq!(call(&mut ctx, 0x00F8, &[port, 7, 8, 0, 42]), 0);
+        assert_eq!(call(&mut ctx, 0x00F4, &[port, key, apc, iosb, poll]), 0);
+        assert_eq!(
+            [key, apc, iosb, iosb + 4].map(|p| rt.memory.read_be_u32(p)),
+            [7, 8, 0, 42]
+        );
+
+        // NtCreateTimer (synchronization), NtSetTimerEx 20 ms ahead, then wait on it.
+        assert_eq!(call(&mut ctx, 0x00D7, &[buf + 4, 0, 1]), 0);
+        let timer = rt.memory.read_be_u32(buf + 4);
+        rt.memory.write_be_u64(buf + 0x50, (-200_000i64) as u64);
+        assert_eq!(
+            call(&mut ctx, 0x00FA, &[timer, buf + 0x50, 0, 1, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut ctx, 0x00FD, &[timer, 0, 0, poll]),
+            status::TIMEOUT
+        );
+        assert_eq!(
+            call(&mut ctx, 0x00FD, &[timer, 0, 0, wait_1s]),
+            0,
+            "timer fired"
+        );
+        // A cancelled timer never fires.
+        assert_eq!(
+            call(&mut ctx, 0x00FA, &[timer, buf + 0x50, 0, 1, 0, 0, 0]),
+            0
+        );
+        assert_eq!(call(&mut ctx, 0x00CD, &[timer, 0]), 0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(
+            call(&mut ctx, 0x00FD, &[timer, 0, 0, poll]),
+            status::TIMEOUT
+        );
+    }
+
+    #[test]
+    fn the_skeleton_tracking_event_is_signalled_by_each_new_skeleton() {
+        // Kinect Sports has no NuiSetFrameEndEvent: its skeleton thread passes an event to
+        // NuiSkeletonTrackingEnable and waits on it without a timeout (ADR-039).
+        let rt = XenRuntime::new().expect("create runtime");
+        let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+            .expect("setup thread");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        init_thread_context(&mut ctx, &thread);
+        let buf = rt.memory.alloc_system(0x40, 16).unwrap();
+        let zero_timeout = buf + 0x30;
+        let wait = |ctx: &mut CpuContext, h: u32| {
+            for (i, a) in [h, 0, 0, zero_timeout].into_iter().enumerate() {
+                ctx.r[3 + i] = u64::from(a);
+            }
+            rt.handle_import(ctx, 0, 0x00FD);
+            ctx.r[3] as u32
+        };
+        for (i, a) in [buf, 0, 1, 0].into_iter().enumerate() {
+            ctx.r[3 + i] = u64::from(a);
+        }
+        rt.handle_import(&mut ctx, 0, 0x00D1);
+        let ev = rt.memory.read_be_u32(buf);
+
+        assert_eq!(
+            nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_TRACKING_ENABLE, &[ev, 0]),
+            0
+        );
+        assert_eq!(wait(&mut ctx, ev), status::TIMEOUT, "no skeleton yet");
+        rt.update_skeleton(xenrust_kinect::standing_player(0.0));
+        assert_eq!(wait(&mut ctx, ev), 0, "a new skeleton frame is ready");
+        assert_eq!(
+            nui_hook_call(&rt, &mut ctx, nui_hook::SKELETON_TRACKING_DISABLE, &[]),
+            0
+        );
+    }
+
+    #[test]
     fn nui_depth_streams_deliver_the_player_silhouette_once_per_skeleton() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(
@@ -1330,6 +1508,10 @@ mod tests {
         }
 
         let (thread, ctx) = rt.load_xex(&xex).expect("load JD2015 into runtime");
+        // XexGetModuleSection finds the XEX's resources as well as its PE sections.
+        for r in &xex.header.resources {
+            assert_eq!(rt.lookup_section(&r.name), Some((r.address, r.size)));
+        }
         assert_eq!(rt.title_id(), 0x5553_08CD);
         assert_eq!(thread.start_addr, 0x82B7_B178);
         assert_eq!(ctx.pc, 0x82B7_B178);
@@ -1354,6 +1536,7 @@ mod tests {
             guest_addr: 0x8200_2000,
             _pad: 0,
             host_fn: mock_worker,
+            tail_fn: 0,
         }]);
 
         let main_t = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_1000, 0, false)

@@ -22,6 +22,25 @@ use crate::vfs::VirtualFs;
 use crate::xam::{JD2015_XAM_DYNAMIC_ORDINALS, dispatch_nui_hook, dispatch_xam};
 use crate::xboxkrnl::dispatch_xboxkrnl;
 
+/// Host stack reserved for each guest thread (address space; Windows commits what is used).
+const GUEST_HOST_STACK: usize = 64 * 1024 * 1024;
+
+/// A timer's set count, kept after its 16-byte dispatcher header (`new_handle` allocates 32).
+pub(crate) const TIMER_GENERATION: u32 = 0x10;
+
+thread_local! {
+    /// Where this host thread's stack was when it entered guest code, and the deepest MiB of host
+    /// stack it has used since (reported once per new MiB).
+    static HOST_STACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// The guest context this host thread runs (its first `execute_guest_entry`).
+    static GUEST_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The calling host thread's guest context, null if it runs none: for crash reports.
+pub fn current_guest_ctx() -> *const CpuContext {
+    GUEST_CTX.with(std::cell::Cell::get)
+}
+
 /// Function signature of every Cranelift-recompiled Xbox 360 function.
 pub type RecompiledFn = unsafe extern "C" fn(*mut CpuContext);
 
@@ -31,7 +50,10 @@ pub type RecompiledFn = unsafe extern "C" fn(*mut CpuContext);
 pub struct FuncTableEntry {
     pub guest_addr: u32,
     pub _pad: u32,
+    /// C-ABI entry (the trampoline): what the runtime calls.
     pub host_fn: RecompiledFn,
+    /// Cranelift `tail` entry, the target of a guest `bctr` tail call (ADR-041); null if none.
+    pub tail_fn: usize,
 }
 
 /// Latest RGBA8 framebuffer produced by `PM4_XE_SWAP` / `VdSwap` for live window presentation.
@@ -65,6 +87,7 @@ impl SwapPacer {
 struct DirectFuncTable {
     base: u32,
     slots: Box<[Option<RecompiledFn>]>,
+    tail_slots: Box<[usize]>,
 }
 
 /// Maximum guest code span (in 4-byte instruction slots = 32 MiB) covered by [`DirectFuncTable`].
@@ -129,11 +152,20 @@ pub struct XenRuntime {
     nui_state: Mutex<NuiState>,
     /// Guest event the game set with `NuiSetFrameEndEvent` (0 = none); signalled per skeleton.
     nui_frame_event: AtomicU32,
+    /// Guest event the game passed to `NuiSkeletonTrackingEnable` (0 = none); signalled per
+    /// skeleton.
+    nui_skeleton_event: AtomicU32,
+    /// Threads that suspended themselves wait here for `NtResumeThread`.
+    resume: (Mutex<()>, Condvar),
+    /// IO completion ports: packets queued per port's dispatcher header.
+    io_completions: Mutex<HashMap<u32, std::collections::VecDeque<[u32; 4]>>>,
     /// The game opened its Kinect tuner (pause menu "Kinect Config"): the camera thread tilts
     /// the Kinect to frame the player.
     kinect_tune: AtomicBool,
     /// NUI depth streams: `handle -> (frame, pixels, skeleton frame number last delivered)`.
     pub nui_images: Mutex<BTreeMap<u32, (u32, u32, u32)>>,
+    /// `LDICreateDecompression` streams (LZX).
+    pub ldi: Mutex<crate::ldi::Ldi>,
     /// Probed guest functions: `addr -> (calls, ms of the first call, ms of the last call)`.
     probes: Mutex<BTreeMap<u32, (u64, u64, u64)>>,
     title_id: AtomicU32,
@@ -212,8 +244,12 @@ impl XenRuntime {
             nui_streaming: AtomicBool::new(false),
             nui_state: Mutex::new(NuiState::default()),
             nui_frame_event: AtomicU32::new(0),
+            nui_skeleton_event: AtomicU32::new(0),
+            resume: (Mutex::new(()), Condvar::new()),
+            io_completions: Mutex::new(HashMap::new()),
             kinect_tune: AtomicBool::new(false),
             nui_images: Mutex::new(BTreeMap::new()),
+            ldi: Mutex::default(),
             probes: Mutex::new(BTreeMap::new()),
             title_id: AtomicU32::new(0),
             game_region: AtomicU32::new(0x00FF_FFFF),
@@ -333,6 +369,10 @@ impl XenRuntime {
             for sec in &xex.pe_info.sections {
                 secs.insert(sec.name.clone(), (sec.virtual_address, sec.virtual_size));
             }
+            // XEX resources (`XexGetModuleSection`, e.g. Kinect Sports' "ShowOff" settings).
+            for r in &xex.header.resources {
+                secs.insert(r.name.clone(), (r.address, r.size));
+            }
         }
 
         // 4. Patch all imported kernel data variables (`type 0` records with no thunk).
@@ -429,11 +469,17 @@ impl XenRuntime {
             let slot_count = (span >> 2) as usize + 1;
             if all_aligned && slot_count <= MAX_DIRECT_FUNC_SLOTS {
                 let mut slots = vec![None; slot_count].into_boxed_slice();
+                let mut tail_slots = vec![0usize; slot_count].into_boxed_slice();
                 for e in &sorted {
                     let idx = (e.guest_addr.wrapping_sub(base) >> 2) as usize;
                     slots[idx] = Some(e.host_fn);
+                    tail_slots[idx] = e.tail_fn;
                 }
-                let _ = self.direct_func_table.set(DirectFuncTable { base, slots });
+                let _ = self.direct_func_table.set(DirectFuncTable {
+                    base,
+                    slots,
+                    tail_slots,
+                });
             }
         }
         let _ = self.static_func_table.set(sorted);
@@ -469,6 +515,32 @@ impl XenRuntime {
         }
         let table = self.func_table.lock().unwrap_or_else(|e| e.into_inner());
         table.get(&guest_addr).copied()
+    }
+
+    /// The `tail` entry of the statically compiled function at `guest_addr`, or 0 (then the
+    /// caller goes through `handle_indirect`).
+    #[inline]
+    pub fn lookup_tail(&self, guest_addr: u32) -> usize {
+        if let Some(direct) = self.direct_func_table.get() {
+            let rel = guest_addr.wrapping_sub(direct.base);
+            return if rel & 3 == 0 {
+                direct
+                    .tail_slots
+                    .get((rel >> 2) as usize)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        }
+        self.static_func_table
+            .get()
+            .and_then(|t| {
+                t.binary_search_by_key(&guest_addr, |e| e.guest_addr)
+                    .ok()
+                    .map(|i| t[i].tail_fn)
+            })
+            .unwrap_or(0)
     }
 
     pub fn compiled_function_count(&self) -> usize {
@@ -508,9 +580,11 @@ impl XenRuntime {
             st.measured = depth_320.is_some();
             st.depth_320_cache = depth_320.map(|d| (st.number, d));
         }
-        let ev = self.nui_frame_event.load(Ordering::Relaxed);
-        if ev != 0 {
-            self.dispatcher.set(&self.memory, ev);
+        for ev in [&self.nui_frame_event, &self.nui_skeleton_event] {
+            let ev = ev.load(Ordering::Relaxed);
+            if ev != 0 {
+                self.dispatcher.set(&self.memory, ev);
+            }
         }
     }
 
@@ -522,6 +596,67 @@ impl XenRuntime {
     /// The guest event object to signal after each new skeleton (`NuiSetFrameEndEvent`).
     pub fn set_nui_frame_event(&self, obj: u32) {
         self.nui_frame_event.store(obj, Ordering::Relaxed);
+    }
+
+    /// `NtSetTimerEx`: signals the timer's dispatcher header after `due`, then every `period`,
+    /// until the timer is set again or cancelled (its generation word changes).
+    pub fn arm_timer(&self, obj: u32, due: Duration, period: Option<Duration>) {
+        let generation = self
+            .memory
+            .read_be_u32(obj + TIMER_GENERATION)
+            .wrapping_add(1);
+        self.memory.write_be_u32(obj + TIMER_GENERATION, generation);
+        self.dispatcher.reset(&self.memory, obj);
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("xenrust-timer".into())
+            .spawn(move || {
+                let mut wait = due;
+                loop {
+                    std::thread::sleep(wait);
+                    if rt.memory.read_be_u32(obj + TIMER_GENERATION) != generation {
+                        return;
+                    }
+                    rt.dispatcher.set(&rt.memory, obj);
+                    let Some(p) = period else { return };
+                    wait = p;
+                }
+            });
+    }
+
+    /// `NtCancelTimer`: the pending signal of `arm_timer` never comes.
+    pub fn cancel_timer(&self, obj: u32) {
+        let generation = self.memory.read_be_u32(obj + TIMER_GENERATION);
+        self.memory
+            .write_be_u32(obj + TIMER_GENERATION, generation.wrapping_add(1));
+    }
+
+    /// `NtSetIoCompletion`: queues `(key, apc context, status, bytes)` on the port, whose
+    /// dispatcher header is a semaphore counting the queue.
+    pub fn post_io_completion(&self, port: u32, packet: [u32; 4]) {
+        self.io_completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(port)
+            .or_default()
+            .push_back(packet);
+        self.dispatcher.release_semaphore(&self.memory, port, 1);
+    }
+
+    /// The packet `NtRemoveIoCompletion` takes after its wait on the port succeeded.
+    pub fn take_io_completion(&self, port: u32) -> Option<[u32; 4]> {
+        self.io_completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&port)?
+            .pop_front()
+    }
+
+    /// The guest event object `NuiSkeletonTrackingEnable` asked to signal per skeleton.
+    pub fn set_nui_skeleton_event(&self, obj: u32) {
+        self.nui_skeleton_event.store(obj, Ordering::Relaxed);
     }
 
     /// Asks the camera thread to tilt the Kinect so the player is framed.
@@ -603,6 +738,47 @@ impl XenRuntime {
         self.next_tid.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// `NtSuspendThread`: marks the thread suspended and returns the previous count. A thread
+    /// that suspends itself waits for `NtResumeThread` (Kinect Sports' idle job workers).
+    // shortcut: another running thread is only marked, not stopped; stop it if a title needs that.
+    pub fn suspend_thread(&self, t: &Arc<Mutex<KernelThread>>, current_kthread: u32) -> u32 {
+        let (prev, is_self) = {
+            let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = u32::from(g.suspended);
+            g.suspended = true;
+            (prev, g.started && g.kthread_addr == current_kthread)
+        };
+        if is_self {
+            let (lock, cv) = &self.resume;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let since = Instant::now();
+            let mut reported = false;
+            while t.lock().unwrap_or_else(|e| e.into_inner()).suspended {
+                if !reported
+                    && since.elapsed() > Duration::from_secs(5)
+                    && std::env::var_os("XENRUST_WAIT_REPORT").is_some()
+                {
+                    reported = true;
+                    eprintln!(
+                        "[wait] {} suspended itself >5 s",
+                        std::thread::current().name().unwrap_or("?")
+                    );
+                }
+                guard = cv
+                    .wait_timeout(guard, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        prev
+    }
+
+    /// Wakes threads waiting in `suspend_thread` after a resume cleared their flag.
+    pub fn notify_resume(&self) {
+        let _g = self.resume.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.resume.1.notify_all();
+    }
+
     pub fn insert_object(&self, obj: KernelObject) -> u32 {
         let fast_ptr = match &obj {
             KernelObject::Dispatcher(p) => *p,
@@ -622,9 +798,11 @@ impl XenRuntime {
     /// off, `XN_SYS_SIGNINCHANGED` and `XN_SYS_STORAGEDEVICESCHANGED`: titles wait for them.
     pub fn create_notify_listener(&self, areas: u64) -> u32 {
         let mut h = self.handles.write().unwrap_or_else(|e| e.into_inner());
+        let event = self.memory.alloc_system(0x20, 16).unwrap_or(0);
         let mut listener = NotifyListener {
             areas,
             queue: Vec::new(),
+            event,
         };
         let first_system = areas & 1 != 0
             && h.notify_listeners()
@@ -634,6 +812,15 @@ impl XenRuntime {
                 listener.push(id, data);
             }
         }
+        if event != 0 {
+            let signal = i32::from(!listener.queue.is_empty());
+            self.dispatcher.init(
+                &self.memory,
+                event,
+                crate::dispatcher::kind::NOTIFICATION_EVENT,
+                signal,
+            );
+        }
         h.insert(KernelObject::NotifyListener(Arc::new(Mutex::new(listener))))
     }
 
@@ -641,7 +828,11 @@ impl XenRuntime {
     pub fn broadcast_notification(&self, id: u32, data: u32) {
         let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         for l in h.notify_listeners() {
-            l.lock().unwrap_or_else(|e| e.into_inner()).push(id, data);
+            let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+            l.push(id, data);
+            if !l.queue.is_empty() && l.event != 0 {
+                self.dispatcher.set(&self.memory, l.event);
+            }
         }
     }
 
@@ -650,7 +841,12 @@ impl XenRuntime {
         let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
             KernelObject::NotifyListener(l) => {
-                l.lock().unwrap_or_else(|e| e.into_inner()).pop(match_id)
+                let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+                let n = l.pop(match_id);
+                if l.queue.is_empty() && l.event != 0 {
+                    self.dispatcher.reset(&self.memory, l.event);
+                }
+                n
             }
             _ => None,
         }
@@ -681,6 +877,10 @@ impl XenRuntime {
             // The guest X_KENUMERATOR an aggregate content enumerator carries (0 otherwise).
             KernelObject::Enumerator(e) => {
                 Some(*e.lock().unwrap_or_else(|e| e.into_inner())).filter(|&p| p != 0)
+            }
+            // XNotify listeners wait on their notification event.
+            KernelObject::NotifyListener(l) => {
+                Some(l.lock().unwrap_or_else(|e| e.into_inner()).event).filter(|&p| p != 0)
             }
             _ => None,
         }
@@ -810,7 +1010,7 @@ impl XenRuntime {
         let thread_arc = Arc::clone(thread_arc);
         let _ = std::thread::Builder::new()
             .name(format!("xenrust-guest-{tid}"))
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
                 let mut ctx = CpuContext::new(
                     rt_arc.memory.base_ptr(),
@@ -827,6 +1027,13 @@ impl XenRuntime {
     /// Executes a guest function entry point using the statically compiled function table,
     /// transparently falling back to the hybrid interpreter if `entry` is uncompiled.
     pub fn execute_guest_entry(&self, ctx: &mut CpuContext, entry: u32) {
+        GUEST_CTX.with(|c| {
+            if c.get().is_null() {
+                c.set(ctx);
+                let marker = 0u8;
+                HOST_STACK.with(|s| s.set((std::ptr::addr_of!(marker) as usize, 0)));
+            }
+        });
         if let Some(f) = self.lookup_compiled(entry) {
             // SAFETY: `f` was statically compiled by `xenrust-recomp` with matching C ABI.
             unsafe {
@@ -931,6 +1138,10 @@ impl XenRuntime {
     }
 
     pub fn log_debug(&self, msg: &str) {
+        // Live under --trace: a crash never reaches the summary that lists them.
+        if self.is_tracing() {
+            eprintln!("[DbgPrint] {}", msg.trim_end());
+        }
         self.debug_log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -938,6 +1149,9 @@ impl XenRuntime {
     }
 
     pub fn record_unhandled_import(&self, lib: &str, ordinal: u16) {
+        if self.is_tracing() {
+            eprintln!("[unhandled] {lib} ordinal 0x{ordinal:04X}");
+        }
         self.unhandled_imports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1062,7 +1276,7 @@ impl XenRuntime {
         };
         let _ = std::thread::Builder::new()
             .name("xenrust-gpu-cp".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
                 let mut seen = 0u64;
                 loop {
@@ -1158,7 +1372,7 @@ impl XenRuntime {
         };
         let _ = std::thread::Builder::new()
             .name("xenrust-audio".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
                 let period = Duration::from_micros(5333);
                 let mut ctx =
@@ -1195,7 +1409,7 @@ impl XenRuntime {
         };
         let _ = std::thread::Builder::new()
             .name("xenrust-gpu-interrupts".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
                 let frame = Duration::from_nanos(16_666_667);
                 let mut ctx =
@@ -1410,6 +1624,21 @@ impl XenRuntime {
 
     /// Dispatches an import call (`lib_id`: 0 = `xboxkrnl.exe`, 1 = `xam.xex`).
     pub fn handle_import(&self, ctx: &mut CpuContext, lib_id: u32, ordinal: u16) {
+        // Host stack each guest thread uses: tail calls between guest functions are host calls,
+        // so a guest loop of them grows it until the thread overflows.
+        HOST_STACK.with(|s| {
+            let (top, deepest) = s.get();
+            let here = &top as *const usize as usize;
+            let mib = top.saturating_sub(here) >> 20;
+            if top != 0 && mib > deepest {
+                s.set((top, mib));
+                eprintln!(
+                    "[stack] {} uses {mib} MiB of host stack (guest LR 0x{:08X})",
+                    std::thread::current().name().unwrap_or("?"),
+                    ctx.lr as u32
+                );
+            }
+        });
         let n = self.import_call_count.fetch_add(1, Ordering::Relaxed);
         if (lib_id as usize) < self.import_counts.len() && (ordinal as usize) < IMPORT_HIST_SLOTS {
             self.import_counts[lib_id as usize][ordinal as usize].fetch_add(1, Ordering::Relaxed);
@@ -1646,6 +1875,21 @@ pub unsafe extern "C" fn xenrust_call_indirect(ctx: *mut CpuContext, target: u32
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
     rt.handle_indirect(ctx_ref, target);
+}
+
+/// The `tail` entry for a guest `bctr` tail call to `target` (0: use `xenrust_call_indirect`).
+///
+/// # Safety
+/// `ctx` must point to an active `CpuContext` whose `runtime` is null or a live `XenRuntime`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenrust_resolve_tail(ctx: *mut CpuContext, target: u32) -> u64 {
+    // SAFETY: Caller passes valid thread `CpuContext`.
+    let runtime = unsafe { (*ctx).runtime };
+    if runtime.is_null() {
+        return 0;
+    }
+    // SAFETY: a non-null `runtime` is the live `XenRuntime` this context runs under.
+    unsafe { &*runtime.cast::<XenRuntime>() }.lookup_tail(target) as u64
 }
 
 /// # Safety

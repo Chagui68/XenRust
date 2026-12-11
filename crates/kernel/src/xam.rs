@@ -7,6 +7,8 @@ use crate::content;
 use crate::objects::KernelObject;
 use crate::runtime::XenRuntime;
 
+/// `XamAvatarGetAssets`' empty result: asset counts and arrays zero, +0 points at +0x40.
+const AVATAR_ASSETS_RESULT_SIZE: u32 = 0x80;
 /// The local profile's XUID (offline, so the top nibble is 0xE).
 const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
 /// `XCONTENT_AGGREGATE_DATA`: `XCONTENT_DATA`, then xuid at 0x138 and title id at 0x140.
@@ -46,10 +48,20 @@ pub mod nui_hook {
     pub const SKELETON_TRACKING_ENABLE: u32 = 5;
     pub const IMAGE_STREAM_OPEN: u32 = 6;
     pub const IMAGE_STREAM_GET_NEXT_FRAME: u32 = 7;
+    pub const SKELETON_TRACKING_DISABLE: u32 = 8;
 }
 
+/// `xam.xex` ordinals Kinect Sports imports that Just Dance 2015 does not (ADR-039): sockets
+/// and QoS (offline), voice, avatars, NUI system screens.
+pub const KINECT_SPORTS_XAM_ORDINALS: &[u16] = &[
+    0x0005, 0x000A, 0x0011, 0x0013, 0x0017, 0x001C, 0x001F, 0x0023, 0x0035, 0x003C, 0x003E, 0x0045,
+    0x0046, 0x0047, 0x0048, 0x01A0, 0x01A1, 0x0213, 0x02D9, 0x030C, 0x030D, 0x030E, 0x030F, 0x03CD,
+    0x0474, 0x0476, 0x047B, 0x0497, 0x05DC, 0x05DD, 0x05DE, 0x05E0, 0x05E1, 0x05E3, 0x05E7, 0x05EB,
+    0x05EF, 0x05F1, 0x06A5,
+];
+
 pub fn is_handled_ordinal(ordinal: u16) -> bool {
-    JD2015_XAM_ORDINALS.contains(&ordinal)
+    JD2015_XAM_ORDINALS.contains(&ordinal) || KINECT_SPORTS_XAM_ORDINALS.contains(&ordinal)
 }
 
 /// Dispatches an `xam.xex` import call (`r3..r10` -> `r3`).
@@ -272,6 +284,78 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0470 | 0x0472
         | 0x0477 | 0x0478 | 0x0479 | 0x047A => 0,
+        // XamShowNuiGamerCardUIForXUID / XamShowNuiMarketplaceUI / XamShowNuiControllerRequiredUI
+        // and XamShowGoldUpgradeUI: system screens XenRust does not draw.
+        0x0474 | 0x0476 | 0x047B | 0x06A5 => 0,
+        0x02D9 => {
+            // XamShowDirtyDiscErrorUI(user): the game gave up reading its disc.
+            eprintln!("[xam] the game reports a disc read error (XamShowDirtyDiscErrorUI)");
+            0
+        }
+
+        // =========================================================================
+        // Avatars (Kinect Sports): no avatar data, as Xenia with allow_avatar_initialization.
+        // =========================================================================
+        0x05DC | 0x05DD | 0x05E3 => 0, // XamAvatarInitialize / Shutdown / SetCustomAsset
+        0x05E0 => {
+            // XamAvatarGetAssetsResultSize(mask, result_size_ptr, gpu_size_ptr)
+            mem.write_be_u32(a1, AVATAR_ASSETS_RESULT_SIZE);
+            mem.write_be_u32(a2, 0);
+            0
+        }
+        0x05E1 => {
+            // XamAvatarGetAssets(metadata, mask, flags, result, gpu_buffer, overlapped): an empty
+            // asset set, its +0 pointing at an empty skeleton block. Kinect Sports walks the
+            // result even when the call fails (Xenia 4D5308C9 note), so it must succeed.
+            if a3 != 0 {
+                let _ = mem.write_bytes(a3, &[0; AVATAR_ASSETS_RESULT_SIZE as usize]);
+                mem.write_be_u32(a3, a3 + 0x40);
+            }
+            match ctx.r[8] as u32 {
+                0 => 0,
+                ov => complete_overlapped(rt, ctx, ov, 0),
+            }
+        }
+        0x05E7 | 0x05EB => match a3 {
+            // XamAvatarLoadAnimation(asset_id, flags, out, overlapped) and
+            // XamAvatarGetMetadataRandom(body_type, count, metadata, overlapped)
+            0 => 0,
+            ov => complete_overlapped(rt, ctx, ov, 0),
+        },
+        0x05EF => match a2 {
+            // XamAvatarGetMetadataSignedOutProfile(index, metadata, overlapped)
+            0 => 0,
+            ov => complete_overlapped(rt, ctx, ov, 0),
+        },
+        0x05DE => {
+            // XamAvatarGetManifestLocalUser(user, metadata, overlapped): the profile has no
+            // avatar (ERROR_FUNCTION_FAILED, extended E_FAIL).
+            match a2 {
+                0 => 0x8000_4005,
+                ov => complete_overlapped_ex(rt, ctx, ov, 0x65B, 0x8000_4005, 0),
+            }
+        }
+        0x05F1 => 1, // XamAvatarManifestGetBodyType -> male
+
+        // =========================================================================
+        // Voice: no headset
+        // =========================================================================
+        0x030C => {
+            // XamVoiceCreate(user, max_packets, out_voice)
+            mem.write_be_u32(a2, 0);
+            5 // ERROR_ACCESS_DENIED
+        }
+        0x030E => 0x8007_00AA,         // XamVoiceSubmitPacket -> busy
+        0x030D | 0x030F | 0x0497 => 0, // HeadsetPresent / Close / IsActiveProcess
+        0x01A0 | 0x01A1 => 0,          // XamEnableInactivityProcessing / ResetInactivity
+        0x0213 => {
+            // XamUserAreUsersFriends(user, xuids, count, are_friends, overlapped): offline.
+            mem.write_be_u32(a3, 0);
+            match ctx.r[7] as u32 {
+                0 => 0,
+                ov => complete_overlapped(rt, ctx, ov, 0),
+            }
+        }
 
         // =========================================================================
         // XAM Messaging (`XMsgInProcessCall` / `0xFE` NUI app messages)
@@ -563,7 +647,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x01CF => u64::from(rt.title_id()), // XamGetCurrentTitleId
         0x03CC => u64::from(rt.game_region()), // XGetGameRegion
-        0x03D2 => 1,                        // XamGetLanguage -> English (1)
+        0x03D2 | 0x03CD => 1,               // XamGetLanguage / XGetLanguage -> English (1)
         0x05D7 => 1,                        // XamGetLocaleEx
         0x0280 => {
             // XamGetExecutionId(out_ptr_ptr)
@@ -758,6 +842,16 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
             // NuiSetFrameEndEvent(HANDLE hEvent, DWORD dwFlags)
             let obj = crate::xboxkrnl::handle_object(rt, &rt.memory, ctx, ctx.r[3] as u32);
             rt.set_nui_frame_event(obj.unwrap_or(0));
+            ctx.r[3] = 0;
+        }
+        nui_hook::SKELETON_TRACKING_ENABLE => {
+            // NuiSkeletonTrackingEnable(HANDLE hNextFrameEvent, DWORD dwFlags): signalled per
+            // skeleton like the frame end event (Kinect Sports waits on it, JD2015 passes 0).
+            let ev = ctx.r[3] as u32;
+            let obj = (ev != 0)
+                .then(|| crate::xboxkrnl::handle_object(rt, &rt.memory, ctx, ev))
+                .flatten();
+            rt.set_nui_skeleton_event(obj.unwrap_or(0));
             ctx.r[3] = 0;
         }
         nui_hook::IMAGE_STREAM_OPEN => {

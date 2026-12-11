@@ -2,10 +2,10 @@
 //!
 //! Commands:
 //! - `xenrust analyze [xex-or-iso]`: inspects XEX2, ISO, PPC decode rate, and NUI/ST hooks.
-//! - `xenrust recompile [xex-or-iso] [--fast] [--out generated/jd2015.obj] [--probe A,B]`:
+//! - `xenrust recompile [xex-or-iso] [--fast] [--out generated/<title>.obj] [--probe A,B]`:
 //!   recompiles all PPC functions into a Windows x64 COFF `.obj`; probed functions (hex guest
 //!   addresses) count their calls, printed at the end of `run`.
-//! - `xenrust link [obj-path] [--out generated/jd2015_native.exe]`: links the recompiled `.obj`
+//! - `xenrust link [obj-path] [--out generated/<title>_native.exe]`: links the recompiled `.obj`
 //!   against the pure-Rust runtime to produce a standalone native Windows x64 game executable.
 //! - `xenrust run [xex-or-iso] [--window] [--webcam|--kinect] [--trace] [--timeout-secs N]`:
 //!   executes the linked native x86-64 game (with optional live `winit`/`wgpu` 1280x720 window,
@@ -38,7 +38,7 @@ use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
     PresentedFrame, RuntimeInterpreterHooks, XenRuntime, init_thread_context, nui_hook,
     xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
-    xenrust_mmio_write32, xenrust_timebase,
+    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
 };
 use xenrust_ppc::{analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
@@ -47,7 +47,8 @@ use xenrust_xex::XexImage;
 /// Ensures the linker retains every C-ABI runtime symbol referenced by a statically linked `.obj`.
 #[inline(never)]
 fn anchor_runtime_symbols() {
-    let syms: [*const (); 7] = [
+    let syms: [*const (); 8] = [
+        xenrust_resolve_tail as *const (),
         xenrust_exec_fallback as *const (),
         xenrust_call_import as *const (),
         xenrust_call_indirect as *const (),
@@ -63,10 +64,6 @@ fn anchor_runtime_symbols() {
 static GUEST_MEM_BASE_DIAG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
 static HOST_RIP_TABLE: std::sync::OnceLock<Vec<(usize, u32)>> = std::sync::OnceLock::new();
-#[cfg(windows)]
-thread_local! {
-    static THREAD_CPU_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
-}
 
 #[cfg(windows)]
 unsafe extern "system" fn guest_fault_veh(
@@ -100,7 +97,7 @@ unsafe extern "system" fn guest_fault_veh(
                     "[GUEST FAULT] thread={tname} 0xC0000005 {} guest_va=0x{guest_va:08X} in {fn_desc} (host_rip=0x{rip:X})",
                     if is_write != 0 { "WRITE" } else { "READ" },
                 );
-                let cptr = THREAD_CPU_CTX.with(|c| c.get());
+                let cptr = xenrust_kernel::current_guest_ctx();
                 if !cptr.is_null() {
                     let c = unsafe { &*cptr };
                     eprintln!(
@@ -140,6 +137,28 @@ unsafe extern "system" fn guest_fault_veh(
                         sp = next;
                     }
                     eprintln!("  guest back chain:{chain}");
+                    // XENRUST_FAULT_DUMP=ADDR:LEN,...: guest words to look at when it fails.
+                    for spec in std::env::var("XENRUST_FAULT_DUMP")
+                        .unwrap_or_default()
+                        .split(',')
+                    {
+                        let Some((a, n)) = spec.split_once(':') else {
+                            continue;
+                        };
+                        let hex = |v: &str| u32::from_str_radix(v.trim_start_matches("0x"), 16);
+                        // A register (`r28:10`) dumps from where it points.
+                        let a = match a.strip_prefix('r').map(str::parse::<usize>) {
+                            Some(Ok(r)) if r < 32 => Ok(c.r[r] as u32),
+                            _ => hex(a),
+                        };
+                        let (Ok(a), Ok(n)) = (a, hex(n)) else {
+                            continue;
+                        };
+                        let words: Vec<String> = (0..n / 4)
+                            .map(|i| format!("{:08X}", rd(a + i * 4)))
+                            .collect();
+                        eprintln!("  0x{a:08X}: {}", words.join(" "));
+                    }
                 }
             } else {
                 eprintln!(
@@ -225,11 +244,73 @@ fn load_xex_from_arg(
     }
 }
 
+/// What differs between the games XenRust runs (ADR-039): file names, where the game is, and
+/// the XDK NUI functions the recompiler replaces with `crates/kinect` (ADR-016).
+struct Title {
+    id: u32,
+    /// `generated/<stem>.obj` and `generated/<stem>_native.exe`.
+    stem: &'static str,
+    entry: u32,
+    /// The game a linked executable of this title runs when given none.
+    default_path: &'static str,
+    nui_hooks: &'static [(u32, u32)],
+}
+
+const TITLES: &[Title] = &[
+    Title {
+        id: 0x5553_08CD,
+        stem: "jd2015",
+        entry: 0x82B7_B178,
+        default_path: "../Native-port/Just Dance 2015/out/extracted/default.xex",
+        // Read off the game's KinectAdapter_x360 setup (0x82CD5DC8) and frame update
+        // (0x82CD5B90). The real NuiInitialize fails without a Kinect, so the adapter never
+        // starts; these hooks feed it from crates/kinect instead (ADR-007).
+        nui_hooks: &[
+            (0x82AE_1EA0, nui_hook::NUI_INITIALIZE),
+            (0x82AE_2F18, nui_hook::SET_FRAME_END_EVENT),
+            (0x82AE_4820, nui_hook::SKELETON_TRACKING_ENABLE),
+            (0x82AE_3C00, nui_hook::IMAGE_STREAM_OPEN),
+            (0x82AE_2FC0, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME),
+            (0x82AE_49C0, nui_hook::SKELETON_GET_NEXT_FRAME),
+        ],
+    },
+    Title {
+        id: 0x4D53_08C9,
+        stem: "kinect_sports",
+        entry: 0x82A7_8010,
+        default_path: "../Native-port/Kinect Sports Temp 1/iso/Kinect Sports (World) (En,Ja,Fr,De,Es,It,Nl,Pt,Zh,Ko,Pl,Ru) (Rev 1).iso",
+        // The same library functions as JD2015's (`matchfn`, similarity 1.00), called from the
+        // game's Kinect setup (0x82F8EB80) and thread (0x82F8DF70). This older library has no
+        // NuiSetFrameEndEvent: the thread waits on the event it passes to TrackingEnable.
+        nui_hooks: &[
+            (0x82A0_89B0, nui_hook::NUI_INITIALIZE),
+            (0x82A0_B310, nui_hook::SKELETON_TRACKING_ENABLE),
+            (0x82A0_AB28, nui_hook::SKELETON_TRACKING_DISABLE),
+            (0x82A0_A6E0, nui_hook::IMAGE_STREAM_OPEN),
+            (0x82A0_9AA0, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME),
+            (0x82A0_B4B0, nui_hook::SKELETON_GET_NEXT_FRAME),
+        ],
+    },
+];
+
+fn title(id: u32) -> Option<&'static Title> {
+    TITLES.iter().find(|t| t.id == id)
+}
+
 fn default_game_path() -> PathBuf {
     if let Ok(p) = std::env::var("XENRUST_XEX") {
         return PathBuf::from(p);
     }
-    PathBuf::from("../Native-port/Just Dance 2015/out/extracted/default.xex")
+    #[cfg(xenrust_linked_game)]
+    // SAFETY: emitted by `xenrust-recomp` into the linked object.
+    let entry = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_ENTRY_POINT)) };
+    #[cfg(not(xenrust_linked_game))]
+    let entry = TITLES[0].entry;
+    let t = TITLES
+        .iter()
+        .find(|t| t.entry == entry)
+        .unwrap_or(&TITLES[0]);
+    PathBuf::from(t.default_path)
 }
 
 /// Manual Kinect tilt from the game window: PageUp / PageDown move it 2 degrees, Home levels it.
@@ -474,13 +555,34 @@ fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             .map(|a| format!("0x{a:08X}"))
             .collect::<Vec<_>>(),
     );
+    // A new title's imports the kernel does not know yet: each one ends in `record_unhandled_import`.
+    for lib in &xex.import_libraries {
+        let handled: fn(u16) -> bool = match lib.name.to_ascii_lowercase().as_str() {
+            "xboxkrnl.exe" => xenrust_kernel::xboxkrnl::is_handled_ordinal,
+            "xam.xex" => xenrust_kernel::xam::is_handled_ordinal,
+            _ => |_| false,
+        };
+        let missing: Vec<String> = lib
+            .imports
+            .iter()
+            .filter(|i| !handled(i.ordinal))
+            .map(|i| format!("0x{:04X}", i.ordinal))
+            .collect();
+        println!(
+            "Imports {}: {} ({} not handled: {})",
+            lib.name,
+            lib.imports.len(),
+            missing.len(),
+            missing.join(" ")
+        );
+    }
     println!("Completed in {:.2}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
 fn cmd_recompile(
     path: &Path,
-    out_obj: &Path,
+    out_obj: Option<PathBuf>,
     fast: bool,
     max_funcs: Option<usize>,
     probes: std::collections::BTreeSet<u32>,
@@ -497,18 +599,14 @@ fn cmd_recompile(
     for &addr in &nui.nui_shutdown_funcs {
         hooks.insert(addr, nui_hook::NUI_SHUTDOWN);
     }
-    // JD2015 XDK NUI entry points, read off the game's KinectAdapter_x360 setup (0x82CD5DC8) and
-    // frame update (0x82CD5B90). The real NuiInitialize fails without a Kinect, so the game's
-    // Kinect adapter never starts; these hooks feed it from crates/kinect instead (ADR-007).
-    // shortcut: fixed addresses for this default.xex; find them by pattern for other titles.
-    for (addr, hook) in [
-        (0x82AE_1EA0, nui_hook::NUI_INITIALIZE),
-        (0x82AE_2F18, nui_hook::SET_FRAME_END_EVENT),
-        (0x82AE_4820, nui_hook::SKELETON_TRACKING_ENABLE),
-        (0x82AE_3C00, nui_hook::IMAGE_STREAM_OPEN),
-        (0x82AE_2FC0, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME),
-        (0x82AE_49C0, nui_hook::SKELETON_GET_NEXT_FRAME),
-    ] {
+    // The title's own XDK NUI entry points (`TITLES`); another game finds its own with `matchfn`.
+    let title_id = xex.header.execution_info.map_or(0, |e| e.title_id);
+    let out_obj = out_obj.unwrap_or_else(|| {
+        let stem = title(title_id).map_or(format!("{title_id:08X}"), |t| t.stem.to_string());
+        PathBuf::from(format!("generated/{stem}.obj"))
+    });
+    let out_obj = out_obj.as_path();
+    for &(addr, hook) in title(title_id).map_or(&[][..], |t| t.nui_hooks) {
         if analysis.functions.contains_key(&addr) {
             hooks.insert(addr, hook);
         }
@@ -1039,6 +1137,14 @@ fn cmd_run(
         xenrust_cpu::FALLBACK_PROFILE.store(true, Ordering::Relaxed);
     }
 
+    if linked_count > 0 && linked_entry != xex.entry_point() {
+        return Err(format!(
+            "this executable was built for the game with entry 0x{linked_entry:08X}, not {} (0x{:08X}); give its ISO or XEX",
+            path.display(),
+            xex.entry_point()
+        )
+        .into());
+    }
     let (main_thread, _) = rt.load_xex(&xex)?;
     let entry = if linked_count > 0 {
         linked_entry
@@ -1065,15 +1171,14 @@ fn cmd_run(
 
     let _guest_main = std::thread::Builder::new()
         .name("xenrust-guest-main".into())
-        .stack_size(16 * 1024 * 1024)
+        // Address space only (Windows commits what is used): guest recursion runs on it (ADR-041).
+        .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             let mut ctx = CpuContext::new(
                 rt_bg.memory.base_ptr(),
                 Arc::as_ptr(&rt_bg).cast_mut().cast(),
             );
             init_thread_context(&mut ctx, &main_thread);
-            #[cfg(windows)]
-            THREAD_CPU_CTX.with(|c| c.set(&ctx as *const CpuContext));
             rt_bg.execute_guest_entry(&mut ctx, entry);
             done_bg.store(true, Ordering::Release);
             println!(
@@ -1360,8 +1465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out_obj = args
                 .windows(2)
                 .find(|w| w[0] == "--out")
-                .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(|| PathBuf::from("generated/jd2015.obj"));
+                .map(|w| PathBuf::from(&w[1]));
             let max_funcs = args
                 .windows(2)
                 .find(|w| w[0] == "--max-funcs")
@@ -1375,7 +1479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect()
                 })
                 .unwrap_or_default();
-            cmd_recompile(&path, &out_obj, fast, max_funcs, probes)
+            cmd_recompile(&path, out_obj, fast, max_funcs, probes)
         }
         "link" => {
             let obj_path = args
@@ -1387,7 +1491,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--out")
                 .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(|| PathBuf::from("generated/jd2015_native.exe"));
+                .unwrap_or_else(|| {
+                    let stem = obj_path.file_stem().unwrap_or_default().to_string_lossy();
+                    obj_path.with_file_name(format!("{stem}_native.exe"))
+                });
             cmd_link(&obj_path, &out_exe)
         }
         "run" => {
@@ -1453,6 +1560,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("usage: diffcall 0xADDR [r3 r4 ...] (hex, or @N for scratch+N)")?;
             cmd_diffcall(addr, &args[2..])
         }
+        "extract" => {
+            // extract <iso> <dir>: the disc's default.xex and its decrypted PE image (for capstone,
+            // Ghidra), as Native-port\Just Dance 2015\out has them.
+            let (Some(iso), Some(dir)) = (args.get(1), args.get(2)) else {
+                return Err("usage: extract <iso> <dir>".into());
+            };
+            let mut disc = Xdvdfs::open_file(Path::new(iso))?;
+            let raw = disc.read_file("default.xex")?;
+            let xex = XexImage::load(&raw)?;
+            let dir = Path::new(dir);
+            std::fs::create_dir_all(dir)?;
+            let inventory: String = disc
+                .entries()
+                .iter()
+                .map(|e| format!("{:>10} {:>12X} {}\n", e.size, e.data_offset, e.path))
+                .collect();
+            std::fs::write(dir.join("iso_inventory.txt"), inventory)?;
+            std::fs::write(dir.join("default.xex"), &raw)?;
+            std::fs::write(dir.join("default_pe.bin"), &xex.pe_image)?;
+            println!(
+                "{}: default.xex {} bytes, default_pe.bin {} bytes (base 0x{:08X})",
+                dir.display(),
+                raw.len(),
+                xex.pe_image.len(),
+                xex.base_address()
+            );
+            Ok(())
+        }
+        "callers" => {
+            // callers <xex-or-iso> A,B,...: the functions with a `bl` to each address.
+            let (Some(target), Some(addrs)) = (args.get(1), args.get(2)) else {
+                return Err("usage: callers <xex-or-iso> 0xA,0xB,...".into());
+            };
+            let (xex, _) = load_xex_from_arg(Path::new(target))?;
+            let analysis = analyze_binary(&xex);
+            for a in addrs.split(',') {
+                let addr = u32::from_str_radix(a.trim_start_matches("0x"), 16)?;
+                let callers: Vec<String> = analysis
+                    .functions
+                    .values()
+                    .filter(|f| f.direct_calls.contains(&addr))
+                    .map(|f| format!("0x{:08X}", f.start))
+                    .collect();
+                println!("0x{addr:08X} <- {}", callers.join(" "));
+            }
+            Ok(())
+        }
+        "matchfn" => {
+            // matchfn <reference xex-or-iso> <target xex-or-iso> A,B,...: where the reference's
+            // functions at A, B... are in the target (same XDK library, ADR-039).
+            let (Some(reference), Some(target), Some(addrs)) =
+                (args.get(1), args.get(2), args.get(3))
+            else {
+                return Err("usage: matchfn <reference> <target> 0xA,0xB,...".into());
+            };
+            let (ref_xex, _) = load_xex_from_arg(Path::new(reference))?;
+            let (tgt_xex, _) = load_xex_from_arg(Path::new(target))?;
+            let (ref_an, tgt_an) = (analyze_binary(&ref_xex), analyze_binary(&tgt_xex));
+            for a in addrs.split(',') {
+                let addr = u32::from_str_radix(a.trim_start_matches("0x"), 16)?;
+                let Some(f) = ref_an.functions.get(&addr) else {
+                    println!("0x{addr:08X}: not a function start in the reference");
+                    continue;
+                };
+                let sig = xenrust_ppc::similar::shingles(&ref_xex, f.start, f.end);
+                let best = xenrust_ppc::similar::best_matches(&tgt_xex, &tgt_an, &sig, 3);
+                let best: Vec<String> = best
+                    .iter()
+                    .map(|(s, score)| format!("0x{s:08X} ({score:.2})"))
+                    .collect();
+                println!(
+                    "0x{addr:08X} ({} insns): {}",
+                    (f.end - f.start) / 4,
+                    best.join(", ")
+                );
+            }
+            Ok(())
+        }
         other => {
             eprintln!("Unknown command `{other}`. Use: analyze | recompile | link | run | boot");
             std::process::exit(1);
@@ -1473,6 +1658,48 @@ mod tests {
         }
         // Boot Just Dance 2015 from its real entry point 0x82B7_B178 for 25,000 instructions!
         cmd_boot(&path, 25_000, false, false).expect("JD2015 boot smoke test must succeed");
+    }
+
+    #[test]
+    fn each_title_is_found_by_its_id_and_hooks_each_function_once() {
+        for t in TITLES {
+            assert_eq!(title(t.id).unwrap().stem, t.stem);
+            let mut addrs: Vec<u32> = t.nui_hooks.iter().map(|h| h.0).collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            assert_eq!(addrs.len(), t.nui_hooks.len(), "{}", t.stem);
+        }
+        assert!(title(0x1234_5678).is_none());
+    }
+
+    /// Real games: Kinect Sports' NUI hooks are the very functions JD2015 hooks (`matchfn`).
+    #[test]
+    fn kinect_sports_nui_hooks_are_jd2015_s_library_functions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (jd, ks) = (
+            root.join(TITLES[0].default_path),
+            root.join(TITLES[1].default_path),
+        );
+        if !jd.exists() || !ks.exists() {
+            return;
+        }
+        let (jd_xex, _) = load_xex_from_arg(&jd).unwrap();
+        let (ks_xex, _) = load_xex_from_arg(&ks).unwrap();
+        assert_eq!(ks_xex.entry_point(), TITLES[1].entry);
+        let (jd_an, ks_an) = (analyze_binary(&jd_xex), analyze_binary(&ks_xex));
+        for (jd_addr, ks_addr) in [
+            (0x82AE_1EA0, 0x82A0_89B0), // NuiInitialize
+            (0x82AE_4820, 0x82A0_B310), // NuiSkeletonTrackingEnable
+            (0x82AE_3C00, 0x82A0_A6E0), // NuiImageStreamOpen
+            (0x82AE_2FC0, 0x82A0_9AA0), // NuiImageStreamGetNextFrame
+            (0x82AE_49C0, 0x82A0_B4B0), // NuiSkeletonGetNextFrame
+        ] {
+            let f = &jd_an.functions[&jd_addr];
+            let sig = xenrust_ppc::similar::shingles(&jd_xex, f.start, f.end);
+            let best = xenrust_ppc::similar::best_matches(&ks_xex, &ks_an, &sig, 1);
+            assert_eq!(best[0].0, ks_addr, "JD2015 0x{jd_addr:08X}");
+            assert!(best[0].1 > 0.9);
+        }
     }
 
     #[cfg(windows)]

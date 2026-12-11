@@ -58,6 +58,8 @@ struct MemoryBookkeeping {
     next_phys: u32,
     /// Allocation sizes by guest virtual base address (for `MmQueryAllocationSize` / `NtFreeVirtualMemory`).
     allocations: BTreeMap<u32, u32>,
+    /// Freed physical ranges below `next_phys` (`offset -> size`, merged with their neighbours).
+    phys_free: BTreeMap<u32, u32>,
 }
 
 /// Reserved contiguous 4 GiB guest virtual address space for Xbox 360 execution.
@@ -98,6 +100,7 @@ impl GuestMemory {
                 next_stack_top: 0x7EF0_0000,
                 next_phys: 0x0100_0000,
                 allocations: BTreeMap::new(),
+                phys_free: BTreeMap::new(),
             }),
         })
     }
@@ -116,6 +119,7 @@ impl GuestMemory {
                 next_stack_top: 0,
                 next_phys: 0,
                 allocations: BTreeMap::new(),
+                phys_free: BTreeMap::new(),
             }),
         }
     }
@@ -258,14 +262,36 @@ impl GuestMemory {
     pub fn alloc_physical(&self, size: u32, align: u32) -> Result<u32, MemoryError> {
         let align = align.max(0x1000).next_power_of_two();
         let size = align_up(size.max(0x1000), 0x1000);
-        let (va, phys) = {
+        let (va, phys, reused) = {
             let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-            let phys = align_up(book.next_phys, align);
-            let next = phys.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
-            if next >= 0x1FE0_0000 {
-                return Err(MemoryError::OutOfMemory);
-            }
-            book.next_phys = next;
+            // First fit in a freed range, else past everything handed out so far.
+            let reuse = book.phys_free.iter().find_map(|(&start, &len)| {
+                let phys = align_up(start, align);
+                (phys.checked_add(size)? <= start + len).then_some((start, len, phys))
+            });
+            let reused = reuse.is_some();
+            let phys = match reuse {
+                Some((start, len, phys)) => {
+                    book.phys_free.remove(&start);
+                    if phys > start {
+                        book.phys_free.insert(start, phys - start);
+                    }
+                    if phys + size < start + len {
+                        book.phys_free
+                            .insert(phys + size, start + len - phys - size);
+                    }
+                    phys
+                }
+                None => {
+                    let phys = align_up(book.next_phys, align);
+                    let next = phys.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
+                    if next >= 0x1FE0_0000 {
+                        return Err(MemoryError::OutOfMemory);
+                    }
+                    book.next_phys = next;
+                    phys
+                }
+            };
             let va = 0xA000_0000u32 + phys;
             let first_page = (phys >> 12) as usize;
             let page_count = (size >> 12) as usize;
@@ -275,12 +301,40 @@ impl GuestMemory {
                 slot.store(0xA000_0000 + ((p as u32) << 12), Ordering::Release);
             }
             book.allocations.insert(va, size);
-            (va, phys)
+            (va, phys, reused)
         };
         self.commit(va, size)?;
+        if reused {
+            // As fresh pages: titles rely on zeroed physical memory.
+            let _ = self.write_bytes(va, &vec![0u8; size as usize]);
+        }
         // Also commit low 0xC000_0000 mirror if needed later; GPU reads resolve through `phys_to_va`.
         let _ = phys;
         Ok(va)
+    }
+
+    /// `MmFreePhysicalMemory`: gives a physical allocation's range back for reuse (it stays
+    /// committed). False if `va` is not the start of a live physical allocation.
+    pub fn free_physical(&self, va: u32) -> bool {
+        if !(0xA000_0000..0xC000_0000).contains(&va) {
+            return false;
+        }
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(size) = book.allocations.remove(&va) else {
+            return false;
+        };
+        let (mut start, mut len) = (va - 0xA000_0000, size);
+        if let Some((&prev, &plen)) = book.phys_free.range(..start).next_back()
+            && prev + plen == start
+        {
+            book.phys_free.remove(&prev);
+            (start, len) = (prev, plen + len);
+        }
+        if let Some(nlen) = book.phys_free.remove(&(start + len)) {
+            len += nlen;
+        }
+        book.phys_free.insert(start, len);
+        true
     }
 
     /// Queries the size of a prior allocation (`MmQueryAllocationSize`).
@@ -758,6 +812,25 @@ mod tests {
         let v = mem.alloc_virtual(0, 0x1_0000, true).unwrap();
         mem.write_be_u32(v, 7);
         assert_eq!(mem.read_be_u32(v), 7);
+    }
+
+    #[test]
+    fn freed_physical_memory_is_reused() {
+        let mem = GuestMemory::new().expect("reserve");
+        let a = mem.alloc_physical(0x3000, 0x1000).unwrap();
+        let b = mem.alloc_physical(0x1000, 0x1000).unwrap();
+        assert!(mem.free_physical(a));
+        assert!(!mem.free_physical(a), "already free");
+        assert_eq!(mem.alloc_physical(0x2000, 0x1000).unwrap(), a, "first fit");
+        assert_eq!(mem.alloc_physical(0x1000, 0x1000).unwrap(), a + 0x2000);
+        assert!(mem.free_physical(b));
+        // Kinect Sports allocates and frees far more than 512 MiB over a run.
+        for _ in 0..2000 {
+            let p = mem
+                .alloc_physical(0x10_0000, 0x1000)
+                .expect("reuses freed memory");
+            assert!(mem.free_physical(p));
+        }
     }
 
     #[test]

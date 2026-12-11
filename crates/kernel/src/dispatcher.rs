@@ -17,6 +17,7 @@ pub mod kind {
     pub const MUTANT: u8 = 2;
     pub const SEMAPHORE: u8 = 5;
     pub const THREAD: u8 = 6;
+    pub const NOTIFICATION_TIMER: u8 = 8;
     pub const SYNCHRONIZATION_TIMER: u8 = 9;
 }
 
@@ -149,6 +150,65 @@ impl Dispatcher {
         thread: u32,
         timeout: Option<Duration>,
     ) -> u32 {
+        // XENRUST_WAIT_REPORT: an endless wait says, once, who waits on what (finds deadlocks).
+        static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if timeout.is_none()
+            && *REPORT.get_or_init(|| std::env::var_os("XENRUST_WAIT_REPORT").is_some())
+        {
+            let r = self.wait(mem, objs, wait_all, thread, Some(Duration::from_secs(5)));
+            if r != status::TIMEOUT {
+                return r;
+            }
+            let ctx = crate::runtime::current_guest_ctx();
+            // SAFETY: the calling thread's own guest context, alive while it runs guest code.
+            let (lr, r31, mut sp) = if ctx.is_null() {
+                (0, 0, 0)
+            } else {
+                unsafe { ((*ctx).lr as u32, (*ctx).r[31] as u32, (*ctx).r[1] as u32) }
+            };
+            let mut chain = String::new();
+            for _ in 0..8 {
+                let next = mem.read_be_u32(sp);
+                if sp == 0 || next <= sp || next - sp > 0x10_0000 {
+                    break;
+                }
+                chain += &format!(" {:08X}", mem.read_be_u32(next - 8));
+                sp = next;
+            }
+            let kinds: Vec<String> = objs
+                .iter()
+                .map(|&o| format!("{o:08X}(type {})", mem.read_u8(o)))
+                .collect();
+            eprintln!(
+                "[wait] {} waits >5 s on {kinds:?} (all={wait_all}), LR=0x{lr:08X} r31=0x{r31:08X} chain{chain}",
+                std::thread::current().name().unwrap_or("?")
+            );
+            // XENRUST_WAIT_DUMP=r30:120,40F34E90:40,@r1+54:60 — words at a register of the waiter
+            // (plus an offset), an address, or (`@`) the pointer stored there.
+            for spec in std::env::var("XENRUST_WAIT_DUMP").unwrap_or_default().split(',') {
+                let Some((at, len)) = spec.split_once(':') else { continue };
+                let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+                let (deref, place) = at.strip_prefix('@').map_or((false, at), |p| (true, p));
+                let (place, off) = place.split_once('+').unwrap_or((place, "0"));
+                let base = match place.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
+                    // SAFETY: as above.
+                    Some(n) if n < 32 && !ctx.is_null() => unsafe { (*ctx).r[n] as u32 },
+                    _ => hex(place).unwrap_or(0),
+                }
+                .wrapping_add(hex(off).unwrap_or(0));
+                let base = match deref {
+                    true if mem.is_committed(base) => mem.read_be_u32(base),
+                    true => 0,
+                    false => base,
+                };
+                let words: Vec<String> = (0..hex(len).unwrap_or(0) / 4)
+                    .map(|i| base.wrapping_add(i * 4))
+                    .take_while(|&a| mem.is_committed(a))
+                    .map(|a| format!("{:08X}", mem.read_be_u32(a)))
+                    .collect();
+                eprintln!("[wait]   {at}={base:08X}: {}", words.join(" "));
+            }
+        }
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let single_bucket = (objs.len() == 1).then(|| wait_bucket(objs[0]));
