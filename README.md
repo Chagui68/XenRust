@@ -1,5 +1,6 @@
 # XenRust
 [Suport me on Kofi](https://ko-fi.com/chagui68)
+
 Juegos de Xbox 360 corriendo nativos en Windows, escrito completamente en Rust.
 
 XenRust no emula la consola mientras jugás. Traduce el código del juego a código nativo de PC una sola vez,
