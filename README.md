@@ -78,7 +78,6 @@ Measured on **NVIDIA GeForce GTX 1650** (Just Dance 2015, "Happy", 200 s native 
 | `crates/kernel` | `xboxkrnl.exe` (207 ordinals), `xam.xex` (181 ordinals), native OS threads, sharded critical sections, bucketed `Dispatcher`, VFS ISO/IPK/saves, and NUI hooks |
 | `crates/runner` | `xenrust` CLI (`analyze`, `recompile`, `link`, `run [--window] [--webcam]`, `boot`, `disasm`) |
 
-## License & Acknowledgments
+## License
 
-- Xbox 360 system behavior references [Xenia](https://github.com/xenia-project/xenia) (BSD 3-Clause), in particular `xenia-kinect2`.
-- Static recompilation architecture inspired by [bloodborne_pc](https://github.com/deadinside28/bloodborne_pc).
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
