@@ -1,5 +1,5 @@
 # XenRust
-[Suport me on Kofi](https://ko-fi.com/chagui68)
+[☕ Suport on Ko-fi](https://ko-fi.com/chagui68)
 
 Juegos de Xbox 360 corriendo nativos en Windows, escrito completamente en Rust.
 
