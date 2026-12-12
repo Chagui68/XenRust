@@ -1,4 +1,7 @@
-# XenRust
+<div align="center">
+  <img src="assets/logo.png?v=2" alt="XenRust Logo" width="180" />
+  <h1>XenRust</h1>
+</div>
 
 **[☕ Support on Ko-fi](https://ko-fi.com/chagui68)**
 
