@@ -10,6 +10,9 @@ pub mod reg {
     pub const CP_RB_RPTR_ADDR: usize = 0x01C3;
     pub const CP_RB_RPTR: usize = 0x01C4;
     pub const CP_RB_WPTR: usize = 0x01C5;
+    pub const SCRATCH_UMSK: usize = 0x01DC;
+    pub const SCRATCH_ADDR: usize = 0x01DD;
+    pub const SCRATCH_REG0: usize = 0x0578;
     pub const RB_EDRAM_TIMING: usize = 0x0F00;
     pub const RB_BC_CONTROL: usize = 0x0F01;
     pub const RB_SURFACE_INFO: usize = 0x2000;
@@ -124,8 +127,11 @@ pub struct CommandProcessor {
     pub resolve_states: std::collections::BTreeMap<[u32; 9], u64>,
     /// Diagnostics: constant packets per `[opcode, first register]`.
     pub constant_packets: std::collections::BTreeMap<[u32; 2], u64>,
-    /// CPU indexes from `PM4_INTERRUPT` packets, for the kernel to run the guest callback on.
-    pending_interrupts: Vec<u32>,
+    /// `PM4_INTERRUPT`s executed, for the kernel to run the guest callback on.
+    pending_interrupts: Vec<CpInterrupt>,
+    /// Runs the guest callback for a `PM4_INTERRUPT` before the next packet, like the real GPU,
+    /// which waits for it; without it they are left for [`Self::take_interrupts`].
+    pub on_interrupt: Option<Box<dyn Fn(CpInterrupt) + Send>>,
     /// Draws and resolves on the host GPU when set (ADR-014).
     pub renderer: Option<Box<crate::xenos::XenosRenderer>>,
     active_vs: Vec<u32>,
@@ -169,6 +175,7 @@ impl CommandProcessor {
             resolve_states: Default::default(),
             constant_packets: Default::default(),
             pending_interrupts: Vec::new(),
+            on_interrupt: None,
             renderer: None,
             active_vs: Vec::new(),
             active_ps: Vec::new(),
@@ -274,9 +281,15 @@ impl CommandProcessor {
         *self.resolve_states.entry(key).or_insert(0) += 1;
     }
 
-    /// Takes the CPU indexes of `PM4_INTERRUPT` packets executed since the last call.
-    pub fn take_interrupts(&mut self) -> Vec<u32> {
+    /// Takes the `PM4_INTERRUPT`s executed since the last call.
+    pub fn take_interrupts(&mut self) -> Vec<CpInterrupt> {
         std::mem::take(&mut self.pending_interrupts)
+    }
+
+    /// Physical address of scratch register `n`'s memory copy, if `SCRATCH_UMSK` enables it.
+    fn scratch_addr(&self, n: usize) -> Option<u32> {
+        (n < 8 && self.regs[reg::SCRATCH_UMSK] & (1 << n) != 0)
+            .then(|| self.regs[reg::SCRATCH_ADDR] + n as u32 * 4)
     }
 
     /// Configures the primary PM4 ring buffer (`VdInitializeRingBuffer(ptr, size_log2)`).
@@ -410,6 +423,11 @@ impl CommandProcessor {
                     };
                     let dst = if one_reg { base } else { base + i };
                     self.write_reg(dst, val);
+                    // Scratch registers enabled in SCRATCH_UMSK are mirrored to memory (Xenia):
+                    // D3D callbacks wait on that copy before raising their interrupt.
+                    if let Some(addr) = self.scratch_addr(dst.wrapping_sub(reg::SCRATCH_REG0)) {
+                        write_scratch(mem, addr, val);
+                    }
                 }
             }
             1 => {
@@ -485,8 +503,18 @@ impl CommandProcessor {
             | pm4_op::EVENT_WRITE_ZPD => {}
             pm4_op::INTERRUPT if !payload.is_empty() => {
                 let mask = payload[0];
-                self.pending_interrupts
-                    .extend((0..6).filter(|cpu| mask & (1 << cpu) != 0));
+                let mut scratch: Vec<(u32, u32)> = (0..8)
+                    .filter_map(|n| Some((self.scratch_addr(n)?, self.regs[reg::SCRATCH_REG0 + n])))
+                    .collect();
+                for cpu in (0..6).filter(|cpu| mask & (1 << cpu) != 0) {
+                    // Only the first restores them: each handler clears its own bit in the copy.
+                    let scratch = std::mem::take(&mut scratch);
+                    let irq = CpInterrupt { cpu, scratch };
+                    match &self.on_interrupt {
+                        Some(run) => run(irq),
+                        None => self.pending_interrupts.push(irq),
+                    }
+                }
             }
             pm4_op::WAIT_REG_MEM if payload.len() >= 5 => {
                 let (info, addr, reference, mask) =
@@ -765,6 +793,29 @@ fn gpu_swap(v: u32, endian: u32) -> u32 {
 }
 
 /// Stores like Xenia's `xe::store(TranslatePhysical(addr & ~3), GpuSwap(v, addr & 3))`.
+/// A `PM4_INTERRUPT` for one CPU, with the scratch-register copies as they were when it fired.
+/// D3D callbacks put their function there and the real GPU waits for the handler before it moves
+/// on; this one does not wait, so the copies are put back right before the handler runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpInterrupt {
+    pub cpu: u32,
+    /// `(physical address, value)` of each scratch copy.
+    pub scratch: Vec<(u32, u32)>,
+}
+
+impl CpInterrupt {
+    /// Writes the scratch copies back as they were when the interrupt fired.
+    pub fn restore_scratch(&self, mem: &GuestMemory) {
+        for &(addr, val) in &self.scratch {
+            write_scratch(mem, addr, val);
+        }
+    }
+}
+
+fn write_scratch(mem: &GuestMemory, addr: u32, val: u32) {
+    mem.write_be_u32(mem.physical_to_virtual(addr & 0x1FFF_FFFC), val);
+}
+
 fn write_gpu_mem(mem: &GuestMemory, addr: u32, v: u32) {
     let va = mem.physical_to_virtual(addr & 0x1FFF_FFFC);
     mem.write_be_u32(va, gpu_swap(v, addr).swap_bytes());
@@ -1015,11 +1066,50 @@ mod tests {
     }
 
     #[test]
+    fn enabled_scratch_registers_are_mirrored_to_memory() {
+        let mut r = Rig::new();
+        let (va, phys) = r.dword();
+        r.submit(&[
+            make_packet_type0(reg::SCRATCH_UMSK as u16, 2, false),
+            0b10, // only SCRATCH_REG1
+            phys - 4,
+            make_packet_type0(reg::SCRATCH_REG0 as u16, 2, false),
+            0x1111,
+            0x2222,
+        ]);
+        assert_eq!(r.mem.read_be_u32(va - 4), 0, "SCRATCH_REG0 is masked off");
+        assert_eq!(r.mem.read_be_u32(va), 0x2222);
+    }
+
+    #[test]
     fn interrupt_queues_each_cpu_in_the_mask() {
         let mut r = Rig::new();
         r.submit(&[make_packet_type3(pm4_op::INTERRUPT, 1), 0b10_0100]);
-        assert_eq!(r.cp.take_interrupts(), vec![2, 5]);
+        let cpus: Vec<u32> = r.cp.take_interrupts().iter().map(|i| i.cpu).collect();
+        assert_eq!(cpus, vec![2, 5]);
         assert!(r.cp.take_interrupts().is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_restores_the_scratch_copies_it_fired_with() {
+        let mut r = Rig::new();
+        let (va, phys) = r.dword();
+        // A D3D callback: function in SCRATCH_REG1, interrupt, then the function is cleared.
+        r.submit(&[
+            make_packet_type0(reg::SCRATCH_UMSK as u16, 2, false),
+            0b10,
+            phys - 4,
+            make_packet_type0(reg::SCRATCH_REG0 as u16 + 1, 1, false),
+            0x828F_2E10,
+            make_packet_type3(pm4_op::INTERRUPT, 1),
+            0b1,
+            make_packet_type0(reg::SCRATCH_REG0 as u16 + 1, 1, false),
+            0x0BAD_F00D,
+        ]);
+        assert_eq!(r.mem.read_be_u32(va), 0x0BAD_F00D);
+        let irqs = r.cp.take_interrupts();
+        irqs[0].restore_scratch(&r.mem);
+        assert_eq!(r.mem.read_be_u32(va), 0x828F_2E10);
     }
 
     #[test]

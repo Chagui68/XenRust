@@ -99,6 +99,8 @@ pub struct TextureFetch {
     pub swizzle: u32,
     /// Small mip levels share one packed tail tile; see `base_offset`.
     pub packed_mips: bool,
+    /// The mip level the other fields describe: 1 while the base level is not loaded.
+    pub level: u32,
     /// `num_format`: samples are whole numbers (0..65535 for k_16), not 0..1.
     pub integer: bool,
 }
@@ -116,18 +118,34 @@ impl TextureFetch {
             3 => ((d[2] & 0x1FFF) + 1, ((d[2] >> 13) & 0x1FFF) + 1, 6),
             _ => ((d[2] & 0x1FFF) + 1, ((d[2] >> 13) & 0x1FFF) + 1, 1),
         };
+        // Games that stream textures give the base level the mips' address, and 1 as the least
+        // level, until it is loaded (Xenia's GetSubresourcesFromFetchConstant).
+        let (base, mips) = (d[1] & 0xFFFF_F000, d[5] & 0xFFFF_F000);
+        let (least, most) = ((d[4] >> 2) & 0xF, (d[4] >> 6) & 0xF);
+        let streaming = dimension == 1 && mips != 0 && most > 0 && (base == mips || least > 0);
+        let pitch = ((d[0] >> 22) & 0x1FF) << 5;
+        // shortcut: level 1 stands for every mip; read the rest when minification shimmers.
+        let (base, width, height, pitch) = if streaming {
+            let half = |v: u32| (v >> 1).max(1);
+            // Mips are stored as if the texture had power of two sides.
+            let pitch = half(width.next_power_of_two());
+            (mips, half(width), half(height), pitch)
+        } else {
+            (base, width, height, pitch)
+        };
         Self {
             format: d[1] & 0x3F,
             endian: (d[1] >> 6) & 3,
             tiled: d[0] >> 31 != 0,
-            base: d[1] & 0xFFFF_F000,
-            pitch: ((d[0] >> 22) & 0x1FF) << 5,
+            base,
+            pitch,
             width,
             height,
             depth,
             dimension,
             swizzle: (d[3] >> 1) & 0xFFF,
             packed_mips: (d[5] >> 11) & 1 != 0,
+            level: u32::from(streaming),
             integer: d[3] & 1 != 0,
         }
     }
@@ -141,21 +159,19 @@ impl TextureFetch {
         }
     }
 
-    /// Block offset of the base level: with packed mips and a side of 16 texels or less it sits
-    /// in the tail tile, 16 texels down when wider than tall, else 16 right (Xenia's
-    /// `GetPackedMipOffset` for mip 0).
+    /// Block offset of the level: with packed mips and a side of 16 texels or less it sits in the
+    /// tail tile, down when wider than tall, else right: 16 texels for the first level there, 8
+    /// for the next (Xenia's `GetPackedMipOffset` for mips 0 and 1).
     fn base_offset(&self, bw: u32) -> (u32, u32) {
-        let (lw, lh) = (
-            self.width.next_power_of_two().ilog2(),
-            self.height.next_power_of_two().ilog2(),
-        );
-        if !self.packed_mips || lw.min(lh) > 4 {
-            (0, 0)
-        } else if lw > lh {
-            (0, 16 / bw)
-        } else {
-            (16 / bw, 0)
+        let log2 = |v: u32| v.next_power_of_two().ilog2() + self.level;
+        let (lw, lh) = (log2(self.width), log2(self.height));
+        let least = lw.min(lh);
+        if !self.packed_mips || least > 4 + self.level {
+            return (0, 0);
         }
+        let first = least.saturating_sub(4);
+        let at = (16 >> (self.level - first)) / bw;
+        if lw > lh { (0, at) } else { (at, 0) }
     }
 
     /// `(block width in texels, log2 bytes per block)`, `None` for unsupported formats.
@@ -167,7 +183,7 @@ impl TextureFetch {
             26 | 32 | 37 => (1, 3),
             38 => (1, 4),
             18 => (4, 3),
-            19 | 20 => (4, 4),
+            19 | 20 | 49 => (4, 4),
             _ => return None,
         })
     }
@@ -204,8 +220,10 @@ impl TextureFetch {
                 self.slice_stride()? * self.layers() as usize
             }),
             3 => Some(self.slice_stride()? * 6),
+            // Tiled texels are spread over whole 4 KiB pages, however few they are.
             _ => Some(if self.tiled {
-                ((pitch.next_multiple_of(32) * rows.next_multiple_of(32)) << bpb_log2) as usize
+                ((pitch.next_multiple_of(32) * rows.next_multiple_of(32)) << bpb_log2)
+                    .next_multiple_of(4096) as usize
             } else {
                 ((pitch << bpb_log2).next_multiple_of(256) * rows) as usize
             }),
@@ -676,6 +694,11 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
             }
             px
         }
+        // DXN: a BC4 block each for red and green.
+        49 => {
+            let (r, g) = (bc3_alpha(&b[0..8]), bc3_alpha(&b[8..16]));
+            std::array::from_fn(|i| [r[i], g[i], g[i], g[i]])
+        }
         _ => {
             let mut out = [[0; 4]; 16];
             out[0] = texel(format, b);
@@ -816,6 +839,7 @@ mod tests {
                 dimension: 1,
                 swizzle: 2 | (1 << 3) | (5 << 9),
                 packed_mips: false,
+                level: 0,
                 integer: false,
             }
         );
@@ -870,6 +894,7 @@ mod tests {
             // D3D A8R8G8B8: X = B, Y = G, Z = R, W = A after the 8in32 swap.
             swizzle: 2 | (1 << 3) | (3 << 9),
             packed_mips: false,
+            level: 0,
             integer: false,
         }
     }
@@ -922,6 +947,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dxn_block_holds_red_then_green() {
+        // Two BC4 blocks: red 200 (index 0) everywhere, green 50 (index 1) everywhere.
+        let mut b = [0u8; 16];
+        (b[0], b[1]) = (200, 10);
+        (b[8], b[9]) = (90, 50);
+        let ones = (0..16).fold(0u64, |v, i| v | 1 << (3 * i)).to_le_bytes();
+        b[10..16].copy_from_slice(&ones[..6]);
+        assert_eq!(decode_block(49, &b)[5], [200, 50, 50, 50]);
+        let t = TextureFetch {
+            format: 49,
+            ..TextureFetch::default()
+        };
+        assert_eq!(t.block(), Some((4, 4)));
+    }
+
+    #[test]
     fn a_dxt1_block_decodes_its_two_endpoint_colors() {
         // c0 = pure red, c1 = pure blue (c0 > c1: four-color mode); texel (1, 0) uses index 1.
         let block: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0b0000_0100, 0, 0, 0];
@@ -968,6 +1009,43 @@ mod tests {
             rgba[0..4],
             to_rgba8(&texel(0, 0).to_be_bytes(), &argb_fetch(false, 1, 1)).unwrap()[..]
         );
+    }
+
+    /// A tiled 8888 fetch of `w` x `h` with mips `min`..`max` at `mips`, its base at `base`.
+    fn mipped(w: u32, h: u32, (min, max): (u32, u32), base: u32, mips: u32) -> TextureFetch {
+        TextureFetch::decode([
+            1 << 31 | (w.next_multiple_of(32) >> 5) << 22,
+            base | 6,
+            (w - 1) | (h - 1) << 13,
+            0o3210 << 1,
+            min << 2 | max << 6,
+            mips | 1 << 11 | 1 << 9,
+        ])
+    }
+
+    #[test]
+    fn a_texture_still_streaming_in_is_read_from_its_first_loaded_mip() {
+        // Until the big level is loaded Kinect Sports gives both levels the mips' address and
+        // sets the least level to 1.
+        let t = mipped(500, 500, (1, 8), 0x10_0000, 0x10_0000);
+        assert_eq!(
+            (t.base, t.width, t.height, t.pitch),
+            (0x10_0000, 250, 250, 256)
+        );
+        let t = mipped(512, 256, (0, 9), 0x10_0000, 0x20_0000);
+        assert_eq!((t.base, t.width, t.height), (0x10_0000, 512, 256), "loaded");
+        let t = mipped(512, 256, (1, 8), 0x10_0000, 0);
+        assert_eq!(
+            (t.base, t.width, t.height),
+            (0x10_0000, 512, 256),
+            "no mips"
+        );
+        // A 32 texel side has its first mip in the packed tail, 16 texels right.
+        let t = mipped(32, 32, (1, 5), 0x10_0000, 0x10_0000);
+        assert_eq!((t.width, t.height, t.base_offset(1)), (16, 16, (16, 0)));
+        // A 16 texel side has it 8 texels into the tail it shares with the base level.
+        let t = mipped(256, 16, (1, 4), 0x10_0000, 0x10_0000);
+        assert_eq!((t.width, t.height, t.base_offset(4)), (128, 8, (0, 2)));
     }
 
     #[test]

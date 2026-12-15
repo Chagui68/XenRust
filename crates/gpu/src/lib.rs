@@ -1,8 +1,10 @@
 //! Native Xbox 360 Xenos GPU on `wgpu` for XenRust (Steps 6.1–6.4, ADR-011).
 
 pub mod edram;
+pub mod pipelines;
 pub mod pm4;
 pub mod renderer;
+mod sender;
 pub mod shader;
 pub mod texture;
 pub mod translate;

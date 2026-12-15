@@ -45,9 +45,15 @@ pub struct Translated {
 }
 
 pub fn translate(stage: ShaderStage, dwords: &[u32]) -> Translated {
+    translate_flat(stage, dwords, 0)
+}
+
+/// Like [`translate`], the 3D fetches of the fetch constants in `flat` reading 2D textures.
+pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translated {
     let mut g = Gen {
         stage,
         dwords,
+        flat,
         body: String::new(),
         vfetch: BTreeSet::new(),
         vfetch_slices: BTreeMap::new(),
@@ -89,6 +95,8 @@ fn parse_cf(dw: &[u32]) -> Vec<Cf> {
 struct Gen<'a> {
     stage: ShaderStage,
     dwords: &'a [u32],
+    /// Fetch constants whose 3D fetches read a 2D texture.
+    flat: u32,
     body: String,
     vfetch: BTreeSet<u32>,
     vfetch_slices: BTreeMap<u32, Option<VertexFetchSlice>>,
@@ -147,10 +155,23 @@ impl Gen<'_> {
                         self.alu(e.address + k);
                     }
                 }
-                if cond.is_some() {
-                    self.line("}");
+                // A conditional exec-end ends the shader only when it runs: shaders finish with two
+                // complementary ones.
+                match (cond.is_some(), e.end) {
+                    (true, true) => {
+                        self.line(&format!("pc = {END}u;"));
+                        self.line("} else {");
+                        self.line(&format!("pc = {next}u;"));
+                        self.line("}");
+                    }
+                    (true, false) => {
+                        self.line("}");
+                        self.line(&format!("pc = {next}u;"));
+                    }
+                    (false, end) => {
+                        self.line(&format!("pc = {}u;", if end { END } else { next }));
+                    }
                 }
-                self.line(&format!("pc = {}u;", if e.end { END } else { next }));
             }
             Cf::LoopStart {
                 address,
@@ -348,6 +369,7 @@ impl Gen<'_> {
                 let k = t.const_index;
                 let dim = match t.dimension {
                     0 | 1 => 1,
+                    2 if self.flat >> k & 1 != 0 => 1,
                     d => d,
                 };
                 self.textures.insert(TextureUse {
@@ -677,6 +699,7 @@ impl Gen<'_> {
         let dst = match (self.stage, alu.vector_dest) {
             (ShaderStage::Vertex, n @ 0..=15) => format!("oi[{n}]"),
             (ShaderStage::Vertex, 62) => "opos".into(),
+            (ShaderStage::Vertex, 63) => "osize".into(),
             (ShaderStage::Pixel, n @ 0..=3) => format!("oc[{n}]"),
             (ShaderStage::Pixel, 61) => {
                 self.writes_depth = true;
@@ -725,7 +748,7 @@ impl Gen<'_> {
             };
             let _ = write!(
                 w,
-                "struct PsOut {{\n  @location(0) c0: vec4<f32>,\n  @location(1) c1: vec4<f32>,\n  @location(2) c2: vec4<f32>,\n  @location(3) c3: vec4<f32>,\n{depth}}}\n\n@fragment\nfn main(input: VsOut) -> PsOut {{\n"
+                "struct PsOut {{\n  @location(0) c0: vec4<f32>,\n  @location(1) c1: vec4<f32>,\n  @location(2) c2: vec4<f32>,\n  @location(3) c3: vec4<f32>,\n{depth}}}\n\n@fragment\nfn main(input: VsOut, @builtin(front_facing) front: bool) -> PsOut {{\n"
             );
         } else {
             w.push_str(VS_ENTRY);
@@ -736,11 +759,12 @@ impl Gen<'_> {
             for i in 0..16 {
                 let _ = writeln!(w, "  r[{i}] = input.i{i};");
             }
+            w.push_str(PARAM_GEN);
             w.push_str("  var oc: array<vec4<f32>, 4>;\n  var odepth = vec4<f32>(input.pos.z);\n");
         } else {
             w.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
             w.push_str(
-                "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n",
+                "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n  var osize = vec4<f32>(-1.0);\n",
             );
         }
         w.push_str("  loop {\n    if pc >= ");
@@ -754,7 +778,7 @@ impl Gen<'_> {
                 w.push_str("  out.depth = odepth.x;\n");
             }
         } else {
-            w.push_str("  return VsRaw(opos, oi);\n}\n");
+            w.push_str("  return VsRaw(opos, oi, osize.x);\n}\n");
         }
         if pixel {
             w.push_str("  return out;\n}\n");
@@ -886,6 +910,14 @@ struct Draw {
   // x: alpha test function (Xenos CompareFunction), y: reference as f32 bits,
   // z: PA_CL_VTE_CNTL bits 8-10.
   alpha: vec4<u32>,
+  // Points and lines. xy: clip space per guest pixel, zw: size in pixels (lines: z) where the
+  // vertex shader gives none.
+  size: vec4<f32>,
+  // x: register of the generated pixel parameter (none from 16 on), y: 1 points, 2 lines,
+  // zw: smallest and largest size a vertex shader may give, as f32 bits.
+  expand: vec4<u32>,
+  // xy: guest pixels per host pixel, zw: window offset.
+  pixel: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
@@ -962,10 +994,21 @@ struct VsOut {
 
 ";
 
+/// Xenos' generated parameter: pixel position (the sign of x tells back faces, the sign of y
+/// points) and the place inside a point sprite, which the vertex entry point left there.
+const PARAM_GEN: &str = r"  if draw.expand.x < 16u {
+    let at = abs(floor(input.pos.xy * draw.pixel.xy) - draw.pixel.zw);
+    let point = draw.expand.y == 1u;
+    let place = select(vec2<f32>(0.0), r[draw.expand.x].xy, point);
+    r[draw.expand.x] = vec4<f32>(select(-at.x, at.x, front || point), select(at.y, -at.y, point), place);
+  }
+";
+
 /// The vertex entry point: `vlist[vertex_index]` is a guest vertex index, or, with bit 31 set,
 /// corner `(e >> 28) & 3` of the second triangle of the rectangle whose three vertices start at
-/// `vlist[e & 0x0FFFFFFF]`. Then Xenia's `vtx_*_fmt` fixups and the guest-to-host NDC transform.
-const VS_ENTRY: &str = r"struct VsRaw { pos: vec4<f32>, oi: array<vec4<f32>, 16> }
+/// `vlist[e & 0x0FFFFFFF]`, or, with bit 30 set too, corner `(e >> 28) & 3` of the quad that shows
+/// the point, or the line to the next entry, there. Then Xenia's `vtx_*_fmt` fixups and the guest-to-host NDC transform.
+const VS_ENTRY: &str = r"struct VsRaw { pos: vec4<f32>, oi: array<vec4<f32>, 16>, size: f32 }
 @group(0) @binding(3) var<storage, read> vlist: array<u32>;
 
 // Xenia's rectangle list geometry shader: the fourth corner mirrors the vertex opposite the
@@ -991,24 +1034,52 @@ fn rect_vertex(v0: VsRaw, v1: VsRaw, v2: VsRaw, sel: u32) -> VsRaw {
   return o;
 }
 
-@vertex
-fn main(@builtin(vertex_index) n: u32) -> VsOut {
-  let e = vlist[n];
-  var v: VsRaw;
-  if (e & 0x80000000u) == 0u {
-    v = xvs(e);
-  } else {
-    let k = e & 0x0FFFFFFFu;
-    v = rect_vertex(xvs(vlist[k]), xvs(vlist[k + 1u]), xvs(vlist[k + 2u]), (e >> 28u) & 3u);
-  }
-  var p = v.pos;
+// Xenia's vtx_*_fmt fixups and the guest-to-host NDC transform.
+fn host_position(raw: vec4<f32>) -> vec4<f32> {
+  var p = raw;
   // draw.alpha.z: PA_CL_VTE_CNTL bits 8-10 (vtx_xy_fmt, vtx_z_fmt, vtx_w0_fmt).
   let fl = draw.alpha.z;
   if (fl & 4u) == 0u { p.w = 1.0 / p.w; }
   if (fl & 1u) != 0u { p = vec4<f32>(p.xy * p.w, p.zw); }
   if (fl & 2u) != 0u { p.z = p.z * p.w; }
+  return vec4<f32>(p.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * p.w, p.w);
+}
+
+@vertex
+fn main(@builtin(vertex_index) n: u32) -> VsOut {
+  let e = vlist[n];
+  var v: VsRaw;
   var out: VsOut;
-  out.pos = vec4<f32>(p.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * p.w, p.w);
+  let k = e & 0x0FFFFFFFu;
+  let corner = vec2<u32>((e >> 28u) & 1u, (e >> 29u) & 1u);
+  if (e & 0x80000000u) == 0u {
+    v = xvs(e);
+    out.pos = host_position(v.pos);
+  } else if (e & 0x40000000u) == 0u {
+    v = rect_vertex(xvs(vlist[k]), xvs(vlist[k + 1u]), xvs(vlist[k + 2u]), (e >> 28u) & 3u);
+    out.pos = host_position(v.pos);
+  } else if draw.expand.y == 1u {
+    v = xvs(vlist[k]);
+    out.pos = host_position(v.pos);
+    var size = draw.size.zw;
+    if v.size >= 0.0 {
+      size = vec2<f32>(clamp(v.size, bitcast<f32>(draw.expand.z), bitcast<f32>(draw.expand.w)));
+    }
+    let side = vec2<f32>(corner) - 0.5;
+    out.pos += vec4<f32>(side * vec2<f32>(1.0, -1.0) * size * draw.size.xy * out.pos.w, 0.0, 0.0);
+    if draw.expand.x < 16u { v.oi[draw.expand.x] = vec4<f32>(vec2<f32>(corner), 0.0, 0.0); }
+  } else {
+    let other = xvs(vlist[k + 1u - corner.x]);
+    v = xvs(vlist[k + corner.x]);
+    out.pos = host_position(v.pos);
+    let far = host_position(other.pos);
+    // shortcut: a line that crosses the camera plane gets a wrong angle, clip it if one shows.
+    let along = (far.xy / far.w - out.pos.xy / out.pos.w) / draw.size.xy;
+    let across = vec2<f32>(-along.y, along.x) / max(length(along), 1e-6);
+    // Both ends see the line from their own side: the same corner must be on the same side.
+    let side = (f32(corner.y) - 0.5) * select(1.0, -1.0, corner.x == 1u) * draw.size.z;
+    out.pos += vec4<f32>(across * side * draw.size.xy * out.pos.w, 0.0, 0.0);
+  }
   out.i0 = v.oi[0]; out.i1 = v.oi[1]; out.i2 = v.oi[2]; out.i3 = v.oi[3];
   out.i4 = v.oi[4]; out.i5 = v.oi[5]; out.i6 = v.oi[6]; out.i7 = v.oi[7];
   out.i8 = v.oi[8]; out.i9 = v.oi[9]; out.i10 = v.oi[10]; out.i11 = v.oi[11];
@@ -1118,6 +1189,26 @@ mod tests {
                 dimension: 1
             }]
         );
+    }
+
+    #[test]
+    fn a_conditional_exec_end_only_ends_the_shader_when_it_runs() {
+        // cexece b130: oC0 = r0; cexece !b130: oC0 = r1. Kinect Sports' materials end like this,
+        // the tone-mapped colour or the plain one: ending at the first leaves the colour unset.
+        let cexece = |slot: u32, value: u32| (slot | 1 << 12, 4 << 12 | 130 << 2 | value << 10);
+        let ((lo0, hi0), (lo1, hi1)) = (cexece(1, 1), cexece(2, 0));
+        let mut dw = vec![lo0, hi0 | lo1 << 16, lo1 >> 16 | hi1 << 16];
+        dw.extend(mov(0, 0, true));
+        dw.extend(mov(0, 1, true));
+        let t = translate(ShaderStage::Pixel, &dw);
+        validate(&t);
+        let first = t.wgsl.rsplit("case 0u: {").next().unwrap();
+        let first = first.split("case 1u: {").next().unwrap();
+        let lines: Vec<&str> = first.lines().map(str::trim).collect();
+        let else_at = lines.iter().position(|l| *l == "} else {");
+        let else_at = else_at.unwrap_or_else(|| panic!("no else:\n{first}"));
+        assert_eq!(lines[else_at - 1], "pc = 65535u;", "{first}");
+        assert_eq!(lines[else_at + 1], "pc = 1u;", "{first}");
     }
 
     #[test]
