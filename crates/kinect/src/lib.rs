@@ -120,11 +120,19 @@ impl Kinect {
                 // size of a person (a wreath on the wall) is dropped so the real player is found.
                 let s = match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
                     Some((_, Some(s))) if fusion::is_person(&s) => Some(s),
+                    Some((p, None)) => {
+                        let s = joints::skeleton_from_pose(p);
+                        if fusion::is_person(&s) {
+                            Some(s)
+                        } else {
+                            self.pose.reject();
+                            None
+                        }
+                    }
                     Some((_, Some(_))) => {
                         self.pose.reject();
                         None
                     }
-                    Some((p, None)) => Some(joints::skeleton_from_pose(p)),
                     None => None,
                 };
                 // Once a second: the motor may have tilted the camera (Kinect Config).
@@ -144,6 +152,9 @@ impl Kinect {
                 (f, Some(nui))
             }
         };
+        if self.tracker.lost_to_other {
+            self.pose.release();
+        }
         Ok(KinectFrame {
             skeletons,
             rgb,
@@ -207,23 +218,93 @@ pub fn describe(f: &SkeletonFrame) -> String {
     )
 }
 
+/// A fake player's hand over time (`XENRUST_FAKE_PLAYER=45:-0.2/-0.95,50:down`): from each second
+/// on, the right hand goes to `x/y` or `x/y/z` as in [`hand_at_player`], or hangs down; three more
+/// numbers place the left hand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandScript(Vec<(f32, Option<[f32; 6]>)>);
+
+/// Both hands down, right then left.
+const HANGING: [f32; 6] = [-0.25, 0.1, 0.0, 0.25, 0.1, 0.0];
+
+impl HandScript {
+    pub fn parse(text: &str) -> Option<Self> {
+        let step = |s: &str| {
+            let (t, place) = s.split_once(':')?;
+            let place = if place == "down" {
+                None
+            } else {
+                let at: Vec<f32> = place
+                    .split('/')
+                    .map(|v| v.parse().ok())
+                    .collect::<Option<_>>()?;
+                match at[..] {
+                    [x, y] => Some([x, y, -0.33, HANGING[3], HANGING[4], HANGING[5]]),
+                    [x, y, z] => Some([x, y, z, HANGING[3], HANGING[4], HANGING[5]]),
+                    [x, y, z, lx, ly, lz] => Some([x, y, z, lx, ly, lz]),
+                    _ => return None,
+                }
+            };
+            Some((t.parse().ok()?, place))
+        };
+        text.split(',').map(step).collect::<Option<_>>().map(Self)
+    }
+
+    /// The player `t` seconds in. The hand takes half a second to reach its next place.
+    pub fn player(&self, t: f32) -> SkeletonFrame {
+        let n = self.0.partition_point(|s| s.0 <= t);
+        let sway = standing_player(t * std::f32::consts::TAU);
+        let Some(&(since, to)) = n.checked_sub(1).map(|i| &self.0[i]) else {
+            return sway;
+        };
+        let from = n.checked_sub(2).and_then(|i| self.0[i].1);
+        let k = ((t - since) / 0.5).min(1.0);
+        if to.is_none() && (from.is_none() || k >= 1.0) {
+            return sway;
+        }
+        let (a, b) = (from.unwrap_or(HANGING), to.unwrap_or(HANGING));
+        // A still hand shakes a little, like a real one.
+        let shake = 0.005 * (t * 5.0).sin();
+        let mut at = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k);
+        at[0] += shake;
+        hand_at_player(at)
+    }
+}
+
 /// The standing player with the right hand up in front of the chest, circling once per
 /// `2 * PI` of `phase` (`XENRUST_FAKE_PLAYER=hand`): the gesture that takes the menu cursor.
 pub fn hand_up_player(phase: f32) -> SkeletonFrame {
-    let mut pose = joints::synthetic(2.5, 0.0);
     let (x, y) = (-0.25 + 0.2 * phase.cos(), -0.45 + 0.2 * phase.sin());
+    hand_at_player([x, y, -0.33, HANGING[3], HANGING[4], HANGING[5]])
+}
+
+/// The standing player with the right hand at `x`, `y`, `z`: metres from the hips, `x` negative to
+/// the person's right, `y` negative up (the shoulders are at -0.5, the top of the head at about
+/// -0.8), `z` negative towards the camera. Then the same for the left hand.
+pub fn hand_at_player(at: [f32; 6]) -> SkeletonFrame {
+    let mut pose = joints::synthetic(2.5, 0.0);
     // MediaPipe right arm: elbow 14, wrist 16, hand points 18/20/22; x < 0 is the person's right.
-    for (i, dx, dy, z) in [
-        (14, -0.05, 0.25, -0.1),
-        (16, 0.0, 0.0, -0.3),
-        (18, 0.0, -0.08, -0.33),
-        (20, 0.0, -0.08, -0.33),
-        (22, 0.02, -0.05, -0.33),
-    ] {
-        let (wx, wy) = (x + dx, y + dy);
-        pose.world[i] = [wx, wy, z];
-        pose.image[i].x = (320.0 + wx * joints::FOCAL_PX / 2.5) / pose::WIDTH as f32;
-        pose.image[i].y = (240.0 + wy * joints::FOCAL_PX / 2.5) / pose::HEIGHT as f32;
+    // The left arm's points are the odd numbers before them.
+    for (arm, out) in [(1, -1.0), (0, 1.0)] {
+        let hand = &at[(1 - arm) * 3..];
+        let (x, y, z) = (hand[0], hand[1], hand[2]);
+        // The elbow hangs below the middle of the arm as far as 28 cm bones let it.
+        let (sx, sy) = (-0.2 * out, -0.5);
+        let reach = ((x - sx).powi(2) + (y - sy).powi(2) + z * z) / 4.0;
+        let drop = (0.28f32.powi(2) - reach).max(0.0).sqrt();
+        let elbow = ((sx - x) / 2.0 * out, (sy - y) / 2.0 + drop);
+        for (i, dx, dy, z) in [
+            (13, elbow.0, elbow.1, z * 0.5),
+            (15, 0.0, 0.0, z * 0.9),
+            (17, 0.0, -0.08, z),
+            (19, 0.0, -0.08, z),
+            (21, -0.02, -0.05, z),
+        ] {
+            let (wx, wy) = (x + dx * out, y + dy);
+            pose.world[i + arm] = [wx, wy, z];
+            pose.image[i + arm].x = (320.0 + wx * joints::FOCAL_PX / 2.5) / pose::WIDTH as f32;
+            pose.image[i + arm].y = (240.0 + wy * joints::FOCAL_PX / 2.5) / pose::HEIGHT as f32;
+        }
     }
     Tracker::default().frame(&[pose], 0.033)
 }
@@ -262,6 +343,21 @@ mod tests {
             "{line}"
         );
         assert_eq!(describe(&SkeletonFrame::default()), "nobody in view");
+    }
+
+    #[test]
+    fn a_hand_script_raises_the_hand_above_the_head_and_lowers_it() {
+        use frame::joint::{HAND_R, HEAD};
+        assert_eq!(HandScript::parse("hand"), None);
+        assert_eq!(HandScript::parse("3:0.1"), None);
+        let script = HandScript::parse("3:-0.2/-0.95,5:down").unwrap();
+        let above = |t: f32| {
+            let s = script.player(t).skeletons[0];
+            s.joints[HAND_R][1] - s.joints[HEAD][1]
+        };
+        assert!(above(2.9) < -0.5, "hanging at first");
+        assert!(above(3.6) > 0.1, "up: {}", above(3.6));
+        assert!(above(5.6) < -0.5, "down again");
     }
 
     #[test]

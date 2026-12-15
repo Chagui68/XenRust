@@ -10,9 +10,12 @@ use crate::pose::Pose;
 pub const GRAVITY: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 /// Time constant of the floor height smoothing, in seconds.
 pub const FLOOR_TAU_S: f32 = 1.0;
-/// How long nobody must be seen before the player's tracking id is released. Pose tracking
-/// drops a frame or two on fast moves; the game must not see a new player for that.
-pub const LOST_AFTER_S: f32 = 0.5;
+/// How long the player must not be seen before their tracking id is released. Pose tracking
+/// drops frames on fast moves, or reads someone who walks past; the game must not see a new
+/// player for that (Kinect Sports asks who plays again, in the middle of a match).
+pub const LOST_AFTER_S: f32 = 2.0;
+/// Nobody moves this far (metres, over the floor) between two frames: it is another person.
+const JUMP_M: f32 = 0.7;
 /// Hip depth (Z) jitter deadband (metres): `px_per_m` pixel noise easily swings raw Z by 5-12 cm
 /// frame-to-frame when standing still; damping below this eliminates whole-body depth pumping.
 const Z_DEADBAND_M: f32 = 0.15;
@@ -39,6 +42,8 @@ pub struct Tracker {
     tracking_id: Option<u32>,
     last_id: u32,
     missing_s: f32,
+    /// The last frame showed someone who is not the player: look for the player again.
+    pub lost_to_other: bool,
     /// Floor height below the camera (plane d), once someone was seen.
     floor_d: Option<f32>,
     /// Filtered hip depth (metres) for the currently tracked player.
@@ -71,7 +76,14 @@ impl Tracker {
             ..Default::default()
         };
         let dt = dt_s.clamp(0.001, 0.25);
-        if let Some(mut s) = s {
+        let known = self.tracking_id.and(self.filt_joints);
+        self.lost_to_other = s.is_some_and(|s| {
+            known.is_some_and(|j| {
+                let at = j[joint::HIP_CENTER];
+                (s.position[0] - at[0]).hypot(s.position[2] - at[2]) > JUMP_M
+            })
+        });
+        if let Some(mut s) = s.filter(|_| !self.lost_to_other) {
             self.missing_s = 0.0;
             s.tracking_id = *self.tracking_id.get_or_insert_with(|| {
                 self.last_id += 1;
@@ -201,10 +213,34 @@ mod tests {
         let p = [synthetic(2.5, 0.0)];
         let a = t.frame(&p, 0.033).skeletons[0].tracking_id;
         assert_eq!(t.frame(&p, 0.033).skeletons[0].tracking_id, a);
-        t.frame(&[], 0.3);
+        t.frame(&[], LOST_AFTER_S);
         t.frame(&[], 0.3);
         let b = t.frame(&p, 0.033).skeletons[0].tracking_id;
         assert!(a != 0 && b != 0 && b != a);
+    }
+
+    #[test]
+    fn someone_else_in_view_is_not_the_player() {
+        // One frame the pose model reads the person who walks past instead of the player.
+        let mut t = Tracker::default();
+        let (player, passer) = (synthetic(2.5, 0.0), synthetic(3.6, 0.0));
+        let id = t.frame(std::slice::from_ref(&player), 0.033).skeletons[0].tracking_id;
+        let f = t.frame(std::slice::from_ref(&passer), 0.033);
+        assert_eq!(
+            f.skeletons[0].state, 0,
+            "the game must not see the player jump"
+        );
+        assert!(t.lost_to_other, "the camera looks for the player again");
+        let f = t.frame(std::slice::from_ref(&player), 0.033);
+        assert_eq!((f.skeletons[0].state, f.skeletons[0].tracking_id), (2, id));
+        assert!(!t.lost_to_other);
+        // The player left for good: the other person plays, as someone new.
+        let mut f = t.frame(std::slice::from_ref(&passer), 0.033);
+        for _ in 0..80 {
+            f = t.frame(std::slice::from_ref(&passer), 0.033);
+        }
+        assert_eq!(f.skeletons[0].state, 2);
+        assert_ne!(f.skeletons[0].tracking_id, id);
     }
 
     #[test]

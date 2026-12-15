@@ -371,6 +371,11 @@ pub struct PoseEstimator {
     prev: Vec<(Rect, Smoother)>,
     smooth: bool,
     frame: u64,
+    /// Where the player was last seen and on which frame, and the same one frame earlier.
+    last: Option<(Rect, u64)>,
+    before: Option<(Rect, u64)>,
+    /// The detector's last scan showed someone who could take over.
+    rival_seen: bool,
     /// Regions found to hold no person, skipped by the detector until the frame given.
     ignored: Vec<(Rect, u64)>,
 }
@@ -404,15 +409,46 @@ fn overlaps(rois: &[(Rect, Smoother)], r: &Rect) -> bool {
         .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING) // NaN keeps the ROI, as in C++
 }
 
+/// How far from the middle of the picture the play area ends.
+const PLAY_AREA: f32 = 0.25;
+/// Frames a lost player is looked for where they were before anyone else may play (2 s).
+const LOOK_FOR: u64 = 60;
+
+/// Whether `r` stands clearly more in the play area than the tracked person `o`, who left it.
+fn takes_over(r: &Rect, o: &Rect) -> bool {
+    (o.xc - 0.5).abs() > PLAY_AREA && play_score(r) > 1.3 * play_score(o)
+}
+
+/// Whether the detector sees someone nobody tracks who could take over from a tracked person.
+fn rival(tracked: &[(Rect, Smoother)], det: &[Rect]) -> bool {
+    det.iter()
+        .any(|r| !overlaps(tracked, r) && tracked.iter().any(|(o, _)| takes_over(r, o)))
+}
+
+/// The detections that may be the player, likeliest first: those where the player was `last`
+/// seen, or without one whoever stands most in the play area (the detector's own order is how
+/// sure it is of each person, so someone sitting at the back could come first).
+fn by_likelihood(mut det: Vec<Rect>, last: Option<Rect>) -> Vec<Rect> {
+    let Some(l) = last else {
+        det.sort_by(|a, b| play_score(b).total_cmp(&play_score(a)));
+        return det;
+    };
+    let far = |r: &Rect| (r.xc - l.xc).hypot(r.yc - l.yc);
+    det.retain(|r| far(r) < 0.75 * l.w.max(0.3));
+    det.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    det
+}
+
 /// AssociationNormRectCalculator, except that a tracked person keeps their ROI (MediaPipe lets a
 /// detection replace the tracked ROI it overlaps: with a free slot, a jumpier detector ROI every
-/// frame). A person nobody tracks takes a free slot or, standing clearly more in the play area,
-/// the slot of whoever stands least in it: a new player who steps in is read afresh (own ROI and
-/// smoothing) instead of the camera staying on someone who stepped aside.
+/// frame). A person nobody tracks takes a free slot or, when `take_over`, the slot of whoever
+/// left the play area: a new player who steps in is read afresh (own ROI and smoothing) instead
+/// of the camera staying on someone who stepped aside.
 fn associate(
     tracked: Vec<(Rect, Smoother)>,
     det: Vec<Rect>,
     num_poses: usize,
+    take_over: bool,
 ) -> Vec<(Rect, Smoother)> {
     let mut rois: Vec<(Rect, Smoother)> = Vec::new();
     for (r, sm) in tracked {
@@ -430,7 +466,8 @@ fn associate(
         } else if let Some(weakest) = rois
             .iter_mut()
             .min_by(|a, b| play_score(&a.0).total_cmp(&play_score(&b.0)))
-            && play_score(&r) > 1.3 * play_score(&weakest.0)
+            && take_over
+            && takes_over(&r, &weakest.0)
         {
             *weakest = (r, Smoother::default());
         }
@@ -572,6 +609,9 @@ impl PoseEstimator {
             // smoothing, or a second player's avatar shakes.
             smooth: true,
             frame: 0,
+            last: None,
+            before: None,
+            rival_seen: false,
             ignored: Vec::new(),
         })
     }
@@ -583,6 +623,13 @@ impl PoseEstimator {
         let until = self.frame + 150;
         self.ignored
             .extend(self.prev.drain(..).map(|(r, _)| (r, until)));
+    }
+
+    /// Drops the person being tracked, who is not the player (the caller's position check found),
+    /// and looks for the player where they were before.
+    pub fn release(&mut self) {
+        self.prev.clear();
+        self.last = self.before;
     }
 
     /// PoseDetectorGraph: whole frame -> expanded pose ROIs, best detection first.
@@ -737,11 +784,8 @@ impl PoseEstimator {
         // The detector runs while nobody is tracked, and every DETECT_EVERY frames to find
         // people who step in (even with every slot taken).
         self.frame += 1;
-        let mut det = if should_detect(self.frame, self.prev.len(), self.num_poses) {
-            self.detect(rgb)?
-        } else {
-            Vec::new()
-        };
+        let scan = should_detect(self.frame, self.prev.len(), self.num_poses);
+        let mut det = if scan { self.detect(rgb)? } else { Vec::new() };
         let frame = self.frame;
         self.ignored.retain(|&(_, until)| frame < until);
         det.retain(|r| {
@@ -750,7 +794,23 @@ impl PoseEstimator {
                 .iter()
                 .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING)
         });
-        let rois = associate(std::mem::take(&mut self.prev), det, self.num_poses);
+        if self.prev.is_empty() && self.num_poses == 1 {
+            let last = self.last.filter(|&(_, seen)| frame < seen + LOOK_FOR);
+            det = by_likelihood(det, last.map(|(r, _)| r));
+        }
+        // Twice running: the player may only have stepped to the side for a moment.
+        let rival = scan && rival(&self.prev, &det);
+        let take_over = rival && self.rival_seen;
+        if scan {
+            self.rival_seen = rival;
+        }
+        self.before = self.last;
+        let rois = associate(
+            std::mem::take(&mut self.prev),
+            det,
+            self.num_poses,
+            take_over,
+        );
         let mut poses = Vec::new();
         for (roi, mut sm) in rois {
             // A person the landmarker loses drops their smoothing with their ROI.
@@ -759,6 +819,9 @@ impl PoseEstimator {
                     sm.apply(&mut pose, n, ts_ms);
                 }
                 poses.push(pose);
+                if poses.len() == 1 {
+                    self.last = Some((n, frame));
+                }
                 self.prev.push((n, sm));
             }
         }
@@ -849,24 +912,36 @@ mod tests {
         let got = |out: Vec<(Rect, Smoother)>| -> Vec<(f32, bool)> {
             out.iter().map(|(r, s)| (r.xc, !s.vis.is_empty())).collect()
         };
-        // One slot. The old player stepped aside, a new one is in the middle: read the new one.
+        // One slot. The old player stepped aside, a new one is in the middle: read the new one,
+        // once the detector has seen it so twice running.
+        assert!(rival(&[old(0.85, 0.5)], &[r(0.5, 0.5)]));
         assert_eq!(
-            got(associate(vec![old(0.85, 0.5)], vec![r(0.5, 0.5)], 1)),
+            got(associate(vec![old(0.85, 0.5)], vec![r(0.5, 0.5)], 1, false)),
+            [(0.85, true)]
+        );
+        assert_eq!(
+            got(associate(vec![old(0.85, 0.5)], vec![r(0.5, 0.5)], 1, true)),
             [(0.5, false)]
+        );
+        // The player is still in the play area: someone nearer the camera does not take over.
+        assert!(!rival(&[old(0.6, 0.4)], &[r(0.3, 0.9)]));
+        assert_eq!(
+            got(associate(vec![old(0.6, 0.4)], vec![r(0.3, 0.9)], 1, true)),
+            [(0.6, true)]
         );
         // The player stays in the middle; someone at the side does not take over.
         assert_eq!(
-            got(associate(vec![old(0.5, 0.5)], vec![r(0.85, 0.5)], 1)),
+            got(associate(vec![old(0.5, 0.5)], vec![r(0.85, 0.5)], 1, true)),
             [(0.5, true)]
         );
         // The detector sees the tracked player again: keep their ROI and smoothing.
         assert_eq!(
-            got(associate(vec![old(0.5, 0.5)], vec![r(0.52, 0.5)], 1)),
+            got(associate(vec![old(0.5, 0.5)], vec![r(0.52, 0.5)], 1, true)),
             [(0.5, true)]
         );
         // Two slots: the second person is added.
         assert_eq!(
-            got(associate(vec![old(0.5, 0.4)], vec![r(0.85, 0.4)], 2)),
+            got(associate(vec![old(0.5, 0.4)], vec![r(0.85, 0.4)], 2, true)),
             [(0.5, true), (0.85, false)]
         );
         // Two slots taken by the player and someone at the edge: a new player near the middle
@@ -875,10 +950,34 @@ mod tests {
             got(associate(
                 vec![old(0.5, 0.4), old(0.1, 0.3)],
                 vec![r(0.8, 0.4)],
-                2
+                2,
+                true
             )),
             [(0.5, true), (0.8, false)]
         );
+    }
+
+    #[test]
+    fn a_lost_player_is_looked_for_where_they_were() {
+        let r = |xc: f32, w: f32| Rect {
+            xc,
+            yc: 0.5,
+            w,
+            h: w * IMG_W / IMG_H,
+            rot: 0.0,
+        };
+        let order = |last: Option<Rect>, det: Vec<Rect>| -> Vec<f32> {
+            by_likelihood(det, last).iter().map(|r| r.xc).collect()
+        };
+        // The detector is surer of the person at the side, but the player was in the middle.
+        assert_eq!(
+            order(Some(r(0.5, 0.4)), vec![r(0.9, 0.7), r(0.55, 0.4)]),
+            [0.55]
+        );
+        // Nobody near where the player was: wait for them instead of taking someone else.
+        assert!(order(Some(r(0.2, 0.3)), vec![r(0.9, 0.7)]).is_empty());
+        // No player yet: whoever stands most in the play area, not the detector's favourite.
+        assert_eq!(order(None, vec![r(0.9, 0.3), r(0.5, 0.5)]), [0.5, 0.9]);
     }
 
     /// Cost per frame of tracking 2 people vs 1 on the recording, with the runtime backend:

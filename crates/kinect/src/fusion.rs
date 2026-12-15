@@ -19,8 +19,10 @@ const T: [f32; 3] = [0.019_985, -0.000_744, -0.010_917];
 /// A measured joint more than this off where the body model puts it hit something else (an arm
 /// behind the back, the wall through a gap): the model's depth is used instead.
 const OCCLUDED_M: f32 = 0.35;
-/// Neighbouring silhouette pixels differ by less than this (millimetres).
+/// Neighbouring silhouette pixels differ by less than this (millimetres) on torso/arms.
 const EDGE_MM: i32 = 60;
+/// Tighter depth step (millimetres) below knee height so objects touching a foot do not bleed in.
+const LOWER_EDGE_MM: i32 = 35;
 
 /// Depth (millimetres, depth camera picture) seen from the colour camera: each colour pixel
 /// gets the nearest depth that lands on it, 0 where none does.
@@ -142,42 +144,48 @@ pub fn nui_depth(depth_mm: &[u16], s: Option<&Skeleton>, slot: usize, up: [f32; 
     out
 }
 
-/// A silhouette pixel is at most this far from one of the skeleton's bones: a wall, the floor or
-/// furniture touching the player is not the player (a side wall showed up as part of the player).
-const BODY_M: f32 = 0.3;
-
-const BONES: [(usize, usize); 19] = [
-    (joint::HIP_CENTER, joint::SPINE),
-    (joint::SPINE, joint::SHOULDER_CENTER),
-    (joint::SHOULDER_CENTER, joint::HEAD),
-    (joint::SHOULDER_CENTER, joint::SHOULDER_L),
-    (joint::SHOULDER_L, joint::ELBOW_L),
-    (joint::ELBOW_L, joint::WRIST_L),
-    (joint::WRIST_L, joint::HAND_L),
-    (joint::SHOULDER_CENTER, joint::SHOULDER_R),
-    (joint::SHOULDER_R, joint::ELBOW_R),
-    (joint::ELBOW_R, joint::WRIST_R),
-    (joint::WRIST_R, joint::HAND_R),
-    (joint::HIP_CENTER, joint::HIP_L),
-    (joint::HIP_L, joint::KNEE_L),
-    (joint::KNEE_L, joint::ANKLE_L),
-    (joint::ANKLE_L, joint::FOOT_L),
-    (joint::HIP_CENTER, joint::HIP_R),
-    (joint::HIP_R, joint::KNEE_R),
-    (joint::KNEE_R, joint::ANKLE_R),
-    (joint::ANKLE_R, joint::FOOT_R),
+/// Skeleton bones and the maximum 3D distance (metres) a silhouette pixel may sit from each
+/// bone's centerline: wide enough on the torso for chest and clothing, tight on shins and feet
+/// so floor clutter or furniture touching a foot stays out of the player's Kinect image.
+const BONES: [(usize, usize, f32); 19] = [
+    (joint::HIP_CENTER, joint::SPINE, 0.28),
+    (joint::SPINE, joint::SHOULDER_CENTER, 0.28),
+    (joint::SHOULDER_CENTER, joint::HEAD, 0.22),
+    (joint::SHOULDER_CENTER, joint::SHOULDER_L, 0.24),
+    (joint::SHOULDER_L, joint::ELBOW_L, 0.17),
+    (joint::ELBOW_L, joint::WRIST_L, 0.14),
+    (joint::WRIST_L, joint::HAND_L, 0.14),
+    (joint::SHOULDER_CENTER, joint::SHOULDER_R, 0.24),
+    (joint::SHOULDER_R, joint::ELBOW_R, 0.17),
+    (joint::ELBOW_R, joint::WRIST_R, 0.14),
+    (joint::WRIST_R, joint::HAND_R, 0.14),
+    (joint::HIP_CENTER, joint::HIP_L, 0.24),
+    (joint::HIP_L, joint::KNEE_L, 0.17),
+    (joint::KNEE_L, joint::ANKLE_L, 0.115),
+    (joint::ANKLE_L, joint::FOOT_L, 0.08),
+    (joint::HIP_CENTER, joint::HIP_R, 0.24),
+    (joint::HIP_R, joint::KNEE_R, 0.17),
+    (joint::KNEE_R, joint::ANKLE_R, 0.115),
+    (joint::ANKLE_R, joint::FOOT_R, 0.08),
 ];
 
-/// True when Kinect-space point `p` is within BODY_M of one of `s`'s bones.
+/// True when Kinect-space point `p` is within the bone's body radius of one of `s`'s bones.
 fn near_bone(s: &Skeleton, p: [f32; 3]) -> bool {
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    BONES.iter().any(|&(a, b)| {
+    BONES.iter().any(|&(a, b, r)| {
+        // Distal foot bones whose tip was only guessed (occluded / off-frame) tighten slightly so
+        // nearby objects do not attach to an inferred foot position.
+        let radius = if (b == joint::FOOT_L || b == joint::FOOT_R) && s.joint_states[b] != 2 {
+            0.06
+        } else {
+            r
+        };
         let (a, b) = (s.joints[a], s.joints[b]);
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
         let t = (dot(ap, ab) / dot(ab, ab).max(1e-6)).clamp(0.0, 1.0);
         let off = [ap[0] - t * ab[0], ap[1] - t * ab[1], ap[2] - t * ab[2]];
-        dot(off, off) < BODY_M * BODY_M
+        dot(off, off) < radius * radius
     })
 }
 
@@ -185,24 +193,41 @@ fn near_bone(s: &Skeleton, p: [f32; 3]) -> bool {
 /// connected to `s`'s torso and close to its bones.
 fn silhouette(depth_mm: &[u16], s: &Skeleton, up: [f32; 3], mask: &mut [bool]) {
     let height = |p: [f32; 3]| p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
-    let feet = [joint::FOOT_L, joint::FOOT_R]
+    // Cut off the floor (and low objects resting on it): prefer tracked feet, else fall back to
+    // tracked ankles minus an ankle-to-sole offset so occluded feet still get a floor bound.
+    let floor_cut = [joint::FOOT_L, joint::FOOT_R]
         .into_iter()
         .filter(|&j| s.joint_states[j] == 2)
+        .map(|j| height(s.joints[j]) + 0.015)
+        .reduce(f32::min)
+        .or_else(|| {
+            [joint::ANKLE_L, joint::ANKLE_R]
+                .into_iter()
+                .filter(|&j| s.joint_states[j] == 2)
+                .map(|j| height(s.joints[j]) - 0.08)
+                .reduce(f32::min)
+        });
+    let lower_y = [joint::KNEE_L, joint::KNEE_R]
+        .into_iter()
         .map(|j| height(s.joints[j]))
-        .reduce(f32::min);
+        .reduce(f32::max);
     let body_z = s.joints[joint::SPINE][2];
-    let fits = |i: usize| {
+    let pixel_point = |i: usize| -> Option<[f32; 3]> {
         let d = depth_mm[i];
         let z = f32::from(d) / 1000.0;
         if d == 0 || (z - body_z).abs() > 1.0 {
-            return false;
+            return None;
         }
-        // Kinect-space point of this pixel (depth_pixel inverted). Up to 1 cm above the foot
-        // joints is floor: the floor around the feet made them look huge.
+        // Kinect-space point of this pixel (depth_pixel inverted).
         let x = -((i % WIDTH) as f32 - D_C[0]) / D_F[0] * z;
         let y = -((i / WIDTH) as f32 - D_C[1]) / D_F[1] * z;
-        let p = [x, y, z];
-        feet.is_none_or(|f| height(p) > f + 0.01) && near_bone(s, p)
+        Some([x, y, z])
+    };
+    let fits = |i: usize| {
+        let Some(p) = pixel_point(i) else {
+            return false;
+        };
+        floor_cut.is_none_or(|cut| height(p) > cut) && near_bone(s, p)
     };
     let mut todo: Vec<usize> = [joint::SPINE, joint::SHOULDER_CENTER, joint::HIP_CENTER]
         .into_iter()
@@ -216,6 +241,14 @@ fn silhouette(depth_mm: &[u16], s: &Skeleton, up: [f32; 3], mask: &mut [bool]) {
     }
     while let Some(i) = todo.pop() {
         let (x, y) = (i % WIDTH, i / WIDTH);
+        let edge_mm = if lower_y
+            .zip(pixel_point(i))
+            .is_some_and(|(ky, p)| height(p) < ky)
+        {
+            LOWER_EDGE_MM
+        } else {
+            EDGE_MM
+        };
         for (nx, ny) in [
             (x.wrapping_sub(2), y),
             (x + 2, y),
@@ -228,7 +261,7 @@ fn silhouette(depth_mm: &[u16], s: &Skeleton, up: [f32; 3], mask: &mut [bool]) {
             let n = ny * WIDTH + nx;
             if !mask[n]
                 && fits(n)
-                && (i32::from(depth_mm[n]) - i32::from(depth_mm[i])).abs() < EDGE_MM
+                && (i32::from(depth_mm[n]) - i32::from(depth_mm[i])).abs() < edge_mm
             {
                 mask[n] = true;
                 todo.push(n);
@@ -242,17 +275,57 @@ pub fn seen(p: &Pose, i: usize) -> bool {
     p.image[i].visibility >= VISIBLE
 }
 
-/// Torso length (shoulder centre to hip centre, metres) of a real person, child to adult.
+/// Torso length (shoulder centre to hip centre, metres) of a real person, child to tall adult.
 /// MediaPipe took a wreath on the wall for a person: measured, its torso was 0.19 m.
-const TORSO_M: std::ops::Range<f32> = 0.28..1.0;
+const TORSO_M: std::ops::Range<f32> = 0.28..0.82;
+/// Shoulder span (left to right shoulder, metres) of a real person (even angled sideways).
+const SHOULDERS_M: std::ops::Range<f32> = 0.16..0.72;
+/// Distance from shoulder centre to head (metres) of a real person.
+const HEAD_M: std::ops::Range<f32> = 0.10..0.42;
+/// Play-area depth range (metres) where a real player stands in front of the Kinect.
+const DEPTH_M: std::ops::Range<f32> = 0.55..4.8;
 
-/// True when the skeleton, measured with depth, is the size of a person.
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// True when the skeleton, measured with depth, has the proportions, posture, and visibility of a
+/// real person rather than furniture, a wall decoration, or a hallucinated background pose.
 pub fn is_person(s: &Skeleton) -> bool {
-    let (a, b) = (
-        s.joints[joint::SHOULDER_CENTER],
-        s.joints[joint::HIP_CENTER],
-    );
-    TORSO_M.contains(&(0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt())
+    let sh_c = s.joints[joint::SHOULDER_CENTER];
+    let hip_c = s.joints[joint::HIP_CENTER];
+    let head = s.joints[joint::HEAD];
+    let sh_l = s.joints[joint::SHOULDER_L];
+    let sh_r = s.joints[joint::SHOULDER_R];
+
+    // Core upper-body landmarks must be genuinely observed, not purely guessed.
+    let core_seen = [
+        joint::HEAD,
+        joint::SHOULDER_L,
+        joint::SHOULDER_R,
+        joint::HIP_L,
+        joint::HIP_R,
+    ]
+    .into_iter()
+    .filter(|&j| s.joint_states[j] == 2)
+    .count();
+    let shoulder_seen =
+        s.joint_states[joint::SHOULDER_L] == 2 || s.joint_states[joint::SHOULDER_R] == 2;
+    if core_seen < 3 || !shoulder_seen {
+        return false;
+    }
+
+    let torso = dist3(sh_c, hip_c);
+    let shoulders = dist3(sh_l, sh_r);
+    let head_neck = dist3(head, sh_c);
+    let ratio = torso / shoulders.max(1e-3);
+
+    TORSO_M.contains(&torso)
+        && SHOULDERS_M.contains(&shoulders)
+        && HEAD_M.contains(&head_neck)
+        && (0.55..=3.0).contains(&ratio)
+        && DEPTH_M.contains(&hip_c[2])
+        && head[1] > hip_c[1] + 0.15
 }
 
 #[cfg(test)]
@@ -448,6 +521,80 @@ mod tests {
         }
         let wall = skeleton(&small, &vec![1900; WIDTH * HEIGHT]).unwrap();
         assert!(!is_person(&wall), "{:?}", wall.joints[joint::SPINE]);
+    }
+
+    #[test]
+    fn object_touching_the_foot_stays_out_of_the_silhouette() {
+        let p = synthetic(2.5, 0.0);
+        let mut d = scene(4000, 2100);
+        let s = skeleton(&p, &d).unwrap();
+        let foot = s.joints[joint::FOOT_L];
+        // A solid object sitting at body depth right beside/touching the player's left foot
+        // (from the foot outward to 0.28 m laterally and 0.03..0.22 m above the foot).
+        let (fx, fy) = depth_pixel(foot);
+        let (ox, _oy) = depth_pixel([foot[0] - 0.16, foot[1] + 0.08, foot[2]]);
+        let (x0, x1) = (fx.min(ox) as usize, fx.max(ox) as usize + 16);
+        let (y0, y1) = ((fy - 50).max(0) as usize, fy as usize);
+        for y in y0..y1 {
+            for x in x0..x1.min(WIDTH) {
+                d[y * WIDTH + x] = 2100;
+            }
+        }
+        let out = nui_depth(&d, Some(&s), 0, [0.0, 1.0, 0.0]);
+        let at = |pt: [f32; 3]| {
+            let (x, y) = depth_pixel(pt);
+            out[(y as usize / 2) * 320 + 319 - x as usize / 2]
+        };
+        // The player's shin/ankle just above the foot stays in the silhouette.
+        let shin = [foot[0], foot[1] + 0.08, foot[2]];
+        assert_eq!(at(shin) & 7, 1, "player's lower leg stays in silhouette");
+        // An object 0.16 m beside the foot (previously swallowed by 0.30 m BODY_M) stays out.
+        let obj = [foot[0] - 0.16, foot[1] + 0.08, foot[2]];
+        assert_eq!(
+            at(obj) & 7,
+            0,
+            "object touching the foot must not bleed into the player silhouette"
+        );
+    }
+
+    #[test]
+    fn is_person_rejects_furniture_upside_down_and_hallucinated_poses() {
+        let base = skeleton(&synthetic(2.5, 0.0), &scene(4000, 2100)).unwrap();
+        assert!(is_person(&base), "normal adult");
+
+        // Leaning sideways / forward ~35 deg still counts as a person.
+        let mut leaning = base;
+        leaning.joints[joint::HEAD][0] += 0.12;
+        leaning.joints[joint::HEAD][1] -= 0.06;
+        assert!(is_person(&leaning), "leaning player");
+
+        // Oversized wardrobe / doorway (torso > 0.82 m).
+        let mut door = base;
+        door.joints[joint::SHOULDER_CENTER][1] += 0.50;
+        door.joints[joint::HEAD][1] += 0.50;
+        assert!(!is_person(&door), "oversized doorway");
+
+        // Wide flat furniture (shoulders > 0.72 m).
+        let mut sofa = base;
+        sofa.joints[joint::SHOULDER_L][0] = -0.50;
+        sofa.joints[joint::SHOULDER_R][0] = 0.50;
+        assert!(!is_person(&sofa), "wide sofa");
+
+        // Skinny pole / lamp (shoulders < 0.16 m).
+        let mut pole = base;
+        pole.joints[joint::SHOULDER_L][0] = -0.04;
+        pole.joints[joint::SHOULDER_R][0] = 0.04;
+        assert!(!is_person(&pole), "skinny pole");
+
+        // Upside-down / horizontal false detection.
+        let mut flipped = base;
+        flipped.joints[joint::HEAD][1] = flipped.joints[joint::HIP_CENTER][1] - 0.20;
+        assert!(!is_person(&flipped), "upside-down detection");
+
+        // Hallucinated pose where MediaPipe only guessed core joints.
+        let mut ghost = base;
+        ghost.joint_states = [1; 20];
+        assert!(!is_person(&ghost), "hallucinated low-visibility pose");
     }
 
     /// Live: one Kinect frame to generated/scratch/kinect_snapshot.ppm. Left: the colour picture
