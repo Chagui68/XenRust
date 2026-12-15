@@ -373,11 +373,20 @@ impl Watched {
     const TRUSTED: u32 = 60;
     const BIG: usize = 16 * 1024;
 
-    /// Whether the `len` bytes at `va` are the ones seen last; if not, takes them as seen.
-    // shortcut: a small change inside big data that was still for a second may show up to seven
-    // frames late; track written pages if a game does that.
-    fn unchanged(&mut self, mem: &GuestMemory, va: u32, len: usize, frame: u64) -> bool {
-        if len >= Self::BIG
+    /// Whether the `len` bytes at `va` are the ones seen last; if not, takes them as seen. Only
+    /// with `sample` may big data that was still for a second be sampled.
+    // shortcut: a small change inside a big texture that was still for a second may show up to
+    // seven frames late; track written pages if a game does that.
+    fn unchanged(
+        &mut self,
+        mem: &GuestMemory,
+        va: u32,
+        len: usize,
+        frame: u64,
+        sample: bool,
+    ) -> bool {
+        if sample
+            && len >= Self::BIG
             && self.same >= Self::TRUSTED
             && !(frame + u64::from(va >> 12)).is_multiple_of(8)
             && mem.hash_sample_at(va, len) == self.sample
@@ -587,13 +596,13 @@ pub struct XenosRenderer {
     /// Slices this batch already has in `vdata_buf` -> their byte offset.
     vdata_reuse: HashMap<VertexSlice, usize>,
     /// What each slice held when last drawn and, once seen twice alike, its offset in the
-    /// static part of `vdata_buf`. Then the frame that checked it.
+    /// static part of `vdata_buf`. Then the batch that checked it.
     vdata_static: HashMap<VertexSlice, (Watched, Option<usize>, u64)>,
     /// Bytes used of the static part; past its size it is full and starts over after the batch.
     static_len: usize,
     vlist_stage: Vec<u8>,
     /// The hash of each list's indices when last drawn and, once seen twice alike, the list in
-    /// the static part of `vlist_buf`. Then the frame that checked it.
+    /// the static part of `vlist_buf`. Then the batch that checked it.
     vlist_static: HashMap<ListSource, (u64, Option<VertexList>, u64)>,
     /// Words used of that part; past its size it is full and starts over before the next draw.
     vlist_static_len: usize,
@@ -627,6 +636,10 @@ pub struct XenosRenderer {
     /// Double-buffered staging slots for non-stalling swap readback.
     swap_slots: [Option<SwapSlot>; 2],
     swap_hits: u64,
+    /// Whether the file `XENOS_TRACE_FILE` names exists: traces frames while it does.
+    trace_now: bool,
+    /// Batches sent so far.
+    batches: u64,
     sync_swap: bool,
     /// Channel blits from a resolve to a fetch, by [`resolve_swizzle`].
     blits: HashMap<BlitKey, wgpu::RenderPipeline>,
@@ -815,6 +828,8 @@ impl XenosRenderer {
             resolve_gen: 0,
             swap_slots: [None, None],
             swap_hits: 0,
+            trace_now: false,
+            batches: 0,
             sync_swap: std::env::var_os("XENRUST_SYNC_SWAP").is_some(),
             blits: HashMap::new(),
             depth_extract_pipeline: None,
@@ -904,6 +919,8 @@ impl XenosRenderer {
     /// texture holds, without untiling it again.
     pub fn take_frame(&mut self, phys: u32) -> Option<(u32, u32, Vec<u8>)> {
         self.stats.swaps += 1;
+        self.trace_now =
+            std::env::var_os("XENOS_TRACE_FILE").is_some_and(|f| std::path::Path::new(&f).exists());
         self.cpu_epoch += 1;
         self.maybe_evict_textures();
         if let Some(r) = self.resolved.get(&phys).filter(|r| r.format() == 6) {
@@ -1123,6 +1140,7 @@ impl XenosRenderer {
             }
         }
         let commands = self.encoder.take();
+        self.batches += 1;
         if !writes.is_empty() || commands.is_some() || then.is_some() {
             self.sender.send(Batch {
                 writes,
@@ -1152,17 +1170,21 @@ impl XenosRenderer {
             mem.physical_to_virtual(phys.wrapping_add(start as u32 * 4)),
             words * 4,
         );
-        // Once a frame is enough for what has already stayed the same from one to the next.
-        let frame = self.stats.swaps;
+        // Once a batch is enough for what has already stayed the same from one to the next. Not
+        // once a frame: the game writes some vertices halfway through one, like the arc of the
+        // ring that fills around the hand cursor.
+        let (batch, frame) = (self.batches, self.stats.swaps);
         if let Some(&(_, at, seen)) = self.vdata_static.get(&key)
             && at.is_some()
-            && seen == frame
+            && seen == batch
         {
             return at;
         }
         let (seen, at, checked) = self.vdata_static.entry(key).or_default();
-        *checked = frame;
-        if !seen.unchanged(mem, va, len, frame) {
+        *checked = batch;
+        // Never sampled: the game rewrites a few vertices of big shared buffers, such as the arc
+        // of the ring that fills around the hand cursor.
+        if !seen.unchanged(mem, va, len, frame, false) {
             *at = None;
             return None;
         }
@@ -1209,7 +1231,7 @@ impl XenosRenderer {
     }
 
     fn tracing(&self) -> bool {
-        trace_every().is_some_and(|n| self.stats.swaps.is_multiple_of(n))
+        self.trace_now || trace_every().is_some_and(|n| self.stats.swaps.is_multiple_of(n))
     }
 
     fn skip(&mut self, why: &'static str) {
@@ -1305,9 +1327,9 @@ impl XenosRenderer {
             self.vlist_static_len = 0;
         }
         let list_source = (call.prim, call.count, call.index, reset, offset);
-        let frame = self.stats.swaps;
+        let batch = self.batches;
         let known = self.vlist_static.get(&list_source);
-        let checked = known.filter(|(_, list, at)| list.is_some() && *at == frame);
+        let checked = known.filter(|(_, list, at)| list.is_some() && *at == batch);
         let list_hash = (call.count >= STATIC_MIN_INDICES).then(|| match call.index {
             _ if checked.is_some() => checked.map_or(0, |c| c.0),
             IndexSource::Auto => 0,
@@ -1319,7 +1341,7 @@ impl XenosRenderer {
         let seen = list_hash
             .and_then(|h| self.vlist_static.get_mut(&list_source).filter(|s| s.0 == h))
             .map(|(_, list, at)| {
-                *at = frame;
+                *at = batch;
                 *list
             });
         let kept = seen.flatten();
@@ -1672,7 +1694,7 @@ impl XenosRenderer {
             self.stats.list_words += vlist.len() as u64;
             if let Some(h) = list_hash {
                 self.vlist_static
-                    .insert(list_source, (h, stays.then_some(list), frame));
+                    .insert(list_source, (h, stays.then_some(list), batch));
             }
             list
         });
@@ -1828,14 +1850,17 @@ impl XenosRenderer {
                         .and_then(|u| self.vdata_stage.get(4 * u..4 * u + 4))
                         .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
                 };
+                // Each vertex once, in the order first used: its first four words.
+                let mut seen = std::collections::BTreeSet::new();
                 let verts: Vec<String> = vlist
                     .iter()
-                    .filter(|e| **e & 0x8000_0000 == 0)
-                    .take(6)
+                    .filter(|e| **e & 0x8000_0000 == 0 && seen.insert(**e))
+                    .take(16)
                     .map(|&e| {
                         let b = d[40 + k as usize] as i32 + e as i32 * stride as i32;
-                        let f = |i: i32| f32::from_bits(word(b + i));
-                        format!("({} {} {} {:08X})", f(0), f(1), f(2), word(b + 3))
+                        let w: Vec<String> =
+                            (0..4).map(|i| format!("{:08X}", word(b + i))).collect();
+                        format!("{e}:({})", w.join(" "))
                     })
                     .collect();
                 eprintln!("    verts {}", verts.join(" "));
@@ -2149,7 +2174,7 @@ impl XenosRenderer {
         if let Some(c) = &cached {
             seen = c.seen;
         }
-        let same = seen.unchanged(mem, va, len, self.stats.swaps);
+        let same = seen.unchanged(mem, va, len, self.stats.swaps, true);
         if let Some(c) = cached.filter(|_| same) {
             c.seen = seen;
             c.epoch = self.cpu_epoch;
@@ -4494,19 +4519,22 @@ mod tests {
             0x1_0000,
         );
         let mut seen = Watched::default();
-        assert!(!seen.unchanged(&mem, va, len, 0), "never seen");
+        assert!(!seen.unchanged(&mem, va, len, 0, true), "never seen");
         let mut frame = 1;
         for _ in 0..Watched::TRUSTED + 8 {
-            assert!(seen.unchanged(&mem, va, len, frame));
+            assert!(seen.unchanged(&mem, va, len, frame, true));
             frame += 1;
         }
         // Between two sampled lines: seen within eight frames.
         mem.write_u8(va + 1000, 1);
-        let late = (0..8).take_while(|n| seen.unchanged(&mem, va, len, frame + n));
+        let late = (0..8).take_while(|n| seen.unchanged(&mem, va, len, frame + n, true));
         assert!(late.count() < 8);
         assert_eq!(seen.same, 0, "no longer trusted");
         mem.write_u8(va + 1000, 2);
-        assert!(!seen.unchanged(&mem, va, len, frame), "read whole again");
+        assert!(
+            !seen.unchanged(&mem, va, len, frame, true),
+            "read whole again"
+        );
     }
 
     #[test]
