@@ -289,6 +289,18 @@ fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
+/// How far (metres) the hips may move from where the player last was and still be the player.
+const SAME_PLAYER_M: f32 = 0.4;
+
+/// True for a person ([`is_person`]), and for the player already tracked, whose hips were at
+/// `player_hips`, in any pose: bowling, a player bends over and the swinging arm hides the hips,
+/// and dropping them for that lost them for the 5 s their place is then skipped.
+pub fn is_player(s: &Skeleton, player_hips: Option<[f32; 3]>) -> bool {
+    let hips = s.joints[joint::HIP_CENTER];
+    is_person(s)
+        || player_hips.is_some_and(|p| dist3(hips, p) < SAME_PLAYER_M && DEPTH_M.contains(&hips[2]))
+}
+
 /// True when the skeleton, measured with depth, has the proportions, posture, and visibility of a
 /// real person rather than furniture, a wall decoration, or a hallucinated background pose.
 pub fn is_person(s: &Skeleton) -> bool {
@@ -595,6 +607,28 @@ mod tests {
         let mut ghost = base;
         ghost.joint_states = [1; 20];
         assert!(!is_person(&ghost), "hallucinated low-visibility pose");
+    }
+
+    #[test]
+    fn the_player_bowling_is_not_taken_for_an_object() {
+        let base = skeleton(&synthetic(2.5, 0.0), &scene(4000, 2100)).unwrap();
+        // Bent over with the swinging arm in front of the hips: MediaPipe only guesses them.
+        let mut bowling = base;
+        for j in [joint::HIP_L, joint::HIP_R, joint::SHOULDER_R] {
+            bowling.joint_states[j] = 1;
+        }
+        assert!(!is_person(&bowling), "a stranger in that pose is not taken");
+        let hips = base.joints[joint::HIP_CENTER];
+        assert!(
+            is_player(&bowling, Some(hips)),
+            "the player stays the player"
+        );
+
+        // Something that is no person, half a metre from where the player was, stays out.
+        let mut shelf = bowling;
+        shelf.joints.iter_mut().for_each(|j| j[0] += 0.6);
+        assert!(!is_player(&shelf, Some(hips)));
+        assert!(!is_player(&bowling, None), "nobody tracked yet");
     }
 
     /// Live: one Kinect frame to generated/scratch/kinect_snapshot.ppm. Left: the colour picture

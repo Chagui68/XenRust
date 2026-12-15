@@ -39,6 +39,8 @@ pub struct Kinect {
     /// Up in camera space (the Kinect's accelerometer once it tilts) and when it was read.
     up: [f32; 3],
     up_read: Option<Instant>,
+    /// The player's hips when last seen, and the frames since.
+    player_hips: Option<([f32; 3], u8)>,
 }
 
 /// One result: the skeleton frame, the camera image it came from, the camera capture instant,
@@ -79,6 +81,7 @@ impl Kinect {
             last_arrived: None,
             up: [0.0, 1.0, 0.0],
             up_read: None,
+            player_hips: None,
         }
     }
 
@@ -118,11 +121,12 @@ impl Kinect {
                 // Measured depth needs no hip depth smoothing; a torso the depth camera cannot
                 // see (too close, too far) falls back to the size estimate. Something not the
                 // size of a person (a wreath on the wall) is dropped so the real player is found.
+                let hips = self.player_hips.map(|(h, _)| h);
                 let s = match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
-                    Some((_, Some(s))) if fusion::is_person(&s) => Some(s),
+                    Some((_, Some(s))) if fusion::is_player(&s, hips) => Some(s),
                     Some((p, None)) => {
                         let s = joints::skeleton_from_pose(p);
-                        if fusion::is_person(&s) {
+                        if fusion::is_player(&s, hips) {
                             Some(s)
                         } else {
                             self.pose.reject();
@@ -134,6 +138,12 @@ impl Kinect {
                         None
                     }
                     None => None,
+                };
+                // Where the player is, for a second after they were last seen.
+                self.player_hips = match (&s, self.player_hips) {
+                    (Some(s), _) => Some((s.joints[frame::joint::HIP_CENTER], 0)),
+                    (None, Some((h, n))) if n < 30 => Some((h, n + 1)),
+                    (None, _) => None,
                 };
                 // Once a second: the motor may have tilted the camera (Kinect Config).
                 if let Source::Sensor(k, _) = &self.source
