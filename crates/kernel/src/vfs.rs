@@ -48,6 +48,9 @@ pub struct VirtualFs {
     save_root: Option<PathBuf>,
     /// Content roots (`save:`) that `XamContentCreateEx` opened, mapped to their host folder.
     content_mounts: Mutex<BTreeMap<String, PathBuf>>,
+    /// Disc files checked for XCTD compression: their decompressed bytes, or None if plain.
+    // shortcut: decompressed files stay in memory for the whole run; evict if titles need GBs.
+    xctd: Mutex<BTreeMap<String, Option<std::sync::Arc<Vec<u8>>>>>,
 }
 
 impl Default for VirtualFs {
@@ -69,7 +72,41 @@ impl VirtualFs {
             symlinks: Mutex::new(symlinks),
             save_root: None,
             content_mounts: Mutex::new(BTreeMap::new()),
+            xctd: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The decompressed bytes of an XCTD disc file (Kinect Sports' asset bundles), served in its
+    /// place like an uncompressed file (ADR-039); None for any other file.
+    fn xctd_data(
+        &self,
+        iso: &mut Xdvdfs<File>,
+        entry: &IsoEntry,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        let mut cache = self.xctd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = cache.get(&entry.path) {
+            return v.clone();
+        }
+        let mut head = [0u8; 4];
+        let is_xctd = !entry.is_dir
+            && iso.read_entry_at(entry, 0, &mut head).ok() == Some(4)
+            && u32::from_be_bytes(head) == crate::xctd::MAGIC;
+        let data = is_xctd
+            .then(|| {
+                let mut raw = vec![0u8; entry.size as usize];
+                iso.read_entry_at(entry, 0, &mut raw).ok()?;
+                let out = crate::xctd::decompress(&raw);
+                if out.is_none() {
+                    eprintln!(
+                        "[vfs] {} is XCTD but does not decode; served as is",
+                        entry.path
+                    );
+                }
+                out.map(std::sync::Arc::new)
+            })
+            .flatten();
+        cache.insert(entry.path.clone(), data.clone());
+        data
     }
 
     /// Mounts an Xbox 360 XDVDFS `.iso` file at `\Device\Cdrom0` / `game:\`.
@@ -188,8 +225,12 @@ impl VirtualFs {
             if rel.is_empty() {
                 return Some((rel, true, 0));
             }
-            if let Some(entry) = iso.find(&rel) {
-                return Some((entry.path.clone(), entry.is_dir, entry.size));
+            if let Some(entry) = iso.find(&rel).cloned() {
+                let mut iso = iso;
+                let size = self
+                    .xctd_data(&mut iso, &entry)
+                    .map_or(entry.size, |d| d.len() as u64);
+                return Some((entry.path, entry.is_dir, size));
             }
         }
         if let Some(dir) = &self.host_game_dir {
@@ -229,6 +270,12 @@ impl VirtualFs {
         if let Some(iso_mtx) = &self.iso {
             let mut iso = iso_mtx.lock().unwrap_or_else(|e| e.into_inner());
             let entry: IsoEntry = iso.find(disc_path)?.clone();
+            if let Some(data) = self.xctd_data(&mut iso, &entry) {
+                let start = (offset as usize).min(data.len());
+                let n = (data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                return Some(n);
+            }
             let n = iso.read_entry_at(&entry, offset, buf).ok()?;
             apply_patches(JD2015_DATA_PATCHES, disc_path, offset, &mut buf[..n]);
             return Some(n);

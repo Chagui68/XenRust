@@ -26,6 +26,19 @@ const WAIT_BUCKETS: usize = 64;
 struct WaitCounts {
     buckets: [u32; WAIT_BUCKETS],
     multi: u32,
+    /// Blocked threads, longest wait first.
+    waiters: Vec<Waiter>,
+    next_waiter: u64,
+}
+
+struct Waiter {
+    id: u64,
+    objs: Vec<u32>,
+    wait_all: bool,
+    thread: u32,
+    /// What a signal gave it: the wait is over even if the object is cleared before the thread
+    /// wakes, as in the NT kernel. XAudio's shutdown sets an event and clears it at once.
+    taken: Option<u32>,
 }
 
 impl Default for WaitCounts {
@@ -33,6 +46,8 @@ impl Default for WaitCounts {
         Self {
             buckets: [0; WAIT_BUCKETS],
             multi: 0,
+            waiters: Vec::new(),
+            next_waiter: 0,
         }
     }
 }
@@ -61,13 +76,44 @@ impl Default for Dispatcher {
     }
 }
 
+/// Whether `XENRUST_WAIT_REPORT` asks for endless waits to be reported.
+pub fn wait_report() -> bool {
+    static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REPORT.get_or_init(|| std::env::var_os("XENRUST_WAIT_REPORT").is_some())
+}
+
+/// Where the calling guest thread is, for a report: LR, r31 and the return addresses up its stack.
+pub fn guest_chain(mem: &GuestMemory) -> String {
+    let ctx = crate::runtime::current_guest_ctx();
+    if ctx.is_null() {
+        return String::new();
+    }
+    // SAFETY: the calling thread's own guest context, alive while it runs guest code.
+    let (lr, r31, mut sp) = unsafe { ((*ctx).lr as u32, (*ctx).r[31] as u32, (*ctx).r[1] as u32) };
+    let mut out = format!("LR=0x{lr:08X} r31=0x{r31:08X} chain");
+    for _ in 0..8 {
+        let next = mem.read_be_u32(sp);
+        if sp == 0 || next <= sp || next - sp > 0x10_0000 {
+            break;
+        }
+        out += &format!(" {:08X}", mem.read_be_u32(next - 8));
+        sp = next;
+    }
+    out
+}
+
 impl Dispatcher {
     pub fn new() -> Self {
         Self::default()
     }
 
     #[inline]
-    fn notify_obj(&self, counts: &WaitCounts, obj: u32) {
+    fn notify_obj(&self, counts: &mut WaitCounts, mem: &GuestMemory, obj: u32) {
+        for w in &mut counts.waiters {
+            if w.taken.is_none() && w.objs.contains(&obj) {
+                w.taken = take(mem, &w.objs, w.wait_all, w.thread);
+            }
+        }
         let b = wait_bucket(obj);
         if counts.buckets[b] > 0 {
             self.buckets[b].notify_all();
@@ -79,32 +125,32 @@ impl Dispatcher {
 
     /// Writes a fresh header: type, signal state, and an empty wait list pointing at itself.
     pub fn init(&self, mem: &GuestMemory, obj: u32, kind: u8, signal: i32) {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind, signal);
-        self.notify_obj(&g, obj);
+        self.notify_obj(&mut g, mem, obj);
     }
 
     pub fn init_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32, limit: i32) {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind::SEMAPHORE, count);
         mem.write_be_u32(obj + SEMAPHORE_LIMIT, limit as u32);
-        self.notify_obj(&g, obj);
+        self.notify_obj(&mut g, mem, obj);
     }
 
     /// `owner` 0 leaves the mutant free (signal 1); otherwise that thread holds it once.
     pub fn init_mutant(&self, mem: &GuestMemory, obj: u32, owner: u32) {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         write_header(mem, obj, kind::MUTANT, if owner == 0 { 1 } else { 0 });
         mem.write_be_u32(obj + MUTANT_OWNER, owner);
-        self.notify_obj(&g, obj);
+        self.notify_obj(&mut g, mem, obj);
     }
 
     /// Signals the object and returns its previous signal state.
     pub fn set(&self, mem: &GuestMemory, obj: u32) -> i32 {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         set_signal(mem, obj, 1);
-        self.notify_obj(&g, obj);
+        self.notify_obj(&mut g, mem, obj);
         prev
     }
 
@@ -117,25 +163,25 @@ impl Dispatcher {
 
     /// Adds `count`, capped at the semaphore's limit; returns the previous count.
     pub fn release_semaphore(&self, mem: &GuestMemory, obj: u32, count: i32) -> i32 {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         let limit = mem.read_be_u32(obj + SEMAPHORE_LIMIT) as i32;
         let next = prev.saturating_add(count);
         set_signal(mem, obj, if limit > 0 { next.min(limit) } else { next });
-        self.notify_obj(&g, obj);
+        self.notify_obj(&mut g, mem, obj);
         prev
     }
 
     /// Drops one hold if `thread` owns the mutant; returns the previous signal state.
     pub fn release_mutant(&self, mem: &GuestMemory, obj: u32, thread: u32) -> i32 {
-        let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = signal(mem, obj);
         if mem.read_be_u32(obj + MUTANT_OWNER) == thread && prev < 1 {
             set_signal(mem, obj, prev + 1);
             if prev + 1 == 1 {
                 mem.write_be_u32(obj + MUTANT_OWNER, 0);
             }
-            self.notify_obj(&g, obj);
+            self.notify_obj(&mut g, mem, obj);
         }
         prev
     }
@@ -151,46 +197,37 @@ impl Dispatcher {
         timeout: Option<Duration>,
     ) -> u32 {
         // XENRUST_WAIT_REPORT: an endless wait says, once, who waits on what (finds deadlocks).
-        static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if timeout.is_none()
-            && *REPORT.get_or_init(|| std::env::var_os("XENRUST_WAIT_REPORT").is_some())
-        {
+        if timeout.is_none() && wait_report() {
             let r = self.wait(mem, objs, wait_all, thread, Some(Duration::from_secs(5)));
             if r != status::TIMEOUT {
                 return r;
             }
             let ctx = crate::runtime::current_guest_ctx();
-            // SAFETY: the calling thread's own guest context, alive while it runs guest code.
-            let (lr, r31, mut sp) = if ctx.is_null() {
-                (0, 0, 0)
-            } else {
-                unsafe { ((*ctx).lr as u32, (*ctx).r[31] as u32, (*ctx).r[1] as u32) }
-            };
-            let mut chain = String::new();
-            for _ in 0..8 {
-                let next = mem.read_be_u32(sp);
-                if sp == 0 || next <= sp || next - sp > 0x10_0000 {
-                    break;
-                }
-                chain += &format!(" {:08X}", mem.read_be_u32(next - 8));
-                sp = next;
-            }
             let kinds: Vec<String> = objs
                 .iter()
                 .map(|&o| format!("{o:08X}(type {})", mem.read_u8(o)))
                 .collect();
             eprintln!(
-                "[wait] {} waits >5 s on {kinds:?} (all={wait_all}), LR=0x{lr:08X} r31=0x{r31:08X} chain{chain}",
-                std::thread::current().name().unwrap_or("?")
+                "[wait] {} waits >5 s on {kinds:?} (all={wait_all}), {}",
+                std::thread::current().name().unwrap_or("?"),
+                guest_chain(mem)
             );
             // XENRUST_WAIT_DUMP=r30:120,40F34E90:40,@r1+54:60 — words at a register of the waiter
             // (plus an offset), an address, or (`@`) the pointer stored there.
-            for spec in std::env::var("XENRUST_WAIT_DUMP").unwrap_or_default().split(',') {
-                let Some((at, len)) = spec.split_once(':') else { continue };
+            for spec in std::env::var("XENRUST_WAIT_DUMP")
+                .unwrap_or_default()
+                .split(',')
+            {
+                let Some((at, len)) = spec.split_once(':') else {
+                    continue;
+                };
                 let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
                 let (deref, place) = at.strip_prefix('@').map_or((false, at), |p| (true, p));
                 let (place, off) = place.split_once('+').unwrap_or((place, "0"));
-                let base = match place.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
+                let base = match place
+                    .strip_prefix('r')
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
                     // SAFETY: as above.
                     Some(n) if n < 32 && !ctx.is_null() => unsafe { (*ctx).r[n] as u32 },
                     _ => hex(place).unwrap_or(0),
@@ -212,27 +249,39 @@ impl Dispatcher {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let single_bucket = (objs.len() == 1).then(|| wait_bucket(objs[0]));
+        let mut me = None;
         loop {
-            if wait_all {
-                if objs.iter().all(|&o| is_signaled(mem, o, thread)) {
-                    objs.iter().for_each(|&o| consume(mem, o, thread));
-                    return status::SUCCESS;
+            let place = me.and_then(|id| g.waiters.iter().position(|w| w.id == id));
+            // Guest code may also flip a header in memory without calling us, so look again and
+            // never sleep long.
+            let over = (place.and_then(|i| g.waiters[i].taken))
+                .or_else(|| take(mem, objs, wait_all, thread))
+                .or_else(|| {
+                    deadline
+                        .is_some_and(|d| Instant::now() >= d)
+                        .then_some(status::TIMEOUT)
+                });
+            if let Some(result) = over {
+                if let Some(i) = place {
+                    g.waiters.remove(i);
                 }
-            } else if let Some(i) = objs.iter().position(|&o| is_signaled(mem, o, thread)) {
-                consume(mem, objs[i], thread);
-                return i as u32;
+                return result;
             }
-            // Guest code may also flip a header in memory without calling us, so never sleep long.
-            let slice = match deadline {
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return status::TIMEOUT;
-                    }
-                    (d - now).min(POLL)
-                }
-                None => POLL,
-            };
+            if me.is_none() {
+                let id = g.next_waiter;
+                g.next_waiter += 1;
+                g.waiters.push(Waiter {
+                    id,
+                    objs: objs.to_vec(),
+                    wait_all,
+                    thread,
+                    taken: None,
+                });
+                me = Some(id);
+            }
+            let slice = deadline.map_or(POLL, |d| {
+                d.saturating_duration_since(Instant::now()).min(POLL)
+            });
             if let Some(b) = single_bucket {
                 g.buckets[b] += 1;
                 g = self.buckets[b]
@@ -286,6 +335,20 @@ fn is_signaled(mem: &GuestMemory, obj: u32, thread: u32) -> bool {
     }
 }
 
+/// Ends a wait if its objects allow it now, consuming what it takes.
+fn take(mem: &GuestMemory, objs: &[u32], wait_all: bool, thread: u32) -> Option<u32> {
+    if wait_all {
+        if !objs.iter().all(|&o| is_signaled(mem, o, thread)) {
+            return None;
+        }
+        objs.iter().for_each(|&o| consume(mem, o, thread));
+        return Some(status::SUCCESS);
+    }
+    let i = objs.iter().position(|&o| is_signaled(mem, o, thread))?;
+    consume(mem, objs[i], thread);
+    Some(i as u32)
+}
+
 fn consume(mem: &GuestMemory, obj: u32, thread: u32) {
     if obj == 0 || !mem.is_committed(obj) {
         return;
@@ -325,6 +388,31 @@ mod tests {
         assert_eq!(d.wait(&mem, &o, false, 1, NOW), status::TIMEOUT);
         d.set(&mem, o[1]);
         assert_eq!(d.wait(&mem, &o, false, 1, NOW), 1);
+    }
+
+    #[test]
+    fn a_waiter_gets_the_signal_even_if_it_is_taken_back_at_once() {
+        // XAudio's shutdown: KeSetEvent, then the guest clears the header itself.
+        let (mem, o) = objects(1);
+        let d = Arc::new(Dispatcher::new());
+        for kind in [kind::NOTIFICATION_EVENT, kind::SYNCHRONIZATION_EVENT] {
+            d.init(&mem, o[0], kind, 0);
+            let waiter = std::thread::spawn({
+                let (mem, d, obj) = (mem.clone(), d.clone(), o[0]);
+                move || d.wait(&mem, &[obj], false, 1, Some(Duration::from_secs(2)))
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while d.lock.lock().unwrap().waiters.is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                !d.lock.lock().unwrap().waiters.is_empty(),
+                "waiter registered for event type {kind}"
+            );
+            d.set(&mem, o[0]);
+            mem.write_be_u32(o[0] + SIGNAL_STATE, 0);
+            assert_eq!(waiter.join().expect("waiter"), 0, "event type {kind}");
+        }
     }
 
     #[test]

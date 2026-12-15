@@ -1,5 +1,6 @@
 //! Native Xbox 360 Kernel, XAM, ISO-backed VFS, and Kinect bridge for XenRust (Steps 5.1–5.4).
 
+pub mod avatar;
 pub mod content;
 pub mod dispatcher;
 pub mod ldi;
@@ -15,9 +16,10 @@ pub use objects::{
     init_thread_context, setup_guest_thread, status,
 };
 pub use runtime::{
-    FuncTableEntry, PresentedFrame, RecompiledFn, RuntimeInterpreterHooks, XenRuntime,
-    current_guest_ctx, xenrust_call_hook, xenrust_call_import, xenrust_call_indirect,
-    xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
+    FuncTableEntry, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame, RecompiledFn,
+    RuntimeInterpreterHooks, XenRuntime, current_guest_ctx, xenrust_call_hook, xenrust_call_import,
+    xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
+    xenrust_timebase,
 };
 pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
 pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
@@ -452,6 +454,120 @@ mod tests {
     }
 
     #[test]
+    fn downloadable_content_is_enumerated_and_opens_fully_licensed() {
+        let root = test_save_root("dlc");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        // An installed package: its folder and header, as content::install_dlc leaves them.
+        let types = root.join(format!("{:08X}", rt.title_id())).join("00000002");
+        std::fs::create_dir_all(types.join("CC5E005D")).unwrap();
+        let mut header = [0u8; content::CONTENT_DATA_SIZE];
+        header[..4].copy_from_slice(&1u32.to_be_bytes());
+        header[4..8].copy_from_slice(&2u32.to_be_bytes());
+        header[0x108..0x110].copy_from_slice(b"CC5E005D");
+        std::fs::write(types.join("CC5E005D.header"), header).unwrap();
+
+        // XamContentCreateEnumerator(0xFE, any device, type 2, 0, 8 a call, size_ptr, handle_ptr),
+        // as JD2015 lists its songs.
+        let (size, handle) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 4]));
+        ctx.r[3..10].copy_from_slice(&[0xFE, 0, 2, 0, 8, size, handle].map(u64::from));
+        rt.handle_import(&mut ctx, 1, 0x025C);
+        assert_eq!((ctx.r[3], m.read_be_u32(size)), (0, 8 * 0x134));
+        // XamEnumerate(handle, 0, buffer, size, returned_ptr, no overlapped): the package, then none.
+        let (buf, returned) = (guest_bytes(&rt, &[0; 8 * 0x134]), guest_bytes(&rt, &[0; 4]));
+        let enumerate = |ctx: &mut CpuContext| {
+            let h = m.read_be_u32(handle);
+            ctx.r[3..9].copy_from_slice(&[h, 0, buf, 8 * 0x134, returned, 0].map(u64::from));
+            rt.handle_import(ctx, 1, 0x0250);
+            (ctx.r[3], m.read_be_u32(returned))
+        };
+        assert_eq!(enumerate(&mut ctx), (0, 1));
+        assert_eq!(m.read_bytes(buf, 0x134), header);
+        assert_eq!(enumerate(&mut ctx), (0x12, 0), "ERROR_NO_MORE_FILES");
+
+        // XamContentCreateEx(OPEN_EXISTING) on the listed data: mounted and fully licensed.
+        let (dlc, disposition, license) = (
+            guest_bytes(&rt, b"dlc\0"),
+            guest_bytes(&rt, &[0; 4]),
+            guest_bytes(&rt, &[0; 4]),
+        );
+        let args = [0, dlc, buf, 3, disposition, license, 0, 0].map(u64::from);
+        ctx.r[3..11].copy_from_slice(&args);
+        rt.handle_import(&mut ctx, 1, 0x0259);
+        let got = (ctx.r[3], m.read_be_u32(disposition), m.read_be_u32(license));
+        assert_eq!(got, (0, 2, 0xFFFF_FFFF));
+        assert_eq!(
+            rt.vfs.host_path("dlc:\\songs"),
+            Some(types.join("CC5E005D").join("songs"))
+        );
+    }
+
+    #[test]
+    fn directory_queries_list_a_mounted_content_folder() {
+        let root = test_save_root("dirquery");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let dir = root.join("pkg");
+        std::fs::create_dir_all(dir.join("BreakFreeDLC")).unwrap();
+        std::fs::write(dir.join("readme.txt"), b"hi").unwrap();
+        rt.vfs.mount_content("dlc", dir);
+        // NtOpenFile(handle_ptr, access, obj_attr, io_status, share, FILE_DIRECTORY_FILE), as
+        // JD2015 opens a DLC's root.
+        let (handle, io) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        let attr = guest_object_attributes(&rt, "dlc:\\");
+        ctx.r[3..9].copy_from_slice(&[handle, 0x10_0001, attr, io, 7, 1].map(u64::from));
+        rt.handle_import(&mut ctx, 0, 0x00DF);
+        assert_eq!(ctx.r[3], 0);
+        let h = m.read_be_u32(handle);
+        let info = guest_bytes(&rt, &[0; 0x200]);
+        // NtQueryDirectoryFile(handle, 0, 0, 0, io_status, info, length, mask): one entry a call.
+        let query = |ctx: &mut CpuContext, mask: u32| {
+            ctx.r[3..11].copy_from_slice(&[h, 0, 0, 0, io, info, 0x200, mask].map(u64::from));
+            rt.handle_import(ctx, 0, 0x00E4);
+            let len = m.read_be_u32(info + 0x3C) as usize;
+            let name = String::from_utf8(m.read_bytes(info + 0x40, len)).unwrap();
+            (ctx.r[3], m.read_be_u32(info + 0x38), name)
+        };
+        assert_eq!(query(&mut ctx, 0), (0, 0x10, "BreakFreeDLC".into()));
+        assert_eq!(query(&mut ctx, 0), (0, 0x80, "readme.txt".into()));
+        assert_eq!(m.read_be_u64(info + 0x28), 2, "size");
+        assert_eq!(query(&mut ctx, 0).0, 0x8000_0006, "NO_MORE_FILES");
+        // RestartScan (the 9th argument, on the stack) with a mask.
+        m.write_be_u32(ctx.r[1] as u32 + 0x54, 1);
+        let mask = guest_bytes(&rt, &[0; 8]);
+        let text = guest_bytes(&rt, b"*.TXT");
+        m.write_be_u16(mask, 5);
+        m.write_be_u32(mask + 4, text);
+        assert_eq!(query(&mut ctx, mask), (0, 0x80, "readme.txt".into()));
+        let none = guest_bytes(&rt, &[0; 8]);
+        let text = guest_bytes(&rt, b"*.bin");
+        m.write_be_u16(none, 5);
+        m.write_be_u32(none + 4, text);
+        assert_eq!(query(&mut ctx, none).0, 0xC000_000F, "NO_SUCH_FILE");
+    }
+
+    /// The Break Free DLC, when the user's copy is unpacked under `generated/dlc_test`.
+    #[test]
+    #[ignore]
+    fn a_real_just_dance_2015_dlc_installs_once() {
+        let name = "CC5E005D5D6651AAA29A7B59043245BCE20904E455";
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../generated/dlc_test/555308CD/00000002")
+            .join(name);
+        let root = test_save_root("dlc_real");
+        assert!(content::install_dlc(&root, &package).unwrap());
+        assert!(!content::install_dlc(&root, &package).unwrap(), "installed");
+        let listed = content::list(&root, 0x5553_08CD, 2);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0][0x108..0x132], name.as_bytes());
+        let fat = root
+            .join("555308CD/00000002")
+            .join(name)
+            .join("BreakFreeDLC/secure_fat.gf");
+        assert_eq!(std::fs::metadata(fat).unwrap().len(), 2001);
+    }
+
+    #[test]
     fn content_get_creator_says_the_local_profile_made_its_saves() {
         let root = test_save_root("creator");
         let (rt, mut ctx) = runtime_with_saves(&root);
@@ -728,6 +844,58 @@ mod tests {
         );
         assert_eq!(drain(&mut ctx, late_system), [(0x09, 1), (0x09, 0)]);
         assert_eq!(drain(&mut ctx, live_only), []);
+
+        // XamShowNuiDeviceSelectorUI(tracking_id, then the same): Kinect Sports will not save, nor
+        // leave its player menu, without a device.
+        rt.memory.write_be_u32(dev, 0);
+        rt.memory.write_be_u32(ov, 0xBAD);
+        ctx.r[3..10].copy_from_slice(&[1, 0, 1, 0, 0x10_0000, u64::from(dev), u64::from(ov)]);
+        rt.handle_import(&mut ctx, 1, 0x0470);
+        assert_eq!(ctx.r[3], 0x3E5, "ERROR_IO_PENDING, like 0x02CB");
+        assert_eq!(rt.memory.read_be_u32(dev), 1, "the hard drive");
+        assert_eq!(rt.memory.read_be_u32(ov), 0, "completed");
+        assert_eq!(drain(&mut ctx, system), [(0x09, 1), (0x09, 0)]);
+
+        // XamShowSigninUI and XamShowNuiSigninUI: Kinect Sports ignores its menus until they close.
+        for ordinal in [0x02BC, 0x047A] {
+            rt.handle_import(&mut ctx, 1, ordinal);
+            assert_eq!(ctx.r[3], 0);
+            let got = drain(&mut ctx, system);
+            assert_eq!(got, [(0x09, 1), (0x09, 0)], "{ordinal:#x}");
+        }
+    }
+
+    #[test]
+    fn the_kernel_clock_variable_follows_real_time() {
+        // KeTimeStampBundle { interrupt time, system time: u64 in 100 ns, tick count: ms }.
+        // GetTickCount reads it: Kinect Sports draws its loading screen every 33 of its ms.
+        let rt = std::sync::Arc::new(XenRuntime::new().expect("create runtime"));
+        rt.enable_native_threads();
+        let bundle = rt.memory.alloc_system(0x20, 16).unwrap();
+        rt.start_kernel_clock(bundle);
+        let read = || {
+            (
+                rt.memory.read_be_u64(bundle),
+                rt.memory.read_be_u64(bundle + 8),
+                rt.memory.read_be_u32(bundle + 16),
+            )
+        };
+        let wait = std::time::Duration::from_millis(60);
+        std::thread::sleep(wait);
+        let before = read();
+        std::thread::sleep(wait);
+        let after = read();
+        assert!(
+            (40..500).contains(&(after.2 - before.2)),
+            "{before:?} {after:?}"
+        );
+        for (a, b) in [(before.0, after.0), (before.1, after.1)] {
+            assert!(
+                (400_000..5_000_000).contains(&(b - a)),
+                "{before:?} {after:?}"
+            );
+        }
+        assert!(after.1 > 130_000_000_000_000_000, "a FILETIME: {}", after.1);
     }
 
     #[test]
@@ -994,6 +1162,32 @@ mod tests {
     }
 
     #[test]
+    fn initializing_a_critical_section_frees_one_left_held_at_that_address() {
+        // Kinect Sports frees audio objects with their critical section held, then builds new
+        // ones in the same memory.
+        let rt = XenRuntime::new().expect("create runtime");
+        let cs = rt.memory.alloc_system(0x20, 16).unwrap();
+        let call = |tid: u32, ordinal: u16| {
+            let t = setup_guest_thread(&rt.memory, tid, 0x2_0000, None, 0, 0, 0, false).unwrap();
+            let mut ctx = CpuContext::new(
+                rt.memory.base_ptr(),
+                (&rt as *const XenRuntime).cast_mut().cast(),
+            );
+            init_thread_context(&mut ctx, &t);
+            ctx.r[3] = u64::from(cs);
+            rt.handle_import(&mut ctx, 0, ordinal);
+            ctx.r[3]
+        };
+        const INIT: u16 = 0x012E;
+        const TRY_ENTER: u16 = 0x0141;
+        call(1, INIT);
+        assert_eq!(call(1, TRY_ENTER), 1);
+        assert_eq!(call(2, TRY_ENTER), 0, "held by thread 1");
+        call(2, INIT);
+        assert_eq!(call(2, TRY_ENTER), 1, "a new critical section is free");
+    }
+
+    #[test]
     fn a_thread_that_suspends_itself_waits_for_resume() {
         // Kinect Sports' job workers SuspendThread themselves until the scheduler resumes them.
         let rt = Arc::new(XenRuntime::new().expect("create runtime"));
@@ -1017,7 +1211,15 @@ mod tests {
                 ctx.r[3]
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !thread_arc.lock().unwrap().suspended && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            thread_arc.lock().unwrap().suspended,
+            "worker suspended itself"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(
             !done.load(std::sync::atomic::Ordering::Acquire),
             "still suspended"
@@ -1190,6 +1392,9 @@ mod tests {
             (24, 320, 240, false, 384, 1),
             "linear k_16 2D"
         );
+        // The XDK hand tracker (Kinect Sports' cursor) refuses any other D3DFORMAT than
+        // 0x1A220058, which GetLevelDesc builds from the swizzle and num_format (integer).
+        assert_eq!(fetch[3] & 0x1FFF, 0x688 << 1 | 1, "integer samples");
         // The game copies LockRect pitch x height bytes into its own 320x240 k_16 texture, whose
         // rows are 256-byte aligned (768 bytes), so ours must match. LockRect also hands back
         // the base as written: it must be the CPU address (the GPU ignores the top bits).
@@ -1569,6 +1774,74 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_waits_for_the_interrupt_handler() {
+        use std::time::{Duration, Instant};
+        use xenrust_gpu::pm4::{make_packet_type3, pm4_op, reg};
+
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        let ring = rt.memory.alloc_physical(0x1000, 0x1000).expect("ring");
+        let seen = rt.memory.alloc_physical(0x100, 0x100).expect("seen");
+        let phys = xenrust_cpu::GuestMemory::virtual_to_physical;
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        ctx.r[3..5].copy_from_slice(&[u64::from(phys(ring)), 8]);
+        rt.handle_import(&mut ctx, 0, 0x01C3); // VdInitializeRingBuffer
+
+        // callback(source, seen): seen[source] = source
+        let cb = rt.memory.alloc_system(0x10, 16).unwrap();
+        for (i, w) in [0x5465_103A, 0x7C65_212E, 0x4E80_0020].iter().enumerate() {
+            rt.memory.write_be_u32(cb + i as u32 * 4, *w); // slwi r5, r3, 2; stwx r3, r5, r4; blr
+        }
+        rt.set_gfx_interrupt_callback(cb, seen);
+
+        // The packet after the interrupt sees what the handler did: seen[1] == 1 -> seen[2] = 7.
+        let pkts = [
+            make_packet_type3(pm4_op::INTERRUPT, 1),
+            1,
+            make_packet_type3(pm4_op::COND_WRITE, 6),
+            0x113,
+            (phys(seen) + 4) | 2,
+            1,
+            u32::MAX,
+            (phys(seen) + 8) | 2,
+            7,
+        ];
+        for (i, w) in pkts.iter().enumerate() {
+            rt.memory.write_be_u32(ring + i as u32 * 4, *w);
+        }
+        let wptr = 0x7FC8_0000 + reg::CP_RB_WPTR as u32 * 4;
+        rt.mmio_write32(wptr, pkts.len() as u32);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.memory.read_be_u32(seen + 4) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rt.memory.read_be_u32(seen + 4), 1, "handler ran");
+        assert_eq!(rt.memory.read_be_u32(seen + 8), 7, "before the next packet");
+    }
+
+    #[test]
+    fn display_registers_do_not_wait_for_the_command_processor() {
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        let ring = rt.memory.alloc_physical(0x1000, 0x1000).expect("ring");
+        let phys = xenrust_cpu::GuestMemory::virtual_to_physical(ring);
+        ctx.r[3..5].copy_from_slice(&[u64::from(phys), 8]);
+        rt.handle_import(&mut ctx, 0, 0x01C3); // VdInitializeRingBuffer
+        let busy = rt.gpu.lock().unwrap(); // a long drain
+        let (tx, rx) = std::sync::mpsc::channel();
+        let vblank = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            vblank.mmio_write32(0x7FC8_6110, 0x1000); // D1GRPH_PRIMARY_SURFACE_ADDRESS
+            let _ = tx.send(vblank.mmio_read32(0x7FC8_6544)); // D1MODE_VBLANK_STATUS
+        });
+        let status = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(busy);
+        assert_eq!(status, Ok(1));
+    }
+
+    #[test]
     fn async_cp_thread_drains_ring_buffer_and_updates_rptr_without_blocking() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -1617,5 +1890,79 @@ mod tests {
         assert_eq!(rt.mmio_read32(rptr_addr), pkts.len() as u32);
         assert_eq!(rt.memory.read_be_u32(wb), pkts.len() as u32);
         assert_eq!(rt.gpu.lock().unwrap().regs[0x2000], 0x0000_0500);
+    }
+
+    #[test]
+    fn kinect_guide_and_tuner_emit_sys_ui_suppress_game_input_and_report_tilt() {
+        let rt = XenRuntime::new().expect("runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), std::ptr::null_mut());
+        // Register a system notification listener and drain its initial startup notices.
+        let listener = rt.create_notify_listener(1);
+        while rt.next_notification(listener, 0).is_some() {}
+
+        // 1. Headless mode: 0x0356 (Guide) and 0x046B (Tuner) open & close XN_SYS_UI right away.
+        assert!(!rt.is_windowed());
+        dispatch_xam(&rt, &mut ctx, 0x0356);
+        assert_eq!(rt.kinect_ui_mode(), KinectUiMode::None);
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 1)));
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 0)));
+
+        dispatch_xam(&rt, &mut ctx, 0x046B);
+        assert!(rt.take_kinect_tune_request());
+        assert_eq!(rt.kinect_ui_mode(), KinectUiMode::None);
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 1)));
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 0)));
+
+        // 2. Windowed mode: 0x0356 opens Guide, sets XamIsUIActive, suppresses game input.
+        rt.set_windowed(true);
+        rt.input.lock().unwrap().script = vec![(0.0, xenrust_input::buttons::Y)];
+        dispatch_xam(&rt, &mut ctx, 0x0356);
+        assert_eq!(rt.kinect_ui_mode(), KinectUiMode::Guide);
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 1)));
+        assert_eq!(rt.next_notification(listener, 0x09), None);
+
+        dispatch_xam(&rt, &mut ctx, 0x02EC); // XamIsUIActive
+        assert_eq!(ctx.r[3], 1);
+
+        let state_ptr = rt.memory.alloc_system(0x20, 4).expect("state");
+        ctx.r[3] = 0;
+        ctx.r[4] = 0;
+        ctx.r[5] = u64::from(state_ptr);
+        dispatch_xam(&rt, &mut ctx, 0x0191); // XamInputGetState -> suppressed (buttons = 0)
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(rt.memory.read_be_u16(state_ptr + 4), 0);
+
+        let ks_ptr = rt.memory.alloc_system(0x10, 4).expect("ks");
+        ctx.r[3] = 0;
+        ctx.r[4] = 0;
+        ctx.r[5] = u64::from(ks_ptr);
+        dispatch_xam(&rt, &mut ctx, 0x0198); // XamInputGetKeystrokeEx -> ERROR_EMPTY
+        assert_eq!(ctx.r[3], 0x10D2);
+
+        rt.close_kinect_ui();
+        assert_eq!(rt.kinect_ui_mode(), KinectUiMode::None);
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 0)));
+        assert_eq!(
+            rt.take_kinect_motor_cmds(),
+            vec![KinectMotorCmd::CancelAutoTune]
+        );
+        dispatch_xam(&rt, &mut ctx, 0x02EC);
+        assert_eq!(ctx.r[3], 0);
+
+        // 3. Windowed 0x046B opens Tuner (auto-only) and requests auto-tune.
+        dispatch_xam(&rt, &mut ctx, 0x046B);
+        assert_eq!(rt.kinect_ui_mode(), KinectUiMode::Tuner);
+        assert!(rt.take_kinect_tune_request());
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 1)));
+        rt.close_kinect_ui();
+        assert_eq!(rt.next_notification(listener, 0x09), Some((0x09, 0)));
+
+        // 4. XamNuiCameraElevationGetAngle (0x0881) reports live tilt angle from KinectPreview.
+        rt.update_kinect_telemetry(true, Some(-7.4), "OK".into(), false, 100);
+        let angle_ptr = rt.memory.alloc_system(8, 4).expect("angle");
+        ctx.r[3] = u64::from(angle_ptr);
+        dispatch_xam(&rt, &mut ctx, 0x0881);
+        assert_eq!(ctx.r[3], 0);
+        assert_eq!(rt.memory.read_be_u32(angle_ptr) as i32, -7);
     }
 }

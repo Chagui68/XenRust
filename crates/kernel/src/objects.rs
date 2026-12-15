@@ -11,6 +11,7 @@ pub mod status {
     pub const TIMEOUT: u32 = 0x0000_0102;
     pub const PENDING: u32 = 0x0000_0103;
     pub const NO_MORE_FILES: u32 = 0x8000_0006;
+    pub const FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
     pub const UNSUCCESSFUL: u32 = 0xC000_0001;
     pub const NOT_IMPLEMENTED: u32 = 0xC000_0002;
     pub const INVALID_HANDLE: u32 = 0xC000_0008;
@@ -155,6 +156,8 @@ impl KernelFile {
 pub struct NotifyListener {
     pub areas: u64,
     pub queue: Vec<(u32, u32)>,
+    /// Notification event the listener handle waits on: signalled while `queue` is not empty.
+    pub event: u32,
 }
 
 impl NotifyListener {
@@ -184,6 +187,8 @@ pub enum KernelObject {
     File(Arc<Mutex<KernelFile>>),
     NotifyListener(Arc<Mutex<NotifyListener>>),
     Enumerator(Arc<Mutex<u32>>),
+    /// A content enumerator with packages to list: the `XCONTENT_DATA` left, last first.
+    ContentEnumerator(Arc<Mutex<Vec<[u8; crate::content::CONTENT_DATA_SIZE]>>>),
     SymbolicLink(String),
 }
 

@@ -34,8 +34,16 @@ pub const JD2015_XBOXKRNL_ORDINALS: &[u16] = &[
 ];
 
 /// Returns `true` if `ordinal` is explicitly handled by `dispatch_xboxkrnl`.
+/// `xboxkrnl.exe` ordinals Kinect Sports imports that Just Dance 2015 does not (ADR-039):
+/// timers, IO completion ports, the audio ducker and LDI reset.
+pub const KINECT_SPORTS_XBOXKRNL_ORDINALS: &[u16] = &[
+    0x00CD, 0x00D3, 0x00D7, 0x00F4, 0x00F8, 0x00FA, 0x00FC, 0x02E2, 0x034D, 0x0350, 0x0351, 0x0353,
+    0x0355, 0x0357,
+];
+
 pub fn is_handled_ordinal(ordinal: u16) -> bool {
     JD2015_XBOXKRNL_ORDINALS.contains(&ordinal)
+        || KINECT_SPORTS_XBOXKRNL_ORDINALS.contains(&ordinal)
 }
 
 /// Dispatches an `xboxkrnl.exe` import call using PowerPC calling conventions (`r3..r10` -> `r3`).
@@ -90,9 +98,15 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 }
             }
         }
-        0x00BD => 0, // MmFreePhysicalMemory
+        // MmFreePhysicalMemory(type, address). Never freeing ran JD2015 out of physical memory
+        // after long play; free_physical holds the range back a while, because the asynchronous
+        // GPU command processor and XMA contexts can still read a block the game just freed.
+        0x00BD => {
+            mem.free_physical(a1);
+            0
+        }
         0x00BE => u64::from(GuestMemory::virtual_to_physical(a0)), // MmGetPhysicalAddress
-        0x00C2 => u64::from(mem.physical_to_virtual(a0)), // MmMapIoSpace
+        0x00C2 => u64::from(mem.physical_to_virtual(a0)),          // MmMapIoSpace
         0x00C4 => 0x04, // MmQueryAddressProtect -> PAGE_READWRITE
         0x00C5 => u64::from(mem.query_allocation_size(a0).unwrap_or(0x1000)), // MmQueryAllocationSize
         0x00C6 => {
@@ -227,13 +241,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x0083 => 50_000_000, // KeQueryPerformanceFrequency (50 MHz Xenon timebase)
         0x0084 => {
             // KeQuerySystemTime(time_ptr) -> Windows 100ns FILETIME ticks since 1601-01-01
-            let unix_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            let filetime = 116_444_736_000_000_000u64.saturating_add(unix_ns / 100);
             if a0 != 0 {
-                mem.write_be_u64(a0, filetime);
+                mem.write_be_u64(a0, filetime_now());
             }
             0
         }
@@ -247,6 +256,80 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             new_handle(rt, a0, |obj| {
                 rt.dispatcher.init(mem, obj, kind, i32::from(a3 != 0))
             })
+        }
+        0x00D7 => {
+            // NtCreateTimer(handle_ptr, attr_ptr, type): 0 notification, 1 synchronization.
+            let kind = if a2 == 0 {
+                kind::NOTIFICATION_TIMER
+            } else {
+                kind::SYNCHRONIZATION_TIMER
+            };
+            new_handle(rt, a0, |obj| rt.dispatcher.init(mem, obj, kind, 0))
+        }
+        0x00FA => {
+            // NtSetTimerEx(handle, due_ptr, apc_routine, mode, apc_arg, resume, period_ms, ...)
+            // shortcut: the APC routine is not queued; queue it when a title's timer needs one.
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let period = ctx.r[9] as u32;
+            let period = (period != 0).then(|| Duration::from_millis(u64::from(period)));
+            rt.arm_timer(obj, timer_due(mem.read_be_u64(a1) as i64), period);
+            u64::from(status::SUCCESS)
+        }
+        0x00CD => {
+            // NtCancelTimer(handle, current_state_ptr)
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            rt.cancel_timer(obj);
+            if a1 != 0 {
+                mem.write_be_u32(a1, 0);
+            }
+            u64::from(status::SUCCESS)
+        }
+        0x00D3 => {
+            // NtCreateIoCompletion(handle_ptr, access, attr_ptr, threads): a semaphore that
+            // counts the queued packets.
+            new_handle(rt, a0, |obj| {
+                rt.dispatcher.init_semaphore(mem, obj, 0, i32::MAX)
+            })
+        }
+        0x00F8 => {
+            // NtSetIoCompletion(handle, key, apc_context, status, bytes)
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            rt.post_io_completion(obj, [a1, a2, a3, a4]);
+            u64::from(status::SUCCESS)
+        }
+        0x00F4 => {
+            // NtRemoveIoCompletion(handle, key_ptr, apc_context_ptr, io_status_ptr, timeout_ptr)
+            let Some(obj) = handle_object(rt, mem, ctx, a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let timeout = parse_nt_timeout(mem, a4);
+            let r = rt
+                .dispatcher
+                .wait(mem, &[obj], false, current_kthread(mem, ctx), timeout);
+            if r == status::SUCCESS
+                && let Some([key, apc, st, bytes]) = rt.take_io_completion(obj)
+            {
+                for (ptr, v) in [(a1, key), (a2, apc), (a3, st), (a3.wrapping_add(4), bytes)] {
+                    if ptr > 4 {
+                        mem.write_be_u32(ptr, v);
+                    }
+                }
+            }
+            u64::from(r)
+        }
+        // XAudioEnableDucker and the ducker getters (level, threshold, attack/release/hold
+        // times): no ducking, every value 0.
+        0x034D | 0x0350 | 0x0351 | 0x0353 | 0x0355 | 0x0357 => {
+            if a0 != 0 && ordinal != 0x034D {
+                mem.write_be_u32(a0, 0);
+            }
+            0
         }
         0x00F6 => {
             // NtSetEvent(handle, prev_ptr)
@@ -367,6 +450,17 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let me = current_kthread(mem, ctx);
             u64::from(rt.dispatcher.wait(mem, &objs, a2 == 0, me, timeout))
         }
+        0x00FC => {
+            // NtSuspendThread(handle, prev_count_ptr)
+            let Some(t) = rt.get_thread(a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let prev = rt.suspend_thread(&t, current_kthread(mem, ctx));
+            if a1 != 0 {
+                mem.write_be_u32(a1, prev);
+            }
+            u64::from(status::SUCCESS)
+        }
         0x00F5 | 0x0092 => {
             // NtResumeThread / KeResumeThread
             if let Some(t) = rt.get_thread(a0) {
@@ -376,6 +470,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     g.suspended = false;
                     prev
                 };
+                rt.notify_resume();
                 rt.maybe_spawn_guest_thread(&t);
                 if ordinal == 0x00F5 && a1 != 0 {
                     mem.write_be_u32(a1, prev);
@@ -399,6 +494,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 mem.write_be_u32(a0 + 0x10, u32::MAX); // lock_count = -1
                 mem.write_be_u32(a0 + 0x14, 0); // recursion_count
                 mem.write_be_u32(a0 + 0x18, 0); // owning_thread
+                rt.forget_critical_section(a0);
             }
             u64::from(status::SUCCESS)
         }
@@ -407,7 +503,19 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             if a0 != 0 {
                 let tid = current_tid(mem, ctx);
                 let cs = rt.critical_section(a0);
-                let _ = cs.acquire(tid, None);
+                if !crate::dispatcher::wait_report()
+                    || cs.acquire(tid, Some(Duration::from_secs(5))) != status::SUCCESS
+                {
+                    if crate::dispatcher::wait_report() {
+                        eprintln!(
+                            "[wait] {} (tid {tid}) waits >5 s for critical section 0x{a0:08X} of tid {}, {}",
+                            std::thread::current().name().unwrap_or("?"),
+                            mem.read_be_u32(a0 + 0x18),
+                            crate::dispatcher::guest_chain(mem)
+                        );
+                    }
+                    let _ = cs.acquire(tid, None);
+                }
                 let rec = mem.read_be_u32(a0 + 0x14);
                 mem.write_be_u32(a0 + 0x14, rec.wrapping_add(1));
                 mem.write_be_u32(a0 + 0x18, tid);
@@ -494,13 +602,13 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x00D2 | 0x00DF => {
             // NtCreateFile / NtOpenFile(handle_ptr, access, obj_attr_ptr, io_status_ptr, ...)
             let path = read_object_attr_path(mem, a2);
+            // NtCreateFile: disposition in r10, options at r1+0x54; NtOpenFile: FILE_OPEN, r8.
+            let (disposition, options) = if ordinal == 0x00D2 {
+                (ctx.r[10] as u32, mem.read_be_u32(ctx.r[1] as u32 + 0x54))
+            } else {
+                (1, ctx.r[8] as u32)
+            };
             if let Some(host) = rt.vfs.host_path(&path) {
-                // NtCreateFile: disposition in r10, options at r1+0x54; NtOpenFile: FILE_OPEN, r8.
-                let (disposition, options) = if ordinal == 0x00D2 {
-                    (ctx.r[10] as u32, mem.read_be_u32(ctx.r[1] as u32 + 0x54))
-                } else {
-                    (1, ctx.r[8] as u32)
-                };
                 let opened = crate::vfs::open_host(&host, disposition, options & 1 != 0);
                 rt.record_file_open(path.clone(), opened.is_ok());
                 match opened {
@@ -527,6 +635,11 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     }
                     Err(e) => u64::from(e),
                 }
+            } else if let Some((_, true, _)) = rt.vfs.stat(&path).filter(|_| options & 0x40 != 0) {
+                // FILE_NON_DIRECTORY_FILE on a directory, as the console and Xenia: Kinect
+                // Sports opens `dir\` + an empty name and must not read the directory as text.
+                rt.record_file_open(path, false);
+                u64::from(status::FILE_IS_A_DIRECTORY)
             } else if let Some((disc_path, is_dir, size)) = rt.vfs.stat(&path) {
                 rt.record_file_open(path.clone(), true);
                 let dir_entries = if is_dir {
@@ -554,8 +667,9 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 }
                 u64::from(status::SUCCESS)
             } else {
+                let st = missing_file_status(rt, &path);
                 rt.record_file_open(path, false);
-                u64::from(status::OBJECT_NAME_NOT_FOUND)
+                u64::from(st)
             }
         }
         0x00F0 => {
@@ -669,11 +783,20 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 u64::from(status::SUCCESS)
             } else {
                 rt.record_file_open(format!("stat:{path}"), false);
-                u64::from(status::OBJECT_NAME_NOT_FOUND)
+                u64::from(missing_file_status(rt, &path))
             }
         }
         0x00E8 => {
             // NtQueryInformationFile(handle, io_status, info_ptr, length, info_class)
+            if a4 == 27 {
+                // XFileXctdCompressionInformation: disc files are not XCTD-compressed; as Xenia.
+                // Kinect Sports asks for every asset file and read zeros as "compressed".
+                if a1 != 0 {
+                    mem.write_be_u32(a1, status::INVALID_PARAMETER);
+                    mem.write_be_u32(a1 + 4, 0);
+                }
+                return finish(ctx, u64::from(status::INVALID_PARAMETER));
+            }
             if let Some(f_mtx) = rt.get_file(a0) {
                 let f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let size = f.current_size();
@@ -729,6 +852,42 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 u64::from(status::INVALID_HANDLE)
             }
         }
+        0x00EF => {
+            // NtQueryVolumeInformationFile(handle, io_status, info_ptr, length, info_class)
+            let Some(f) = rt.get_file(a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let host = f
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .host_path
+                .is_some();
+            let _ = mem.write_bytes(a2, &vec![0u8; a3.min(0x200) as usize]);
+            let written = match a4 {
+                // FileFsSizeInformation: total and free units, sectors per unit, bytes per sector.
+                // XAPI's XCTD reader (Kinect Sports bundles) needs 512-byte sectors, as Xenia.
+                3 if a3 >= 0x18 => {
+                    mem.write_be_u64(a2, 0x0080_0000);
+                    mem.write_be_u64(a2 + 8, if host { 0x0040_0000 } else { 0 });
+                    mem.write_be_u32(a2 + 0x10, 1);
+                    mem.write_be_u32(a2 + 0x14, 0x200);
+                    0x18
+                }
+                // FileFsAttributeInformation: attributes, longest name, file system name.
+                5 if a3 >= 0x10 => {
+                    mem.write_be_u32(a2 + 4, 255);
+                    mem.write_be_u32(a2 + 8, 4);
+                    let _ = mem.write_bytes(a2 + 12, if host { b"FATX" } else { b"GDFX" });
+                    0x10
+                }
+                _ => a3.min(0x18),
+            };
+            if a1 != 0 {
+                mem.write_be_u32(a1, status::SUCCESS);
+                mem.write_be_u32(a1 + 4, written);
+            }
+            u64::from(status::SUCCESS)
+        }
         0x00F7 => {
             // NtSetInformationFile(handle, io_status, info_ptr, length, info_class)
             if a2 != 0
@@ -749,8 +908,68 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(status::SUCCESS)
         }
         0x00E4 => {
-            // NtQueryDirectoryFile -> NO_MORE_FILES when exhausted
-            u64::from(status::NO_MORE_FILES)
+            // NtQueryDirectoryFile(handle, event, apc, apc_ctx, io_status, info, length,
+            // file_name_mask, restart_scan): one X_FILE_DIRECTORY_INFORMATION a call, from the
+            // disc or a mounted content folder (`dlc:\`, `save:\`).
+            let (io_status, info, length, mask) = (a4, a5, ctx.r[9] as u32, ctx.r[10] as u32);
+            let restart = mem.read_be_u32(ctx.r[1] as u32 + 0x54) & 0xFF != 0;
+            let Some(file) = rt.get_file(a0) else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            if f.dir_entries.is_empty()
+                && let Some(host) = f.host_path.as_ref().filter(|h| h.is_dir())
+            {
+                let mut names: Vec<String> = std::fs::read_dir(host)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                names.sort();
+                f.dir_entries = names;
+            }
+            if restart {
+                f.dir_cursor = 0;
+            }
+            let mask = if mask != 0 && mem.read_be_u16(mask) != 0 {
+                let len = mem.read_be_u16(mask) as usize;
+                String::from_utf8_lossy(&mem.read_bytes(mem.read_be_u32(mask + 4), len))
+                    .into_owned()
+            } else {
+                "*".to_string()
+            };
+            let first = f.dir_cursor == 0;
+            let next = (f.dir_cursor..f.dir_entries.len())
+                .find(|&i| wildcard_match(&mask, &f.dir_entries[i]));
+            let (st, written) = match next {
+                None if first && mask != "*" => (status::NO_SUCH_FILE, 0),
+                None => (status::NO_MORE_FILES, 0),
+                Some(i) => {
+                    let name = f.dir_entries[i].clone();
+                    let child = format!("{}\\{name}", f.guest_path.trim_end_matches('\\'));
+                    let (is_dir, size) = rt.vfs.stat(&child).map_or((false, 0), |(_, d, n)| (d, n));
+                    let need = 0x40 + name.len() as u32;
+                    if length < need {
+                        (0x8000_0005, 0) // STATUS_BUFFER_OVERFLOW
+                    } else {
+                        f.dir_cursor = i + 1;
+                        let _ = mem.write_bytes(info, &[0; 0x40]);
+                        mem.write_be_u64(info + 0x28, size); // end of file
+                        mem.write_be_u64(info + 0x30, size.next_multiple_of(0x1000));
+                        mem.write_be_u32(info + 0x38, if is_dir { 0x10 } else { 0x80 });
+                        mem.write_be_u32(info + 0x3C, name.len() as u32);
+                        let _ = mem.write_bytes(info + 0x40, name.as_bytes());
+                        (status::SUCCESS, need)
+                    }
+                }
+            };
+            if io_status != 0 {
+                mem.write_be_u32(io_status, st);
+                mem.write_be_u32(io_status + 4, written);
+            }
+            u64::from(st)
         }
         0x0103 => {
             // ObCreateSymbolicLink(name_ansi, target_ansi)
@@ -765,8 +984,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             u64::from(status::SUCCESS)
         }
         0x0021 | 0x0034 | 0x0035 | 0x0037 | 0x0039 | 0x003B | 0x003C | 0x0041 | 0x0045 | 0x0047
-        | 0x00D9 | 0x00DB | 0x00E0 | 0x00EC | 0x00EF | 0x00F1 | 0x0100 | 0x0102 | 0x0105
-        | 0x0109 | 0x010F | 0x0259 | 0x025A => u64::from(status::SUCCESS),
+        | 0x00D9 | 0x00DB | 0x00E0 | 0x00EC | 0x00F1 | 0x0100 | 0x0102 | 0x0105 | 0x0109
+        | 0x010F | 0x0259 | 0x025A => u64::from(status::SUCCESS),
         0x0110 => {
             // ObReferenceObjectByHandle(handle, object_type_ptr, out_object_ptr)
             let obj = handle_object(rt, mem, ctx, a0);
@@ -871,7 +1090,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // RtlImageXexHeaderField(xex_header_base, key)
             u64::from(rt.lookup_xex_header_field(a1))
         }
-        0x0135 => u64::from(a0 & 0xFFFF), // RtlNtStatusToDosError
+        0x0135 => u64::from(nt_status_to_dos_error(a0)), // RtlNtStatusToDosError
         0x0124 => u64::from((a0 as u8 as char).to_ascii_lowercase() as u16), // RtlDowncaseUnicodeChar
         0x0149 => u64::from((a0 as u8 as char).to_ascii_uppercase() as u16), // RtlUpcaseUnicodeChar
         0x0133 => {
@@ -1097,7 +1316,56 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 u64::from(status::INVALID_PARAMETER)
             }
         }
-        0x00B6 | 0x00B7 | 0x00B8 | 0x02B1 | 0x02E1 => u64::from(status::SUCCESS),
+        0x00B6 => {
+            // LDICreateDecompression(block_max_ptr, config_ptr, alloc, free, work, src_min_ptr, handle_ptr)
+            let handle_ptr = ctx.r[9] as u32;
+            if a1 == 0 || handle_ptr == 0 {
+                return finish(ctx, u64::from(crate::ldi::BAD_PARAMETERS));
+            }
+            let created = rt
+                .ldi
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .create(mem.read_be_u32(a1));
+            match created {
+                Ok(h) => {
+                    if a0 != 0 && !(1..=crate::ldi::FRAME).contains(&mem.read_be_u32(a0)) {
+                        mem.write_be_u32(a0, crate::ldi::FRAME);
+                    }
+                    if a5 != 0 {
+                        mem.write_be_u32(a5, crate::ldi::FRAME + 6144);
+                    }
+                    mem.write_be_u32(handle_ptr, h);
+                    u64::from(crate::ldi::SUCCESS)
+                }
+                Err(e) => u64::from(e),
+            }
+        }
+        0x00B7 => {
+            // LDIDecompress(handle, src, src_size, dst, dst_size_ptr)
+            if a1 == 0 || a3 == 0 || a4 == 0 {
+                return finish(ctx, u64::from(crate::ldi::BAD_PARAMETERS));
+            }
+            let src = mem.read_bytes(a1, a2 as usize);
+            let out = rt.ldi.lock().unwrap_or_else(|e| e.into_inner()).decompress(
+                a0,
+                &src,
+                mem.read_be_u32(a4),
+            );
+            match out {
+                Ok(data) => {
+                    let _ = mem.write_bytes(a3, &data);
+                    u64::from(crate::ldi::SUCCESS)
+                }
+                Err(e) => {
+                    mem.write_be_u32(a4, 0);
+                    u64::from(e)
+                }
+            }
+        }
+        0x00B8 => u64::from(rt.ldi.lock().unwrap_or_else(|e| e.into_inner()).destroy(a0)),
+        0x02E2 => u64::from(rt.ldi.lock().unwrap_or_else(|e| e.into_inner()).reset(a0)),
+        0x02B1 | 0x02E1 => u64::from(status::SUCCESS),
 
         // =========================================================================
         // Misc / Crypto / Module / Diagnostics (21 + 13 vars)
@@ -1116,6 +1384,10 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // ExGetXConfigSetting(category, setting, buf, size, req_size_ptr)
             if a2 != 0 && a3 >= 4 {
                 mem.write_be_u32(a2, 1); // English / NTSC default
+            } else if a2 != 0 && (a0, a1, a3) == (3, 0x0E, 1) {
+                // XCONFIG_USER_COUNTRY: United States, as Xenia. Kinect Sports builds its
+                // culture ("en-US") from it; garbage gave an empty one and a crash.
+                mem.write_u8(a2, 103);
             }
             if a4 != 0 {
                 mem.write_be_u32(a4, a3.min(4));
@@ -1271,6 +1543,69 @@ fn current_tls_dynamic(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
     }
 }
 
+/// `RtlNtStatusToDosError` for the statuses XenRust returns (Windows' table). Titles test the
+/// Win32 code: Kinect Sports takes 2/3 (file/path not found) as optional and anything else as a
+/// disc error. shortcut: other statuses keep their low 16 bits, as before.
+fn nt_status_to_dos_error(st: u32) -> u32 {
+    match st {
+        0x0000_0103 => 997,             // PENDING -> ERROR_IO_PENDING
+        0x0000_0102 => 258,             // TIMEOUT -> WAIT_TIMEOUT
+        0x8000_0005 => 234,             // BUFFER_OVERFLOW -> ERROR_MORE_DATA
+        0x8000_0006 => 18,              // NO_MORE_FILES
+        0xC000_0001 => 31,              // UNSUCCESSFUL -> ERROR_GEN_FAILURE
+        0xC000_0002 => 1,               // NOT_IMPLEMENTED -> ERROR_INVALID_FUNCTION
+        0xC000_0008 => 6,               // INVALID_HANDLE
+        0xC000_000D => 87,              // INVALID_PARAMETER
+        0xC000_000F | 0xC000_0034 => 2, // NO_SUCH_FILE, OBJECT_NAME_NOT_FOUND
+        0xC000_0011 => 38,              // END_OF_FILE -> ERROR_HANDLE_EOF
+        0xC000_0017 => 8,               // NO_MEMORY -> ERROR_NOT_ENOUGH_MEMORY
+        0xC000_0022 | 0xC000_00BA => 5, // ACCESS_DENIED, FILE_IS_A_DIRECTORY
+        0xC000_0023 => 122,             // BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
+        0xC000_0033 => 123,             // OBJECT_NAME_INVALID -> ERROR_INVALID_NAME
+        0xC000_0035 => 183,             // OBJECT_NAME_COLLISION -> ERROR_ALREADY_EXISTS
+        0xC000_003A => 3,               // OBJECT_PATH_NOT_FOUND
+        0xC000_0043 => 32,              // SHARING_VIOLATION
+        0xC000_007F => 112,             // DISK_FULL
+        0xC000_00BB => 50,              // NOT_SUPPORTED
+        0xC000_0101 => 145,             // DIRECTORY_NOT_EMPTY
+        0xC000_0103 => 267,             // NOT_A_DIRECTORY -> ERROR_DIRECTORY
+        _ => st & 0xFFFF,
+    }
+}
+
+/// NT's answer for a path that does not exist: a missing parent folder (or device, such as an
+/// absent `UPDATE:`) is `OBJECT_PATH_NOT_FOUND`, a missing last name `OBJECT_NAME_NOT_FOUND`.
+/// Kinect Sports tells an absent title update or DLC (path) from a missing asset file (name).
+fn missing_file_status(rt: &XenRuntime, path: &str) -> u32 {
+    match path.trim_end_matches('\\').rsplit_once('\\') {
+        Some((parent, _)) if rt.vfs.stat(parent).is_none() => status::OBJECT_PATH_NOT_FOUND,
+        _ => status::OBJECT_NAME_NOT_FOUND,
+    }
+}
+
+/// Now, in 100 ns units since 1601-01-01.
+pub fn filetime_now() -> u64 {
+    let unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    116_444_736_000_000_000u64.saturating_add(unix_ns / 100)
+}
+
+/// A timer's due time: negative is relative (100 ns units), positive an absolute FILETIME.
+fn timer_due(raw: i64) -> Duration {
+    if raw <= 0 {
+        return Duration::from_micros(raw.unsigned_abs() / 10);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        / 100
+        + 116_444_736_000_000_000;
+    Duration::from_micros((raw as u64).saturating_sub(now) / 10)
+}
+
 fn parse_nt_timeout(mem: &GuestMemory, ptr: u32) -> Option<Duration> {
     if ptr == 0 {
         return None;
@@ -1333,6 +1668,20 @@ fn yield_sleep_zero() {
             std::hint::spin_loop();
         }
     }
+}
+
+/// `NtQueryDirectoryFile`'s name mask: `*` any run, `?` one character, case-insensitive.
+fn wildcard_match(mask: &str, name: &str) -> bool {
+    fn go(m: &[u8], n: &[u8]) -> bool {
+        match (m.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&m[1..], n) || (!n.is_empty() && go(m, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&m[1..], &n[1..]),
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) && go(&m[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(mask.as_bytes(), name.as_bytes())
 }
 
 #[cfg(test)]

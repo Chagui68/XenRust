@@ -63,6 +63,36 @@ pub fn create(
     Ok((dir, 1))
 }
 
+/// Installs a downloadable content package (STFS, content type 2) as a package folder under
+/// `root`, unpacked once: later calls see its header and skip it. Returns whether it unpacked.
+pub fn install_dlc(root: &Path, package: &Path) -> std::io::Result<bool> {
+    let mut pkg = xenrust_iso::stfs::StfsPackage::open(package)?;
+    let name = package
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.len() <= 42 && !n.contains(['/', '\\', ':']))
+        .ok_or_else(|| std::io::Error::other("DLC file name is not a content name"))?;
+    let types = type_dir(root, pkg.info.title_id, pkg.info.content_type);
+    let header = types.join(format!("{name}.header"));
+    if header.is_file() {
+        return Ok(false);
+    }
+    let dir = types.join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?; // an unpack cut short: no header yet
+    }
+    pkg.extract_to(&dir)?;
+    let mut d = [0u8; CONTENT_DATA_SIZE];
+    d[..4].copy_from_slice(&1u32.to_be_bytes());
+    d[4..8].copy_from_slice(&pkg.info.content_type.to_be_bytes());
+    for (i, c) in pkg.info.display_name.encode_utf16().take(127).enumerate() {
+        d[8 + 2 * i..10 + 2 * i].copy_from_slice(&c.to_be_bytes());
+    }
+    d[0x108..0x108 + name.len()].copy_from_slice(name.as_bytes());
+    std::fs::write(header, d)?;
+    Ok(true)
+}
+
 /// The `XCONTENT_DATA` of every package of `content_type`, by file name.
 pub fn list(root: &Path, title_id: u32, content_type: u32) -> Vec<[u8; CONTENT_DATA_SIZE]> {
     let types = type_dir(root, title_id, content_type);

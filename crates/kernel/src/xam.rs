@@ -1,3 +1,4 @@
+use crate::avatar;
 use std::sync::{Arc, Mutex};
 
 use xenrust_cpu::CpuContext;
@@ -5,10 +6,8 @@ use xenrust_input::gamepad_capabilities_be;
 
 use crate::content;
 use crate::objects::KernelObject;
-use crate::runtime::XenRuntime;
+use crate::runtime::{KinectUiMode, XenRuntime};
 
-/// `XamAvatarGetAssets`' empty result: asset counts and arrays zero, +0 points at +0x40.
-const AVATAR_ASSETS_RESULT_SIZE: u32 = 0x80;
 /// The local profile's XUID (offline, so the top nibble is 0xE).
 const LOCAL_XUID: u64 = 0xE000_0000_0000_0001;
 /// `XCONTENT_AGGREGATE_DATA`: `XCONTENT_DATA`, then xuid at 0x138 and title id at 0x140.
@@ -170,7 +169,10 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // XamInputGetState(user_index, flags, state_ptr)
             let mut input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
             match input.get_state(a0) {
-                Ok(state) => {
+                Ok(mut state) => {
+                    if rt.is_ui_active() {
+                        state.gamepad = Default::default();
+                    }
                     if a2 != 0 {
                         let _ = mem.write_bytes(a2, &state.to_guest_be());
                     }
@@ -194,6 +196,17 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // { virtual_key, unicode, flags: be u16, user_index, hid_code: u8 }.
             if a2 == 0 {
                 0xA0 // ERROR_BAD_ARGUMENTS
+            } else if rt.is_ui_active() {
+                // Keep key tracking synchronized while the host system UI owns focus so no
+                // button press leaks to the game behind it.
+                let user = if a0 != 0 { mem.read_be_u32(a0) } else { 0xFF };
+                let _ = rt
+                    .input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_keystroke(user);
+                let _ = mem.write_bytes(a2, &[0u8; 8]);
+                0x10D2 // ERROR_EMPTY
             } else {
                 let user = if a0 != 0 { mem.read_be_u32(a0) } else { 0xFF };
                 let key = rt
@@ -254,9 +267,10 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x0881 => {
-            // XamNuiCameraElevationGetAngle(out_angle_ptr) -> 0 degrees
+            // XamNuiCameraElevationGetAngle(out_angle_ptr) -> live sensor tilt in degrees
             if a0 != 0 {
-                mem.write_be_u32(a0, 0);
+                let deg = rt.kinect_preview().tilt_deg.map_or(0, |d| d.round() as i32);
+                mem.write_be_u32(a0, deg as u32);
             }
             0
         }
@@ -275,15 +289,29 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x0873 => 1, // XamNuiIdentityGetSessionId
-        0x0356 | 0x046B => {
-            // XamShowNuiGuideUI / XamShowNuiTroubleshooterUI (the pause menu's Kinect tuner): no
-            // system UI here; the Kinect tilts itself to frame the player instead.
-            println!("[kinect] game opened the Kinect tuner (ordinal {ordinal:#06x})");
-            rt.request_kinect_tune();
+        0x0356 => {
+            // XamShowNuiGuideUI: Xbox 360 Kinect Guide (framing guide + manual tilt + auto tilt).
+            println!("[kinect] game opened the Kinect Guide (ordinal 0x0356)");
+            if rt.is_windowed() {
+                rt.open_kinect_ui(KinectUiMode::Guide);
+            } else {
+                system_ui_opened_and_closed(rt);
+            }
             0
         }
-        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0470 | 0x0472
-        | 0x0477 | 0x0478 | 0x0479 | 0x047A => 0,
+        0x046B => {
+            // XamShowNuiTroubleshooterUI ("Kinect Tuner" / "Kinect Config"): automatic tilt only.
+            println!("[kinect] game opened the Kinect tuner (ordinal 0x046b)");
+            rt.request_kinect_tune();
+            if rt.is_windowed() {
+                rt.open_kinect_ui(KinectUiMode::Tuner);
+            } else {
+                system_ui_opened_and_closed(rt);
+            }
+            0
+        }
+        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0472 | 0x0477
+        | 0x0478 | 0x0479 => 0,
         // XamShowNuiGamerCardUIForXUID / XamShowNuiMarketplaceUI / XamShowNuiControllerRequiredUI
         // and XamShowGoldUpgradeUI: system screens XenRust does not draw.
         0x0474 | 0x0476 | 0x047B | 0x06A5 => 0,
@@ -294,22 +322,22 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
 
         // =========================================================================
-        // Avatars (Kinect Sports): no avatar data, as Xenia with allow_avatar_initialization.
+        // Avatars (Kinect Sports): everyone gets the title's own default body.
         // =========================================================================
         0x05DC | 0x05DD | 0x05E3 => 0, // XamAvatarInitialize / Shutdown / SetCustomAsset
         0x05E0 => {
             // XamAvatarGetAssetsResultSize(mask, result_size_ptr, gpu_size_ptr)
-            mem.write_be_u32(a1, AVATAR_ASSETS_RESULT_SIZE);
+            mem.write_be_u32(a1, avatar::RESULT_SIZE);
             mem.write_be_u32(a2, 0);
             0
         }
         0x05E1 => {
-            // XamAvatarGetAssets(metadata, mask, flags, result, gpu_buffer, overlapped): an empty
-            // asset set, its +0 pointing at an empty skeleton block. Kinect Sports walks the
-            // result even when the call fails (Xenia 4D5308C9 note), so it must succeed.
+            // XamAvatarGetAssets(metadata, mask, flags, result, gpu_buffer, overlapped). Kinect
+            // Sports walks the result even when the call fails (Xenia 4D5308C9 note), so it must
+            // succeed.
             if a3 != 0 {
-                let _ = mem.write_bytes(a3, &[0; AVATAR_ASSETS_RESULT_SIZE as usize]);
-                mem.write_be_u32(a3, a3 + 0x40);
+                let body = rt.avatar_body(avatar::dressed_by_title(a1));
+                avatar::write_assets(mem, a3, a0, a1, body.as_ref());
             }
             match ctx.r[8] as u32 {
                 0 => 0,
@@ -469,6 +497,30 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
+        0x025C if a2 == 2 && a1 <= 1 => {
+            // XamContentCreateEnumerator(user, device, content_type, flags, items_per_enumerate,
+            // buffer_size_ptr, handle_ptr) for downloadable content: the packages installed in
+            // the save folder (`content::install_dlc`), on any device or the hard drive.
+            let mut left = rt
+                .vfs
+                .save_root()
+                .map(|root| content::list(root, rt.title_id(), 2))
+                .unwrap_or_default();
+            left.reverse();
+            let h = rt.insert_object(KernelObject::ContentEnumerator(Arc::new(Mutex::new(left))));
+            let (per_call, size_ptr, handle_ptr) =
+                (ctx.r[7] as u32, ctx.r[8] as u32, ctx.r[9] as u32);
+            if size_ptr != 0 {
+                mem.write_be_u32(
+                    size_ptr,
+                    per_call.max(1) * content::CONTENT_DATA_SIZE as u32,
+                );
+            }
+            if handle_ptr != 0 {
+                mem.write_be_u32(handle_ptr, h);
+            }
+            0
+        }
         0x0231 | 0x024E | 0x025C | 0x025D | 0x0279 | 0x02EE => {
             // Create enumerator handle -> returns valid handle; XamEnumerate yields 0 items
             let private = Arc::new(Mutex::new(0));
@@ -504,8 +556,31 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x0250 | 0x0232 => 0x0000_0012, // XamEnumerate -> ERROR_NO_MORE_FILES (18)
-        0x0265 => 0,                    // XamContentGetDeviceState -> ready
+        0x0250 | 0x0232 => match rt.get_content_enumerator(a0).filter(|_| ordinal == 0x0250) {
+            None => 0x0000_0012, // XamEnumerate -> ERROR_NO_MORE_FILES (18)
+            Some(left) => {
+                // XamEnumerate(handle, flags, buffer, buffer_size, items_returned_ptr, overlapped)
+                let (returned, ov) = (ctx.r[7] as u32, ctx.r[8] as u32);
+                let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+                let fit = a3 as usize / content::CONTENT_DATA_SIZE;
+                let batch: Vec<_> = (0..fit).map_while(|_| left.pop()).collect();
+                for (i, d) in batch.iter().enumerate() {
+                    let _ = mem.write_bytes(a2 + (i * content::CONTENT_DATA_SIZE) as u32, d);
+                }
+                let n = batch.len() as u32;
+                let result = if n == 0 { 0x12 } else { 0 };
+                if returned != 0 {
+                    mem.write_be_u32(returned, n);
+                }
+                if ov != 0 {
+                    let extended = if n == 0 { 0x8007_0012 } else { 0 };
+                    complete_overlapped_ex(rt, ctx, ov, result, extended, n)
+                } else {
+                    u64::from(result)
+                }
+            }
+        },
+        0x0265 => 0, // XamContentGetDeviceState -> ready
         0x025E => {
             // XamContentGetDeviceData(device_id, X_CONTENT_DEVICE_DATA*): the one hard drive, id 1.
             if a0 != 1 {
@@ -530,19 +605,25 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             0
         }
         0x028A => u64::from(rt.create_notify_listener(ctx.r[3])), // XamNotifyCreateListener(areas)
-        0x02CB => {
+        0x02CB | 0x0470 => {
             // XamShowDeviceSelectorUI(user, content_type, flags, total_requested: u64, device_id_ptr,
             // overlapped): no UI, the hard drive (device 1) is chosen, as Xenia does headless.
-            let (dev, ov) = (ctx.r[7] as u32, ctx.r[8] as u32);
+            // XamShowNuiDeviceSelectorUI takes a tracking id before them.
+            let first = if ordinal == 0x0470 { 4 } else { 3 };
+            let (dev, ov) = (ctx.r[first + 4] as u32, ctx.r[first + 5] as u32);
             if ov == 0 || dev == 0 {
                 0x57 // ERROR_INVALID_PARAMETER
             } else {
                 mem.write_be_u32(dev, 1);
-                // XN_SYS_UI on, then off: the selector "closed" right away.
-                rt.broadcast_notification(0x09, 1);
-                rt.broadcast_notification(0x09, 0);
+                system_ui_opened_and_closed(rt);
                 complete_overlapped(rt, ctx, ov, 0)
             }
+        }
+        0x02BC | 0x047A => {
+            // XamShowSigninUI(panes, flags) / XamShowNuiSigninUI(tracking_id, user, flags): player
+            // 0 is always signed in, so there is nothing to choose.
+            system_ui_opened_and_closed(rt);
+            0
         }
         0x028B => {
             // XNotifyGetNext(handle, match_id, id_ptr, param_ptr) -> BOOL
@@ -555,7 +636,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             u64::from(next.is_some())
         }
-        0x02EC => 0, // XamIsUIActive -> false
+        0x02EC => u64::from(rt.is_ui_active()), // XamIsUIActive
         0x0259 => {
             // XamContentCreateEx(user, root_name, content_data, flags, disposition_ptr,
             //                    license_mask_ptr, cache_size, content_size, overlapped)
@@ -579,7 +660,9 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 mem.write_be_u32(a4, disposition);
             }
             if a5 != 0 && result == 0 {
-                mem.write_be_u32(a5, 0); // license mask
+                // Saves carry no license; downloadable content (type 2) is fully licensed.
+                let dlc = mem.read_be_u32(a2 + 4) == 2;
+                mem.write_be_u32(a5, if dlc { 0xFFFF_FFFF } else { 0 });
             }
             if overlapped != 0 {
                 let extended = if result == 0 { 0 } else { 0x8007_0000 | result };
@@ -627,8 +710,8 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269
-        | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BC | 0x02BF | 0x02C1
-        | 0x02C7 | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7
+        | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
@@ -724,6 +807,13 @@ fn next_saves(rt: &XenRuntime, param: u32) -> u32 {
     n as u32
 }
 
+/// `XN_SYS_UI` on, then off: a system screen XenRust does not draw "closed" right away. Titles
+/// wait for the pair before they take input again.
+fn system_ui_opened_and_closed(rt: &XenRuntime) {
+    rt.broadcast_notification(0x09, 1);
+    rt.broadcast_notification(0x09, 0);
+}
+
 /// The depth picture of image stream `stream` for the newest skeletons, as a `NUI_IMAGE_FRAME`
 /// whose `pFrameTexture` is a linear k_16 D3D texture: one per skeleton frame, else None.
 /// JD2015 locks the texture and copies pitch x height bytes into its own (ADR-028).
@@ -758,7 +848,7 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
             // drops the top bits.
             24 | 1 << 6 | (pixels & 0xFFFF_F000),
             (w - 1) | (h - 1) << 13, // size
-            0x688 << 1,              // swizzle xyzw
+            0x688 << 1 | 1,          // swizzle xyzw, integer samples (D3DFORMAT 0x1A220058)
             0,                       // one mip level
             1 << 9,                  // 2D
         ];

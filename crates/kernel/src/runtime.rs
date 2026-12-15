@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use xenrust_kinect::frame::SkeletonFrame;
 use xenrust_ppc::{Opcode, decode};
 use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
+use crate::avatar::{self, Body};
 use crate::dispatcher::Dispatcher;
 use crate::objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
@@ -24,6 +25,9 @@ use crate::xboxkrnl::dispatch_xboxkrnl;
 
 /// Host stack reserved for each guest thread (address space; Windows commits what is used).
 const GUEST_HOST_STACK: usize = 64 * 1024 * 1024;
+/// Display registers the vblank handler touches: is the beam in the blank, and the next surface.
+const D1MODE_VBLANK_STATUS: usize = 0x1951;
+const D1GRPH_PRIMARY_SURFACE_ADDRESS: usize = 0x1844;
 
 /// A timer's set count, kept after its 16-byte dispatcher header (`new_handle` allocates 32).
 pub(crate) const TIMER_GENERATION: u32 = 0x10;
@@ -63,6 +67,54 @@ pub struct PresentedFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub frame_index: u64,
+}
+
+/// Which Xbox 360 Kinect system UI overlay is currently open in the host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum KinectUiMode {
+    #[default]
+    None = 0,
+    /// `XamShowNuiGuideUI` (`0x0356`): framing guide + manual tilt + auto tilt.
+    Guide = 1,
+    /// `XamShowNuiTroubleshooterUI` (`0x046B`): automatic tilt tuner only.
+    Tuner = 2,
+}
+
+impl KinectUiMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Guide,
+            2 => Self::Tuner,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Latest live camera preview and tilt/tuner telemetry shown inside the Kinect Guide/Tuner UI.
+#[derive(Debug, Clone, Default)]
+pub struct KinectPreview {
+    pub rgb: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub has_motor: bool,
+    pub tilt_deg: Option<f32>,
+    pub tuner_status: String,
+    pub tuner_running: bool,
+    pub brightness: u8,
+}
+
+/// Motor / tuner command sent from the interactive Kinect Guide/Tuner UI to the camera thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KinectMotorCmd {
+    /// Move tilt motor relative by `delta` degrees (clamped to `-TILT_MAX..=TILT_MAX`).
+    TiltStep(i32),
+    /// Level tilt motor to 0 degrees.
+    Level,
+    /// Start (or restart) automatic framing tilt.
+    AutoTune,
+    /// Stop an in-progress auto-tune and turn the LED back to green.
+    CancelAutoTune,
 }
 
 /// Holds `VdSwap` to the console's 60 Hz display, like `D3DPRESENT_INTERVAL_ONE`: a swap comes
@@ -162,6 +214,14 @@ pub struct XenRuntime {
     /// The game opened its Kinect tuner (pause menu "Kinect Config"): the camera thread tilts
     /// the Kinect to frame the player.
     kinect_tune: AtomicBool,
+    /// True when running with a live host window (`--window`), allowing interactive system UIs.
+    windowed: AtomicBool,
+    /// Currently open Kinect Guide (`0x0356`) or Kinect Tuner (`0x046B`) overlay (`KinectUiMode`).
+    kinect_ui: AtomicU8,
+    /// Latest camera RGB + motor tilt + auto-tuner status rendered by the Kinect Guide/Tuner UI.
+    kinect_preview: Mutex<KinectPreview>,
+    /// Queued motor / tuner commands issued from the Kinect Guide/Tuner overlay.
+    kinect_motor_cmds: Mutex<VecDeque<KinectMotorCmd>>,
     /// NUI depth streams: `handle -> (frame, pixels, skeleton frame number last delivered)`.
     pub nui_images: Mutex<BTreeMap<u32, (u32, u32, u32)>>,
     /// `LDICreateDecompression` streams (LZX).
@@ -174,6 +234,7 @@ pub struct XenRuntime {
     execution_id_addr: AtomicU32,
     tls_info: Mutex<Option<TlsInfo>>,
     sections: Mutex<BTreeMap<String, (u32, u32)>>,
+    avatar_bodies: Mutex<Vec<Body>>,
     xex_header_fields: Mutex<BTreeMap<u32, u32>>,
     static_func_table: OnceLock<Vec<FuncTableEntry>>,
     direct_func_table: OnceLock<DirectFuncTable>,
@@ -183,8 +244,8 @@ pub struct XenRuntime {
     native_threads_enabled: AtomicBool,
     trace_imports: AtomicBool,
     gfx_interrupt_cb: Mutex<(u32, u32)>,
-    /// CPU indexes of `PM4_INTERRUPT` packets waiting for the interrupt thread.
-    interrupt_queue: Mutex<Vec<u32>>,
+    /// `PM4_INTERRUPT`s waiting for the interrupt thread, the one it is running included.
+    interrupt_queue: Mutex<Vec<xenrust_gpu::pm4::CpInterrupt>>,
     interrupt_cv: Condvar,
     interrupt_thread_started: AtomicBool,
     /// Async GPU Command Processor thread state (ADR-019): lock-free WPTR/RPTR and wake condvar.
@@ -248,6 +309,10 @@ impl XenRuntime {
             resume: (Mutex::new(()), Condvar::new()),
             io_completions: Mutex::new(HashMap::new()),
             kinect_tune: AtomicBool::new(false),
+            windowed: AtomicBool::new(false),
+            kinect_ui: AtomicU8::new(KinectUiMode::None as u8),
+            kinect_preview: Mutex::new(KinectPreview::default()),
+            kinect_motor_cmds: Mutex::new(VecDeque::new()),
             nui_images: Mutex::new(BTreeMap::new()),
             ldi: Mutex::default(),
             probes: Mutex::new(BTreeMap::new()),
@@ -257,6 +322,7 @@ impl XenRuntime {
             execution_id_addr: AtomicU32::new(0),
             tls_info: Mutex::new(None),
             sections: Mutex::new(BTreeMap::new()),
+            avatar_bodies: Mutex::new(Vec::new()),
             xex_header_fields: Mutex::new(BTreeMap::new()),
             static_func_table: OnceLock::new(),
             direct_func_table: OnceLock::new(),
@@ -418,7 +484,7 @@ impl XenRuntime {
         var_addrs.insert(0x0158, krnl_ver); // XboxKrnlVersion
 
         let ts_bundle = self.memory.alloc_system(0x20, 16)?;
-        self.memory.write_be_u32(ts_bundle + 16, 1); // tick count
+        self.start_kernel_clock(ts_bundle);
         var_addrs.insert(0x00AD, ts_bundle); // KeTimeStampBundle
 
         let gpu_mhz = self.memory.alloc_system(0x10, 16)?;
@@ -626,6 +692,26 @@ impl XenRuntime {
             });
     }
 
+    /// Keeps `KeTimeStampBundle` current: interrupt and system time in 100 ns, then the
+    /// milliseconds `GetTickCount` returns.
+    pub fn start_kernel_clock(&self, bundle: u32) {
+        let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("xenrust-clock".into())
+            .spawn(move || {
+                loop {
+                    let up = rt.start_time.elapsed();
+                    let mem = &rt.memory;
+                    mem.write_be_u64(bundle, up.as_nanos() as u64 / 100);
+                    mem.write_be_u64(bundle + 8, crate::xboxkrnl::filetime_now());
+                    mem.write_be_u32(bundle + 16, up.as_millis() as u32);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+    }
+
     /// `NtCancelTimer`: the pending signal of `arm_timer` never comes.
     pub fn cancel_timer(&self, obj: u32) {
         let generation = self.memory.read_be_u32(obj + TIMER_GENERATION);
@@ -667,6 +753,105 @@ impl XenRuntime {
     /// True once per request since the last call.
     pub fn take_kinect_tune_request(&self) -> bool {
         self.kinect_tune.swap(false, Ordering::AcqRel)
+    }
+
+    /// Records whether this run owns an interactive host window (`--window`).
+    pub fn set_windowed(&self, windowed: bool) {
+        self.windowed.store(windowed, Ordering::Release);
+    }
+
+    pub fn is_windowed(&self) -> bool {
+        self.windowed.load(Ordering::Acquire)
+    }
+
+    /// Returns which Kinect system UI overlay is currently active (`None`, `Guide`, or `Tuner`).
+    pub fn kinect_ui_mode(&self) -> KinectUiMode {
+        KinectUiMode::from_u8(self.kinect_ui.load(Ordering::Acquire))
+    }
+
+    /// True while any Xbox 360 system UI overlay (`XamIsUIActive`) is shown.
+    pub fn is_ui_active(&self) -> bool {
+        self.kinect_ui_mode() != KinectUiMode::None
+    }
+
+    /// Opens the interactive Kinect Guide or Tuner overlay and broadcasts `XN_SYS_UI = 1`
+    /// when transitioning from closed to open.
+    pub fn open_kinect_ui(&self, mode: KinectUiMode) {
+        if mode == KinectUiMode::None {
+            self.close_kinect_ui();
+            return;
+        }
+        let prev = self.kinect_ui.swap(mode as u8, Ordering::AcqRel);
+        if prev == KinectUiMode::None as u8 {
+            self.broadcast_notification(0x09, 1);
+        }
+    }
+
+    /// Closes the interactive Kinect Guide or Tuner overlay, broadcasts `XN_SYS_UI = 0`,
+    /// suppresses any still-held close key from leaking to the game, and cancels any pending
+    /// auto-tune so the motor does not move after the user returns to gameplay.
+    pub fn close_kinect_ui(&self) {
+        let prev = self
+            .kinect_ui
+            .swap(KinectUiMode::None as u8, Ordering::AcqRel);
+        if prev != KinectUiMode::None as u8 {
+            self.input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suppress_currently_held();
+            self.push_kinect_motor_cmd(KinectMotorCmd::CancelAutoTune);
+            self.broadcast_notification(0x09, 0);
+        }
+    }
+
+    /// Updates the camera preview and tilt/tuner telemetry shown by the Kinect Guide/Tuner UI.
+    pub fn update_kinect_preview(&self, preview: KinectPreview) {
+        *self
+            .kinect_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = preview;
+    }
+
+    /// Updates only lightweight motor/tuner telemetry without touching the RGB preview buffer.
+    pub fn update_kinect_telemetry(
+        &self,
+        has_motor: bool,
+        tilt_deg: Option<f32>,
+        tuner_status: String,
+        tuner_running: bool,
+        brightness: u8,
+    ) {
+        let mut p = self
+            .kinect_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        p.has_motor = has_motor;
+        p.tilt_deg = tilt_deg;
+        p.tuner_status = tuner_status;
+        p.tuner_running = tuner_running;
+        p.brightness = brightness;
+    }
+
+    pub fn kinect_preview(&self) -> KinectPreview {
+        self.kinect_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn push_kinect_motor_cmd(&self, cmd: KinectMotorCmd) {
+        self.kinect_motor_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(cmd);
+    }
+
+    pub fn take_kinect_motor_cmds(&self) -> Vec<KinectMotorCmd> {
+        self.kinect_motor_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 
     /// Frame number and time stamp (ms, strictly increasing) of the latest skeleton.
@@ -911,6 +1096,18 @@ impl XenRuntime {
         }
     }
 
+    /// The packages a content enumerator has left to list.
+    pub fn get_content_enumerator(
+        &self,
+        handle: u32,
+    ) -> Option<Arc<Mutex<Vec<[u8; crate::content::CONTENT_DATA_SIZE]>>>> {
+        let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
+        match h.get(handle)? {
+            KernelObject::ContentEnumerator(e) => Some(Arc::clone(e)),
+            _ => None,
+        }
+    }
+
     pub fn get_file(&self, handle: u32) -> Option<Arc<Mutex<KernelFile>>> {
         let h = self.handles.read().unwrap_or_else(|e| e.into_inner());
         match h.get(handle)? {
@@ -934,6 +1131,15 @@ impl XenRuntime {
             map.entry(cs_addr)
                 .or_insert_with(|| Arc::new(KernelMutant::new(None))),
         )
+    }
+
+    /// Drops the host mutex of a critical section the game initializes: an earlier one at the same
+    /// address may have been freed while held.
+    pub fn forget_critical_section(&self, cs_addr: u32) {
+        self.critical_sections[cs_shard(cs_addr)]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cs_addr);
     }
 
     /// The guest thread whose KTHREAD is at `kthread`.
@@ -1112,6 +1318,20 @@ impl XenRuntime {
         *self.tls_info.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The body in the title's avatar library, for an avatar the title itself puts the clothes
+    /// `dressed` on; `None` until the library has unpacked it.
+    pub fn avatar_body(&self, dressed: u32) -> Option<Body> {
+        let mut bodies = self.avatar_bodies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(body) = bodies.iter().find(|b| b.dressed == dressed) {
+            return Some(*body);
+        }
+        let (start, len) = self.lookup_section(".data")?;
+        let model = avatar::find_default_model(&self.memory, start, len)?;
+        let body = Body::new(&self.memory, model, dressed)?;
+        bodies.push(body);
+        Some(body)
+    }
+
     pub fn lookup_section(&self, name: &str) -> Option<(u32, u32)> {
         self.sections
             .lock()
@@ -1201,6 +1421,9 @@ impl XenRuntime {
 
     /// A guest store to a GPU register: may run ring packets, present a frame, raise interrupts.
     /// An MMIO read: the APU's XMA registers (ADR-017) or the GPU's.
+    ///
+    /// The vblank handler's display registers never wait for the command processor, which holds
+    /// the GPU for as long as a frame takes.
     pub fn mmio_read32(&self, addr: u32) -> u32 {
         if addr & 0xFFFF_0000 == xenrust_audio::xma::APU_MMIO_BASE {
             return self.audio.apu.mmio_read32(addr, self.xma_contexts);
@@ -1212,6 +1435,9 @@ impl XenRuntime {
             }
             if idx == xenrust_gpu::pm4::reg::CP_RB_WPTR {
                 return self.cp_wptr.load(Ordering::Acquire);
+            }
+            if idx == D1MODE_VBLANK_STATUS {
+                return 1;
             }
         }
         self.gpu
@@ -1239,6 +1465,9 @@ impl XenRuntime {
             self.cp_wptr.store(val, Ordering::Release);
             self.wake_cp();
             return;
+        }
+        if idx == D1GRPH_PRIMARY_SURFACE_ADDRESS && self.cp_thread_started.load(Ordering::Acquire) {
+            return; // `XE_SWAP` presents; nothing here reads it
         }
         let irqs = {
             let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,6 +1503,11 @@ impl XenRuntime {
             self.cp_thread_started.store(false, Ordering::Release);
             return;
         };
+        let cp = Arc::clone(&rt);
+        self.gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_interrupt = Some(Box::new(move |irq| cp.run_cp_interrupt(irq)));
         let _ = std::thread::Builder::new()
             .name("xenrust-gpu-cp".into())
             .stack_size(GUEST_HOST_STACK)
@@ -1313,16 +1547,32 @@ impl XenRuntime {
             });
     }
 
-    /// Hands `PM4_INTERRUPT` CPU indexes to the interrupt thread.
-    pub fn queue_gfx_interrupts(&self, cpus: Vec<u32>) {
-        if cpus.is_empty() {
+    /// Hands `PM4_INTERRUPT`s to the interrupt thread.
+    pub fn queue_gfx_interrupts(&self, irqs: Vec<xenrust_gpu::pm4::CpInterrupt>) {
+        if irqs.is_empty() {
             return;
         }
         self.interrupt_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .extend(cpus);
-        self.interrupt_cv.notify_one();
+            .extend(irqs);
+        self.interrupt_cv.notify_all();
+    }
+
+    /// Runs the guest callback for one `PM4_INTERRUPT` on the interrupt thread and waits for it.
+    fn run_cp_interrupt(&self, irq: xenrust_gpu::pm4::CpInterrupt) {
+        if !self.interrupt_thread_started.load(Ordering::Acquire) {
+            return; // no callback registered
+        }
+        self.queue_gfx_interrupts(vec![irq]);
+        let q = self
+            .interrupt_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A handler that itself needs the command processor must not hang it for good.
+        let _ = self
+            .interrupt_cv
+            .wait_timeout_while(q, Duration::from_millis(50), |q| !q.is_empty());
     }
 
     /// A guest stack and PCR for a host thread that runs guest callbacks: `(pcr, stack_top)`.
@@ -1344,14 +1594,14 @@ impl XenRuntime {
     /// Calls each XAudio render driver client's callback once, with its context word in r3.
     pub fn pump_audio_clients(&self, ctx: &mut CpuContext) {
         let (sp, pcr) = (ctx.r[1], ctx.r[13]);
-        for (callback, arg) in self.audio.clients() {
+        self.audio.call_clients(|callback, arg| {
             ctx.r[1] = sp;
             ctx.r[13] = pcr;
             ctx.r[3] = u64::from(arg);
             ctx.lr = 0xFFFF_FFF0;
             ctx.halted = 0;
             self.execute_guest_entry(ctx, callback);
-        }
+        });
     }
 
     /// The audio hardware's clock: one host thread asks every render driver client for a frame
@@ -1416,17 +1666,23 @@ impl XenRuntime {
                     CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
                 let mut next_vblank = Instant::now() + frame;
                 loop {
-                    let queued = {
+                    let irq = {
                         let q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
                         let wait = next_vblank.saturating_duration_since(Instant::now());
-                        let (mut q, _) = rt
+                        let (q, _) = rt
                             .interrupt_cv
                             .wait_timeout_while(q, wait, |q| q.is_empty())
                             .unwrap_or_else(|e| e.into_inner());
-                        std::mem::take(&mut *q)
+                        q.first().cloned()
                     };
-                    for cpu in queued {
-                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 1, cpu);
+                    if let Some(irq) = irq {
+                        irq.restore_scratch(&rt.memory);
+                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 1, irq.cpu);
+                        rt.interrupt_queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(0);
+                        rt.interrupt_cv.notify_all();
                     }
                     let now = Instant::now();
                     if now >= next_vblank {
@@ -1465,6 +1721,9 @@ impl XenRuntime {
         let (cb, user_data) = self.gfx_interrupt_callback();
         if cb == 0 {
             return;
+        }
+        if source == 1 && self.is_tracing() {
+            eprintln!("[gfx-int] CP interrupt on cpu {cpu} -> 0x{cb:08X}");
         }
         self.memory.write_u8(pcr + 0x10C, cpu as u8); // prcb.current_cpu
         ctx.r[1] = u64::from(stack_top);
@@ -1573,6 +1832,19 @@ impl XenRuntime {
             } = cmd
             {
                 let tex = xenrust_gpu::texture::TextureFetch::decode(fetch);
+                {
+                    // Rare (on change only): tells a black screen from an unread front buffer.
+                    static LAST: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
+                    let now = (frontbuffer_phys, tex.format, frame.is_some());
+                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != now {
+                        eprintln!(
+                            "[swap] frame {frame_index}: frontbuffer 0x{frontbuffer_phys:08X} format {} {}x{} rendered={}",
+                            tex.format, tex.width, tex.height, now.2
+                        );
+                        *last = now;
+                    }
+                }
                 let (w, h, rgba) = match frame.or_else(|| {
                     xenrust_gpu::texture::read_rgba8(&self.memory, &tex)
                         .map(|rgba| (tex.width, tex.height, rgba))
