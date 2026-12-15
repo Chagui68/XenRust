@@ -18,7 +18,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use cranelift_codegen::Context;
-    use cranelift_codegen::ir::{AbiParam, Signature, types};
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
+    use cranelift_codegen::isa::CallConv;
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
@@ -33,10 +34,16 @@ mod tests {
     unsafe extern "C" fn test_call_hook(_ctx: *mut CpuContext, hook: u32) {
         LAST_HOOK.store(hook, std::sync::atomic::Ordering::SeqCst);
     }
+    static LAST_MMIO_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     unsafe extern "C" fn test_mmio_read32(_ctx: *mut CpuContext, _addr: u32) -> u32 {
         0x1234_5678
     }
-    unsafe extern "C" fn test_mmio_write32(_ctx: *mut CpuContext, _addr: u32, _val: u32) {}
+    unsafe extern "C" fn test_mmio_write32(_ctx: *mut CpuContext, addr: u32, val: u32) {
+        LAST_MMIO_WRITE.store(
+            (u64::from(addr) << 32) | u64::from(val),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
     unsafe extern "C" fn test_timebase(_ctx: *mut CpuContext) -> u64 {
         0x0000_0001_0000_0042
     }
@@ -444,6 +451,102 @@ mod tests {
         assert_eq!(cpu.r[3], 35);
     }
 
+    /// ADR-041: two guest functions that branch (`b`) into each other a million times, as a
+    /// state machine does. With call-then-return each branch kept a host frame and overflowed
+    /// the host stack; with `tail` functions and `return_call` the stack stays flat.
+    #[test]
+    fn guest_tail_branches_do_not_grow_the_host_stack() {
+        let (a_addr, b_addr) = (0x8200_3000u32, 0x8200_3010u32);
+        // A: addi r3,r3,-1; cmpwi r3,0; beqlr; b B.   B: b A.
+        let code_a = [0x3863_FFFF_u32, 0x2C03_0000, 0x4D82_0020, 0x4800_0004];
+        let code_b = [0x4BFF_FFF0_u32];
+        let mut jb = JITBuilder::with_flags(
+            &[("preserve_frame_pointers", "true")],
+            cranelift_module::default_libcall_names(),
+        )
+        .unwrap();
+        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
+        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
+        jb.symbol("xenrust_call_import", test_call_import as *const u8);
+        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
+        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
+        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
+        jb.symbol("xenrust_timebase", test_timebase as *const u8);
+        let mut module = JITModule::new(jb);
+        let call_conv = module.isa().default_call_conv();
+        let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
+        let mut tail_sig = Signature::new(CallConv::Tail);
+        tail_sig.params.push(AbiParam::new(types::I64));
+        let mut c_sig = Signature::new(call_conv);
+        c_sig.params.push(AbiParam::new(types::I64));
+        let fid_a = module
+            .declare_function("sub_82003000", Linkage::Export, &tail_sig)
+            .unwrap();
+        let fid_b = module
+            .declare_function("sub_82003010", Linkage::Export, &tail_sig)
+            .unwrap();
+        let fid_c = module
+            .declare_function("c_82003000", Linkage::Export, &c_sig)
+            .unwrap();
+        let known = BTreeMap::from([(a_addr, fid_a), (b_addr, fid_b)]);
+        let info = |start: u32, end: u32| FunctionInfo {
+            start,
+            end,
+            from_pdata: false,
+            is_import_thunk: false,
+            direct_calls: vec![],
+            switch_tables: vec![],
+        };
+        let (mut ctx_ir, mut fb_ctx) = (Context::new(), FunctionBuilderContext::new());
+        for (fid, f, words) in [
+            (fid_a, info(a_addr, b_addr), &code_a[..]),
+            (fid_b, info(b_addr, b_addr + 4), &code_b[..]),
+        ] {
+            ctx_ir.clear();
+            ctx_ir.func.signature = tail_sig.clone();
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            let mut b = FunctionBuilder::new(&mut ctx_ir.func, &mut fb_ctx);
+            translate_function(&mut module, &mut b, &f, &bytes, &known, helpers, false);
+            b.finalize(module.target_config());
+            module.define_function(fid, &mut ctx_ir).unwrap();
+        }
+        // The C-ABI trampoline the runtime calls, as the object compiler emits.
+        ctx_ir.clear();
+        ctx_ir.func.signature = c_sig;
+        {
+            let mut b = FunctionBuilder::new(&mut ctx_ir.func, &mut fb_ctx);
+            let block = b.create_block();
+            b.append_block_params_for_function_params(block);
+            b.switch_to_block(block);
+            b.seal_block(block);
+            let arg = b.block_params(block)[0];
+            let body = module.declare_func_in_func(fid_a, b.func);
+            b.ins().call(body, &[arg]);
+            b.ins().return_(&[]);
+            b.finalize(module.target_config());
+        }
+        module.define_function(fid_c, &mut ctx_ir).unwrap();
+        module.finalize_definitions().unwrap();
+
+        let entry = module.get_finalized_function(fid_c) as usize;
+        // 1 MiB of host stack: a million kept frames would overflow it.
+        let r3 = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let f: unsafe extern "C" fn(*mut CpuContext) =
+                    unsafe { std::mem::transmute(entry) };
+                let mem = GuestMemory::new().unwrap();
+                let mut cpu = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+                cpu.r[3] = 1_000_000;
+                unsafe { f(&mut cpu) };
+                cpu.r[3]
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(r3, 0);
+    }
+
     #[test]
     fn probed_function_reports_its_address_to_the_hook_on_entry() {
         let addr = 0x8200_2000u32;
@@ -716,6 +819,118 @@ mod tests {
             ctx.set_vr_f32(5, [0.5, 2.0, -3.0, 1.0e-3]);
             ctx.vr[6] = [0x0000_1234, 0x0001_0000, 0xFFFF, 7];
             ctx.vr[97] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// What Kinect Sports' movie decoder and menus interpreted 1,500 million times in two
+    /// minutes: halfword math, merges, splats and compares, condition register logic, `dcbz`,
+    /// divisions and 64-bit shifts.
+    #[test]
+    fn wmv_hot_ops_run_natively() {
+        use xenrust_ppc::Opcode::{self, *};
+        use xenrust_ppc::decode;
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let x = |op: u32, xo: u32, rt: u32, ra: u32, rb: u32| {
+            (op << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+        // mfcr after each record form keeps its CR6.
+        let mfcr = |rt: u32| (x(31, 19, rt, 0, 0), Mfcr);
+        let program: Vec<(u32, Opcode)> = vec![
+            (vx(0, 3, 1, 2), Vaddubm),
+            (vx(64, 4, 1, 2), Vadduhm),
+            (vx(1088, 5, 1, 2), Vsubuhm),
+            (vx(1856, 6, 1, 2), Vsubshs),
+            (vx(576, 7, 1, 2), Vadduhs),
+            (vx(1600, 8, 1, 2), Vsubuhs),
+            (vx(258, 9, 1, 2), Vmaxsb),
+            (vx(322, 10, 1, 2), Vmaxsh),
+            (vx(834, 11, 1, 2), Vminsh),
+            (vx(66, 12, 1, 2), Vmaxuh),
+            (vx(578, 13, 1, 2), Vminuh),
+            (vx(514, 14, 1, 2), Vminub),
+            (vx(770, 15, 1, 2), Vminsb),
+            (vx(1024, 16, 1, 2), Vsububm),
+            (vx(1026, 17, 1, 2), Vavgub),
+            (vx(1090, 18, 1, 2), Vavguh),
+            (vx(128, 19, 1, 2), Vadduwm),
+            (vx(1152, 20, 1, 2), Vsubuwm),
+            (vx(640, 21, 1, 2), Vadduws),
+            (vx(1664, 22, 1, 2), Vsubuws),
+            (vx(130, 23, 1, 2), Vmaxuw),
+            (vx(642, 24, 1, 2), Vminuw),
+            (vx(386, 25, 1, 2), Vmaxsw),
+            (vx(898, 26, 1, 2), Vminsw),
+            (vx(76, 27, 1, 2), Vmrghh),
+            (vx(332, 28, 1, 2), Vmrglh),
+            (vx(524, 29, 5, 1), Vspltb),
+            (vx(588, 30, 5, 1), Vsplth),
+            (vx(388, 31, 1, 2), Vslw),
+            (vx(644, 1, 1, 2), Vsrw), // d is a
+            (
+                (4 << 26) | (2 << 21) | (33 << 16 & 0x1F_0000) | (34 << 11 & 0xF800) | 47,
+                Vnmsubfp,
+            ),
+            (vx(70 | 1 << 10, 3, 4, 5), Vcmpequh),
+            mfcr(14),
+            (vx(838 | 1 << 10, 4, 4, 4), Vcmpgtsh),
+            mfcr(15),
+            (vx(582, 5, 6, 7), Vcmpgtuh),
+            (vx(6 | 1 << 10, 6, 7, 7), Vcmpequb),
+            mfcr(16),
+            (vx(134, 7, 8, 9), Vcmpequw),
+            (vx(646, 8, 9, 10), Vcmpgtuw),
+            (vx(902, 9, 10, 11), Vcmpgtsw),
+            (vx(198 | 1 << 10, 10, 11, 11), Vcmpeqfp),
+            mfcr(17),
+            (vx(710, 11, 12, 13), Vcmpgtfp),
+            (vx(454, 12, 13, 14), Vcmpgefp),
+            (x(31, 0, 0, 3, 4), Cmp),
+            (x(19, 449, 5, 0, 2), Cror),
+            (x(19, 417, 6, 1, 2), Crorc),
+            (x(19, 257, 7, 0, 1), Crand),
+            (x(19, 129, 8, 0, 1), Crandc),
+            (x(19, 193, 9, 0, 1), Crxor),
+            (x(19, 289, 10, 1, 1), Creqv),
+            (x(19, 33, 11, 1, 2), Crnor),
+            (x(19, 225, 12, 0, 1), Crnand),
+            mfcr(18),
+            (x(31, 1014, 0, 6, 7), Dcbz),
+            (x(31, 1014, 1, 0, 8), Dcbz128),
+            (x(31, 491, 19, 3, 4), Divw),
+            (x(31, 491, 20, 3, 0), Divw),  // by zero
+            (x(31, 491, 21, 9, 10), Divw), // i32::MIN / -1
+            (x(31, 459, 22, 3, 4), Divwu),
+            (x(31, 459, 23, 3, 0), Divwu),
+            (x(31, 794, 3, 24, 11), Srad),
+            (x(31, 8, 25, 0, 0), Subfc), // keeps the carry apart from the next
+            (x(31, 794, 3, 26, 12), Srad), // by 64 or more
+            (x(31, 138, 27, 0, 0), Adde), // the carry of the last one
+            (x(31, 413 << 1, 3, 28, 4), Sradi),
+            (x(31, 83, 29, 0, 0), Mfmsr),
+            (0x4E80_0020, Bclr),
+        ];
+        for &(w, op) in &program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, mem| {
+            let data = 0x8201_0000u32;
+            mem.write_bytes(data, &[0xA5; 0x400]).unwrap();
+            ctx.vr[1] = [0x00FF_7F80, 0x0102_FEFD, 0x8000_7FFF, 0x7FFF_FFFF];
+            ctx.vr[2] = [0x01FF_8080, 0x0203_0102, 0x8000_0001, 0xF000_0001];
+            ctx.r[0] = 0;
+            ctx.r[3] = 0xFFFF_FFFF_FFFF_FF9B; // -101
+            ctx.r[4] = 7;
+            ctx.r[6] = u64::from(data);
+            ctx.r[7] = 0x15;
+            ctx.r[8] = u64::from(data) + 0x2FF;
+            ctx.r[9] = 0x8000_0000;
+            ctx.r[10] = 0xFFFF_FFFF;
+            ctx.r[11] = 3;
+            ctx.r[12] = 0x45;
         });
         assert_eq!(stats.fallback_insns, 0, "{stats:?}");
     }
@@ -1161,5 +1376,257 @@ mod tests {
             ctx.r[5] = 0;
             ctx.r[6] = 0;
         });
+    }
+
+    /// Differential test for the WMV/VC-1 HD video hot VMX ops: bit/octet shifts (`vsl`/`vsr`,
+    /// `vslo`/`vsro` + VMX128), lane rotates (`vrlb`/`vrlh`/`vrlw`/`vrlw128`), `stvehx` across all
+    /// 8 halfword lanes, reciprocals (`vrefp`/`vrsqrtefp`), and unsigned int->float (`vcfux`).
+    #[test]
+    fn wmv_rotate_shift_recip_and_stvehx_run_natively() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let vx128 = |op: u32, xo: u32, vd: u32, va: u32, vb: u32| {
+            (op << 26)
+                | ((vd & 31) << 21)
+                | ((va & 31) << 16)
+                | ((vb & 31) << 11)
+                | (((va >> 6) & 1) << 10)
+                | (xo << 4)
+                | (((va >> 5) & 1) << 5)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let vx128_3 = |x7: u32, vd: u32, uimm: u32, vb: u32| {
+            (6 << 26)
+                | ((vd & 31) << 21)
+                | (uimm << 16)
+                | ((vb & 31) << 11)
+                | (x7 << 4)
+                | ((vd >> 5) << 2)
+                | (vb >> 5)
+        };
+        let x31 = |xo: u32, rt: u32, ra: u32, rb: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+
+        let mut program: Vec<(u32, Opcode)> = vec![
+            // Variable-lane rotates (AltiVec + VMX128)
+            (vx(4, 10, 1, 2), Opcode::Vrlb),
+            (vx(68, 11, 1, 2), Opcode::Vrlh),
+            (vx(132, 12, 1, 2), Opcode::Vrlw),
+            (vx128(6, 0x05, 70, 1, 2), Opcode::Vrlw128),
+            // Bitwise 128-bit shifts (sh = 0, sh = 5)
+            (vx(452, 13, 1, 3), Opcode::Vsl),
+            (vx(708, 14, 1, 3), Opcode::Vsr),
+            (vx(452, 15, 1, 4), Opcode::Vsl),
+            (vx(708, 16, 1, 4), Opcode::Vsr),
+            // Octet 128-bit shifts (AltiVec + VMX128, sh = 0, 3, 15)
+            (vx(1036, 17, 1, 3), Opcode::Vslo),
+            (vx(1100, 18, 1, 3), Opcode::Vsro),
+            (vx128(5, 0x39, 71, 1, 5), Opcode::Vslo128),
+            (vx128(5, 0x3D, 72, 1, 5), Opcode::Vsro128),
+            (vx(1036, 19, 1, 4), Opcode::Vslo),
+            (vx(1100, 20, 1, 4), Opcode::Vsro),
+            // Reciprocal and reciprocal sqrt estimates (AltiVec + VMX128)
+            (vx(266, 21, 0, 6), Opcode::Vrefp),
+            (vx128_3(0x63, 73, 0, 6), Opcode::Vrefp128),
+            (vx(330, 22, 0, 6), Opcode::Vrsqrtefp),
+            (vx128_3(0x67, 74, 0, 6), Opcode::Vrsqrtefp128),
+            // Unsigned integer to float with and without scaling
+            (vx(778, 23, 0, 7), Opcode::Vcfux),
+            (vx(778, 24, 5, 7), Opcode::Vcfux),
+            (vx128_3(0x2F, 75, 3, 7), Opcode::Vcuxwfp128),
+        ];
+        // `stvehx` across all 8 halfword offsets (plus odd byte offsets that must mask `& !1`).
+        for i in 0u32..8 {
+            program.push((x31(167, 1, 6, 10 + i), Opcode::Stvehx));
+        }
+        program.push((0x4E80_0020, Opcode::Bclr));
+
+        for &(w, op) in &program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, mem| {
+            mem.write_bytes(0x8201_0000, &[0xCC; 0x40]).unwrap();
+            ctx.r[6] = 0x8201_0000;
+            for i in 0u64..8 {
+                // Mix even and odd addresses so `ea & !1` masking is exercised too.
+                ctx.r[10 + i as usize] = i * 2 + (i & 1);
+            }
+            ctx.vr[1] = [0x0123_4567, 0x89AB_CDEF, 0xFEDC_BA98, 0x7654_3210];
+            ctx.vr[2] = [0x0305_0701, 0x090B_0D0F, 0x1113_1517, 0x1F1E_0008];
+            ctx.vr[3] = [0, 0, 0, 5 | (3 << 3)]; // bit shift = 5, octet shift = 3
+            ctx.vr[4] = [0, 0, 0, 0]; // bit shift = 0, octet shift = 0
+            ctx.vr[5] = [0, 0, 0, 15 << 3]; // octet shift = 15
+            ctx.set_vr_f32(6, [4.0, 0.25, 9.0, 16.0]);
+            ctx.vr[7] = [0, 1, 0x8000_0000, 0xFFFF_FFFF];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// Differential test for looped VMX SSA, cross-block constant-splat SIMD shift folding
+    /// (including `Varying` joins), paired `stvlx`+`stvrx` fusion (all 16 alignments + mismatch
+    /// fallback), and the `r1` stack fast path (`stwu`/`stw`/`lwz`).
+    #[test]
+    fn vr_ssa_uniform_splat_shifts_and_paired_stvlx_stvrx_match_interpreter() {
+        use xenrust_ppc::{Opcode, decode};
+        let vx = |xo: u32, vd: u32, va: u32, vb: u32| {
+            (4 << 26) | (vd << 21) | (va << 16) | (vb << 11) | xo
+        };
+        let x31 = |xo: u32, rt: u32, ra: u32, rb: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+        let d_form = |op: u32, rt: u32, ra: u32, simm: i16| {
+            (op << 26) | (rt << 21) | (ra << 16) | u32::from(simm as u16)
+        };
+
+        let program: Vec<(u32, Opcode)> = vec![
+            // Stack frame via r1 (`stwu`/`stw`/`lwz` fast path, no MMIO branch)
+            (d_form(37, 1, 1, -32), Opcode::Stwu), // stwu r1, -32(r1)
+            (d_form(36, 3, 1, 8), Opcode::Stw),    // stw r3, 8(r1)
+            (d_form(32, 9, 1, 8), Opcode::Lwz),    // lwz r9, 8(r1)
+            // Hoist splat shift counts outside the loop
+            (vx(780, 10, 3, 0), Opcode::Vspltisb), // v10 = splat_b(3)
+            (vx(844, 11, 5, 0), Opcode::Vspltish), // v11 = splat_h(5)
+            (vx(908, 12, 0x1D, 0), Opcode::Vspltisw), // v12 = splat_w(-3 -> 29)
+            (vx(844, 13, 0, 0), Opcode::Vspltish), // v13 = splat_h(0)
+            (vx(844, 14, 2, 0), Opcode::Vspltish), // v14 = splat_h(2), modified on one path
+            (0x7D29_03A6, Opcode::Mtspr),          // mtctr r9 (16 iterations -> all 16 alignments)
+            // loop (insn 9):
+            (vx(260, 1, 1, 10), Opcode::Vslb),
+            (vx(516, 2, 1, 10), Opcode::Vsrb),
+            (vx(772, 3, 2, 10), Opcode::Vsrab),
+            (vx(4, 4, 3, 10), Opcode::Vrlb),
+            (vx(324, 5, 4, 11), Opcode::Vslh),
+            (vx(580, 6, 5, 11), Opcode::Vsrh),
+            (vx(836, 7, 6, 11), Opcode::Vsrah),
+            (vx(68, 8, 7, 11), Opcode::Vrlh),
+            (vx(388, 15, 8, 12), Opcode::Vslw),
+            (vx(644, 16, 15, 12), Opcode::Vsrw),
+            (vx(900, 17, 16, 12), Opcode::Vsraw),
+            (vx(132, 18, 17, 12), Opcode::Vrlw),
+            (vx(836, 19, 18, 13), Opcode::Vsrah), // shift by 0
+            (vx(324, 20, 19, 14), Opcode::Vslh),  // v14 varies across iterations!
+            (vx(64, 1, 1, 20), Opcode::Vadduhm),  // accumulate back into v1 across loop
+            // Paired stvlx + stvrx with ea2 == ea1 + 16 (fast unaligned 16B store)
+            (x31(647, 1, 4, 5), Opcode::Stvlx), // ea1 = r4 + r5
+            (x31(679, 1, 4, 6), Opcode::Stvrx), // ea2 = r4 + r6 (= ea1 + 16)
+            // Advance offset by 17 bytes each iteration (hits every alignment 0..15!)
+            (d_form(14, 5, 5, 17), Opcode::Addi),
+            (d_form(14, 6, 6, 17), Opcode::Addi),
+            // Make v14 varying on subsequent iterations so dataflow join -> Varying is tested
+            (vx(64, 14, 14, 10), Opcode::Vadduhm),
+            (0x4200_FFB0, Opcode::Bc), // bdnz loop (-80 bytes = -20 insns)
+            // Mismatched pair (ea2 != ea1 + 16) exercises slow fallback in try_emit_stvlx_stvrx_pair
+            (x31(647, 1, 4, 7), Opcode::Stvlx),
+            (x31(679, 1, 4, 8), Opcode::Stvrx),
+            (d_form(14, 1, 1, 32), Opcode::Addi), // restore r1
+            (0x4E80_0020, Opcode::Bclr),
+        ];
+
+        for &(w, op) in &program {
+            assert_eq!(decode(w).opcode, op, "{w:08X}");
+        }
+        let words: Vec<u32> = program.iter().map(|&(w, _)| w).collect();
+        let stats = assert_matches_interpreter(&words, |ctx, mem| {
+            mem.write_bytes(0x8201_0000, &[0x5A; 0x300]).unwrap();
+            ctx.r[1] = 0x8201_02E0;
+            ctx.r[3] = 16;
+            ctx.r[4] = 0x8201_0000;
+            ctx.r[5] = 0;
+            ctx.r[6] = 16;
+            ctx.r[7] = 0x1A5; // eb = 5
+            ctx.r[8] = 0x1C3; // eb = 3, NOT ea1 + 16
+            ctx.vr[1] = [0x8123_C456, 0x789A_FBCD, 0xF0E1_D2C3, 0x0102_80FF];
+        });
+        assert_eq!(stats.fallback_insns, 0, "{stats:?}");
+    }
+
+    /// Exercises the cold `CallConv::PreserveAll` MMIO trampolines (`__xenrust_mmio_read32_pa` and
+    /// `__xenrust_mmio_write32_pa`) while live GPRs span the calls.
+    #[test]
+    fn preserve_all_mmio_trampolines_return_values_and_preserve_live_gprs() {
+        let code_addr = 0x8200_0000u32;
+        let words: &[u32] = &[
+            0x8083_0100, // lwz r4, 0x100(r3)   -> MMIO read 0x7FC8_0100 => 0x1234_5678
+            0x7CA5_2214, // add r5, r5, r4      -> r5 + 0x1234_5678
+            0x90A3_0104, // stw r5, 0x104(r3)   -> MMIO write 0x7FC8_0104
+            0x7CC6_3A14, // add r6, r6, r7      -> live GPRs across both MMIO calls
+            0x7CE8_4A14, // add r7, r8, r9
+            0x4E80_0020, // blr
+        ];
+        let mut code_bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code_bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
+        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
+        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
+        jb.symbol("xenrust_call_import", test_call_import as *const u8);
+        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
+        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
+        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
+        jb.symbol("xenrust_timebase", test_timebase as *const u8);
+        let mut module = JITModule::new(jb);
+        let call_conv = module.isa().default_call_conv();
+        let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let fid = module
+            .declare_function("sub_mmio_test", Linkage::Export, &sig)
+            .unwrap();
+        let func_info = FunctionInfo {
+            start: code_addr,
+            end: code_addr + (words.len() as u32) * 4,
+            from_pdata: true,
+            is_import_thunk: false,
+            direct_calls: Vec::new(),
+            switch_tables: Vec::new(),
+        };
+        let mut known = BTreeMap::new();
+        known.insert(code_addr, fid);
+        let mut cctx = Context::new();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        cctx.func.signature = sig;
+        {
+            let mut builder = FunctionBuilder::new(&mut cctx.func, &mut fb_ctx);
+            translate_function(
+                &mut module,
+                &mut builder,
+                &func_info,
+                &code_bytes,
+                &known,
+                helpers,
+                false,
+            );
+            builder.finalize(module.target_config());
+        }
+        module.define_function(fid, &mut cctx).unwrap();
+        module.finalize_definitions().unwrap();
+        let code_ptr = module.get_finalized_function(fid);
+        let native_fn: unsafe extern "C" fn(*mut CpuContext) =
+            unsafe { std::mem::transmute(code_ptr) };
+
+        let mem = GuestMemory::new().expect("reserve mem");
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        ctx.r[3] = 0x7FC8_0000;
+        ctx.r[5] = 0x10;
+        ctx.r[6] = 0xAA00;
+        ctx.r[7] = 0x00BB;
+        ctx.r[8] = 0x1111;
+        ctx.r[9] = 0x2222;
+        LAST_MMIO_WRITE.store(0, std::sync::atomic::Ordering::SeqCst);
+        unsafe { native_fn(&mut ctx) };
+        assert_eq!(ctx.r[4], 0x1234_5678);
+        assert_eq!(ctx.r[5], 0x1234_5688);
+        assert_eq!(ctx.r[6], 0xAABB);
+        assert_eq!(ctx.r[7], 0x3333);
+        assert_eq!(
+            LAST_MMIO_WRITE.load(std::sync::atomic::Ordering::SeqCst),
+            (0x7FC8_0104u64 << 32) | 0x1234_5688
+        );
     }
 }

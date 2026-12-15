@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::Path;
 
 use cranelift_codegen::Context;
-use cranelift_codegen::ir::{AbiParam, Signature, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
 use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -144,13 +144,101 @@ pub fn declare_runtime_helpers<M: Module>(
         .declare_function("xenrust_timebase", Linkage::Import, &sig_tb)
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;
 
+    let mut sig_rt = Signature::new(call_conv);
+    sig_rt.params.push(AbiParam::new(types::I64));
+    sig_rt.params.push(AbiParam::new(types::I32));
+    sig_rt.returns.push(AbiParam::new(types::I64));
+    let resolve_tail = module
+        .declare_function("xenrust_resolve_tail", Linkage::Import, &sig_rt)
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+
+    // Cold `PreserveAll` trampolines around C-ABI helpers called from cold diamonds (MMIO checks,
+    // mismatched unaligned store pairs): keeps `ctx`, `mem_base`, and live GPRs in hardware
+    // registers across every `lwz`/`stw` instead of spilling around a C-ABI call clobber.
+    // Cranelift's `PreserveAll` ABI forbids return values, so `mmio_read32_pa` writes its `u32`
+    // result to an `out_ptr` parameter passed by the cold MMIO arm.
+    let define_pa = |module: &mut M,
+                     name: &str,
+                     target: FuncId,
+                     params: &[cranelift_codegen::ir::Type],
+                     out_ptr_ret: bool|
+     -> Result<FuncId, RecompError> {
+        let mut sig = Signature::new(CallConv::PreserveAll);
+        for &ty in params {
+            sig.params.push(AbiParam::new(ty));
+        }
+        if out_ptr_ret {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        let id = module
+            .declare_function(name, Linkage::Local, &sig)
+            .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+        let mut ctx = Context::new();
+        ctx.func.signature = sig;
+        let mut fb_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let blk = builder.create_block();
+            builder.append_block_params_for_function_params(blk);
+            builder.switch_to_block(blk);
+            builder.seal_block(blk);
+            let args: Vec<_> = builder.block_params(blk).to_vec();
+            let fref = module.declare_func_in_func(target, builder.func);
+            let call = if out_ptr_ret {
+                builder.ins().call(fref, &args[..args.len() - 1])
+            } else {
+                builder.ins().call(fref, &args)
+            };
+            if out_ptr_ret {
+                let res = builder.inst_results(call)[0];
+                let out_ptr = *args.last().unwrap();
+                builder.ins().store(
+                    cranelift_codegen::ir::MemFlagsData::trusted(),
+                    res,
+                    out_ptr,
+                    0,
+                );
+            }
+            builder.ins().return_(&[]);
+            builder.finalize(module.target_config());
+        }
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| RecompError::Cranelift(format!("{name}: {e}")))?;
+        Ok(id)
+    };
+
+    let mmio_read32_pa = define_pa(
+        module,
+        "__xenrust_mmio_read32_pa",
+        mmio_read32,
+        &[types::I64, types::I32],
+        true,
+    )?;
+    let mmio_write32_pa = define_pa(
+        module,
+        "__xenrust_mmio_write32_pa",
+        mmio_write32,
+        &[types::I64, types::I32, types::I32],
+        false,
+    )?;
+    let exec_fallback_pa = define_pa(
+        module,
+        "__xenrust_exec_fallback_pa",
+        exec_fallback,
+        &[types::I64, types::I32, types::I32],
+        false,
+    )?;
+
     Ok(RuntimeHelpers {
         exec_fallback,
+        exec_fallback_pa,
+        resolve_tail,
         call_indirect,
         call_import,
         call_hook,
-        mmio_read32,
-        mmio_write32,
+        mmio_read32: mmio_read32_pa,
+        mmio_write32: mmio_write32_pa,
         timebase,
     })
 }
@@ -165,6 +253,10 @@ pub fn compile_to_object_bytes(
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", opts.opt_level)
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    // Cranelift's x64 `return_call` (guest tail branches, ADR-041) needs frame pointers.
+    flag_builder
+        .set("preserve_frame_pointers", "true")
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;
     let mut isa_builder =
         isa::lookup(Triple::host()).map_err(|e| RecompError::Cranelift(e.to_string()))?;
@@ -187,8 +279,12 @@ pub fn compile_to_object_bytes(
 
     let helpers = declare_runtime_helpers(&mut module, call_conv)?;
 
-    let mut fn_sig = Signature::new(call_conv);
+    // Guest functions use Cranelift's `tail` convention so a guest tail branch is a real tail
+    // call (ADR-041); each also gets a C-ABI trampoline, the entry the runtime calls.
+    let mut fn_sig = Signature::new(CallConv::Tail);
     fn_sig.params.push(AbiParam::new(types::I64));
+    let mut c_sig = Signature::new(call_conv);
+    c_sig.params.push(AbiParam::new(types::I64));
 
     // Select target functions (always including entry point and import thunks when capped).
     let selected_addrs: Vec<u32> = match opts.max_functions {
@@ -213,12 +309,18 @@ pub fn compile_to_object_bytes(
 
     // Declare every selected function up front so direct `bl` calls bind natively.
     let mut known_funcs: BTreeMap<u32, FuncId> = BTreeMap::new();
+    let mut c_entries: BTreeMap<u32, FuncId> = BTreeMap::new();
     for &addr in &selected_addrs {
-        let sym = format!("sub_{addr:08X}");
-        let fid = module
-            .declare_function(&sym, Linkage::Export, &fn_sig)
-            .map_err(|e| RecompError::Cranelift(e.to_string()))?;
-        known_funcs.insert(addr, fid);
+        let declare = |module: &mut ObjectModule, sym: String, sig: &Signature| {
+            module
+                .declare_function(&sym, Linkage::Export, sig)
+                .map_err(|e| RecompError::Cranelift(e.to_string()))
+        };
+        known_funcs.insert(
+            addr,
+            declare(&mut module, format!("sub_{addr:08X}"), &fn_sig)?,
+        );
+        c_entries.insert(addr, declare(&mut module, format!("c_{addr:08X}"), &c_sig)?);
     }
 
     let mut ctx = Context::new();
@@ -230,6 +332,25 @@ pub fn compile_to_object_bytes(
     for &addr in &selected_addrs {
         let func_info = &analysis.functions[&addr];
         let fid = known_funcs[&addr];
+        // The trampoline goes right before its body, so a host address inside the body still
+        // maps to this guest function in crash reports and the CPU sampler.
+        ctx.clear();
+        ctx.func.signature = c_sig.clone();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let block = builder.create_block();
+            builder.append_block_params_for_function_params(block);
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            let guest_ctx = builder.block_params(block)[0];
+            let body = module.declare_func_in_func(fid, builder.func);
+            builder.ins().call(body, &[guest_ctx]);
+            builder.ins().return_(&[]);
+            builder.finalize(module.target_config());
+        }
+        module
+            .define_function(c_entries[&addr], &mut ctx)
+            .map_err(|e| RecompError::Cranelift(format!("trampoline 0x{addr:08X}: {e}")))?;
         ctx.clear();
         ctx.func.signature = fn_sig.clone();
 
@@ -271,20 +392,21 @@ pub fn compile_to_object_bytes(
             .map_err(|e| RecompError::Cranelift(format!("at 0x{addr:08X}: {e}")))?;
     }
 
-    // Emit static dispatch table: array of `[guest_addr: u32, pad: u32, fn_ptr: u64]` (16 B/entry).
+    // Static dispatch table: `[guest_addr: u32, pad: u32, c_entry: u64, tail_entry: u64]`.
     let table_id = module
         .declare_data("XENRUST_FUNC_TABLE", Linkage::Export, false, false)
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;
     let mut table_data = DataDescription::new();
-    let mut raw_table = vec![0u8; selected_addrs.len() * 16];
+    let mut raw_table = vec![0u8; selected_addrs.len() * 24];
     for (i, &addr) in selected_addrs.iter().enumerate() {
-        raw_table[i * 16..i * 16 + 4].copy_from_slice(&addr.to_le_bytes());
+        raw_table[i * 24..i * 24 + 4].copy_from_slice(&addr.to_le_bytes());
     }
     table_data.define(raw_table.into_boxed_slice());
     for (i, &addr) in selected_addrs.iter().enumerate() {
-        let fid = known_funcs[&addr];
-        let fref = module.declare_func_in_data(fid, &mut table_data);
-        table_data.write_function_addr((i * 16 + 8) as u32, fref);
+        let c_ref = module.declare_func_in_data(c_entries[&addr], &mut table_data);
+        table_data.write_function_addr((i * 24 + 8) as u32, c_ref);
+        let tail_ref = module.declare_func_in_data(known_funcs[&addr], &mut table_data);
+        table_data.write_function_addr((i * 24 + 16) as u32, tail_ref);
     }
     module
         .define_data(table_id, &table_data)
