@@ -5,23 +5,30 @@
 
 **[☕ Support on Ko-fi](https://ko-fi.com/chagui68)**
 
-XenRust is a high-performance native Windows x64 static recompilation port of Xbox 360 titles, written completely in Rust. Instead of emulating the PowerPC console at runtime, XenRust translates the game's PowerPC code to native x86-64 once ahead of time (via Cranelift COFF `.obj`) and replaces the Xbox 360 system layer (kernel, XAM, Xenos GPU on `wgpu`, XAudio2/XMA2 audio, XInput, XDVDFS ISO, and Kinect via webcam + BlazePose ONNX) with native Rust implementations.
+XenRust runs **Xbox 360 Kinect games** natively on Windows x64 by static recompilation, written completely in Rust. Instead of emulating the PowerPC console at runtime, XenRust translates the game's PowerPC code to native x86-64 once ahead of time (via Cranelift COFF `.obj`) and replaces the Xbox 360 system layer (kernel, XAM, Xenos GPU on `wgpu`, XAudio2/XMA2 audio, XInput, XDVDFS ISO & STFS DLC, Xbox avatars, and Kinect via a real Kinect for Xbox 360 over WinUSB or webcam + BlazePose ONNX) with native Rust implementations.
 
 **This repository contains no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy (`.xex` or `.iso`) of the Xbox 360 title.
 
-First target title: **Just Dance 2015** (playable end-to-end with native 60 Hz rendering, 25.0 fps VP8 video, XMA2 music, saves, and webcam Kinect tracking).
+The goal is any Kinect title, not one game. Where each one is:
+
+| Title | Title ID | State |
+| --- | --- | --- |
+| **Just Dance 2015** | `555308CD` | Playable end to end: **60 Hz** rendering, **25.0 fps** VP8 video, XMA2 music (`0` audio gaps), saves, STFS DLC (verified with *"Happy"* and DLC *"Break Free"*), physical memory quarantine (`0` OOMs), real Kinect 360 or webcam |
+| **Kinect Sports** | `4D5308C9` | Playable end to end from the title screen through the stadium plaza (**59–60 fps**), HD intro video (**35–45 fps**), and matches in **Table Tennis** (**57–60 fps**), **Bowling** (**59.7–60.1 fps**, ~5 s warmed load), and **Boxing** (**30–60 fps**) with animated avatars, points/lines, XMA2 music, and persistent GPU pipeline cache. Soccer, Track & Field, and Beach Volleyball remain to be tested |
+
+Any other title can be added to the launcher and recompiled. `recompile` finds its Kinect functions by itself, by comparing the game with stored signatures of the Xbox 360 Kinect library (hashes, no game code), and prints each one with its similarity. If it warns that `NuiInitialize` or `NuiSkeletonGetNextFrame` was not found, the game uses a library version without a signature yet and the Kinect may not work in it.
 
 ## Requirements
 
 - **Windows 10 or 11 x64** and an **x86-64-v2** CPU (SSE4.2 + POPCNT).
 - **Direct3D 12 / Vulkan GPU** supported by `wgpu` (tested on NVIDIA GeForce GTX 1650).
-- **Webcam** (640×480 @ 30 fps) for native Kinect tracking via `crates/kinect` (BlazePose ONNX + DirectML).
+- **Kinect for Xbox 360** (over WinUSB via Zadig — no proprietary SDK required, with measured depth, tilt motor, and LED) **or a Webcam** (640×480 @ 30 fps) for native tracking via `crates/kinect` (BlazePose ONNX + DirectML).
 - **Your own dump** of the Xbox 360 game (`.iso` or extracted `default.xex`).
-- *(Optional, for XMA2 music)* FFmpeg runtime DLLs (`avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll`) placed beside `jd2015_native.exe` or in `XENRUST_FFMPEG_DIR`.
+- *(Optional, for XMA2 music)* FFmpeg runtime DLLs (`avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll`) placed beside the game's native executable or in `XENRUST_FFMPEG_DIR`.
 
 ## Quick start
 
-Open PowerShell in the XenRust folder. Set `XENRUST_XEX` if your game dump is not at the default path (`../Native-port/Just Dance 2015/out/extracted/default.xex`), or pass the path to `.xex` / `.iso` directly:
+Open PowerShell in the XenRust folder. Set `XENRUST_XEX` if your game dump is not at the default path, or pass the path to `.xex` / `.iso` directly:
 
 ```powershell
 # 1. Analyze the XEX and locate NUI/Kinect hooks
@@ -33,9 +40,17 @@ cargo run --release -p xenrust-runner -- recompile --out generated/jd2015.obj
 # 3. Link the recompiled object with the Rust runtime into a native Windows x64 executable
 cargo run --release -p xenrust-runner -- link generated/jd2015.obj --out generated/jd2015_native.exe
 
-# 4. Run the native executable in a 1280x720 wgpu window with webcam Kinect
-.\generated\jd2015_native.exe run --window --webcam
+# 4. Run the native executable in a 1280x720 wgpu window with Kinect 360 (falls back to webcam)
+.\generated\jd2015_native.exe run --window --kinect
 ```
+
+### Launcher, pipeline cache, and DLC
+
+Double-click any game's native executable (or run `xenrust launcher`) to open the Xbox-360-styled launcher. It keeps a library of games: add an `.iso`, a `default.xex` or its folder and XenRust recognises the title. Each game runs in its own `<title>_native.exe`; one that has none yet shows **Preparar**, which recompiles and links it (needs this source tree and Rust, once). Pick an optional folder with downloadable content and the camera (Kinect sensor, webcam or none), then press **Jugar**. Choices are saved in `xenrust_launcher.ini` next to the executable, and `models/` is located automatically regardless of the working directory.
+
+Compiled GPU pipelines are saved per title in `pipelines/<TITLEID>.bin` next to the executable (compiled in parallel on first visit and replayed on subsequent runs so loading screens stay fast).
+
+DLC are standard Xbox 360 STFS packages (`LIVE`/`PIRS`/`CON `), e.g. `Content\0000000000000000\555308CD\00000002\<package>`; any folder containing them works, and `.zip` archives holding them can be extracted directly from the launcher. Each package is unpacked once into `saves\<title id>\00000002\` and enumerated like on the console. From the command line: `run <game> --window --kinect --dlc <folder>`.
 
 ### Other commands
 
@@ -43,43 +58,48 @@ cargo run --release -p xenrust-runner -- link generated/jd2015.obj --out generat
 # Timed headless verification with kernel/VFS/GPU/thread summary
 .\generated\jd2015_native.exe run --timeout-secs 12
 
-# Live webcam skeleton viewer (verifies FPS, latency, and hip distance)
-cargo run --release -p xenrust-kinect --bin kinect-view
+# Live Kinect / webcam skeleton viewer (verifies FPS, latency, depth, and framing)
+cargo run --release -p xenrust-kinect --bin kinect-view -- --kinect
 ```
 
 ## Controls & Kinect
 
-- **Keyboard fallback** (when no Xbox controller is connected): `Enter` = `A`, `Esc` = `B`, `Space` = `Start`, `Arrow keys` = D-pad.
-- **Webcam Kinect**: stand ~2 m from the camera with good lighting. Push your right hand forward at chest/stomach height to control the menu cursor. Every 2 seconds the terminal prints `[kinect] <fps>, latency <ms>, brightness <0..255>, <player distance & hand positions>`.
+- **Keyboard fallback** (when no Xbox controller is connected): `Enter` = `A`, `Esc` = `B`, `Space` = `Start`, `Backspace` = `Back`, `X` = `X`, `Y` = `Y`, `Arrow keys` = D-pad.
+- **Kinect Guide & Kinect Tuner overlays**:
+  - **Kinect Guide** (`XamShowNuiGuideUI` / `0x0356`, or press **`F1`** anytime in windowed mode): native Xbox-360-styled overlay with **3 tabs** — *1 Guide* (mirrored live camera + 20-joint skeleton + framing checklist), *2 Manual* (`-31°..+31°` tilt gauge and motor controls), and *3 Auto* (automatic player-framing tilt). Navigable with mouse, keyboard (`Arrows`, `Enter`, `1`–`3`, `PageUp`/`PageDown`/`Home`, `Esc`), or an Xbox controller (`D-Pad`, `LB`/`RB`, `A`, `B`, `X`).
+  - **Kinect Tuner** (`XamShowNuiTroubleshooterUI` / `0x046B`, opened by pressing **`Y`** on Kinect Sports' title screen or from pause-menu Troubleshooter): automatic tilt configuration mode.
+- **Direct tilt hotkeys**: `PageUp` / `PageDown` tilt the Kinect 360 motor by ±2°, and `Home` levels it to 0°.
+- **Kinect 360 / Webcam tracking**: stand ~2–3 m from the sensor with good lighting. Measured depth uses per-bone 3D capsules and strict floor/knee edge filtering so objects near the feet stay out of the player silhouette, paired with anatomical proportion checks (`fusion::is_person`) and single-player tracking lock.
+- **Unattended test scripts**: `XENRUST_FAKE_PLAYER=1` stands a simulated player in front of the sensor; `XENRUST_FAKE_PLAYER=44:-0.2/-0.95,52:down` scripts hand motion; `XENRUST_PRESS='28:Y'` scripts controller presses.
 - **Pose backend override**: `XENRUST_POSE_BACKEND=auto|dgpu|igpu|cpu|cpu:N` (defaults to `auto` = DirectML dGPU).
 
 ## Performance
 
-Measured on **NVIDIA GeForce GTX 1650** (Just Dance 2015, "Happy", 200 s native run):
+Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 
 | Metric | Measured Result |
 | --- | --- |
-| **Render cadence** | **60 Hz** (`58–61 swaps/s`, `SwapPacer` vblank-locked) |
-| **Song video (VP8)** | **25.0 fps** native (`72–78 k_8 planes/s`) |
-| **BlazePose inference (GTX 1650)** | **8.4 ms/frame** steady-state (`5.7 ms` detect, `8.3 ms` landmarks) |
-| **GPU wait / VRAM OOMs** | **6.1 ms** total over 200 s (**0 OOMs**, 256 MiB LRU texture cache) |
-| **Native x86-64 coverage** | **56,317 functions** (**99.64%** native Cranelift IR) |
+| **Just Dance 2015 ("Happy" & DLC "Break Free")** | **60.0 swaps/s**, **25.0 fps** native VP8 (`75.0 k_8 planes/s`, `0` drops), **0** audio gaps, **0** OOMs |
+| **Kinect Sports (Plaza, Table Tennis, Bowling)** | **59–60 fps** steady gameplay, **~5 s** warmed Bowling load (`394` cached pipelines), **0** audio gaps |
+| **Kinect Sports HD intro video (WMV/XMV)** | **34.8–45.2 fps** native x86-64 (0 audio gaps) |
+| **Real Kinect 360 + BlazePose DirectML** | **30 fps** colour + measured depth, **5–13 ms** inference latency |
+| **Native x86-64 coverage** | **JD2015:** 56,558 funcs (**99.88%** Cranelift IR) · **Kinect Sports:** 55,570 funcs (**99.91%** Cranelift IR) |
 
 ## Workspace architecture (11 crates)
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/kinect` | Webcam → `NUI_SKELETON_FRAME` (20 big-endian joints) with BlazePose DirectML, stillness damper, 320×240 depth silhouette, and `kinect-view` |
-| `crates/xex` | XEX2 reader, AES-128-CBC decryption, basic decompression, PowerPC PE validation, and imports |
-| `crates/iso` | Streaming XDVDFS reader for XGD1/XGD2/XGD3/XISO images |
-| `crates/ppc` | Full Xenon PowerPC decoder (integer, FPU, AltiVec, VMX128), `.pdata`/switch/pointer analysis, and NUI/ST locator |
-| `crates/cpu` | C-ABI `CpuContext`, 4 GiB big-endian `VirtualAlloc` address space, lock-free `commit`/`physical_to_virtual`, and reference interpreter |
-| `crates/recomp` | Static PowerPC → x86-64 COFF `.obj` recompiler using Cranelift with 128-bit VMX128 SIMD and `XENRUST_FUNC_TABLE` |
-| `crates/gpu` | PM4 command processor, Xenos microcode → WGSL translator, 10 MiB EDRAM, `wgpu` renderer (2D/3D/cube + depth resolves), and `SurfacePresenter` |
-| `crates/audio` | XAudio2 driver over `cpal` (WASAPI), XMA2 context manager (runtime FFmpeg DLL), and video frame pipeline |
-| `crates/input` | Native Windows XInput + big-endian keyboard fallback |
-| `crates/kernel` | `xboxkrnl.exe` (207 ordinals), `xam.xex` (181 ordinals), native OS threads, sharded critical sections, bucketed `Dispatcher`, VFS ISO/IPK/saves, and NUI hooks |
-| `crates/runner` | `xenrust` CLI (`analyze`, `recompile`, `link`, `run [--window] [--webcam]`, `boot`, `disasm`) |
+| `crates/kinect` | Native Kinect 360 WinUSB driver (colour, depth, motor, LED) + webcam → `NUI_SKELETON_FRAME` with BlazePose DirectML, per-bone 3D silhouette & `is_person` validation, stillness damper, and `kinect-view` |
+| `crates/xex` | XEX2 reader, AES-128-CBC decryption, basic & LZX decompression (`vendor/lzxd`), PowerPC PE validation, and imports |
+| `crates/iso` | Streaming XDVDFS reader (XGD1/XGD2/XGD3/XISO) and Xbox 360 STFS (`LIVE`/`PIRS`/`CON `) DLC package reader |
+| `crates/ppc` | Full Xenon PowerPC decoder (integer, FPU, AltiVec, VMX128), `.pdata`/switch/jump-table analysis, and signature-based NUI hook matcher |
+| `crates/cpu` | C-ABI `CpuContext`, 4 GiB big-endian `VirtualAlloc` address space, lock-free `commit`/`physical_to_virtual`, physical memory quarantine, and reference interpreter |
+| `crates/recomp` | Static PowerPC → x86-64 COFF `.obj` recompiler using Cranelift with 128-bit VMX128 SIMD, `PreserveAll` cold MMIO/fallback trampolines, uniform splat shifts, real tail calls, and `XENRUST_FUNC_TABLE` |
+| `crates/gpu` | PM4 command processor, Xenos microcode → WGSL translator, 10 MiB EDRAM, `wgpu` renderer (2D/3D/cube, points/lines, depth/`k_8` resolves), async submission thread, persistent pipeline cache, and `SurfacePresenter` |
+| `crates/audio` | Multi-client XAudio2 mixer over `cpal` (WASAPI), XMA2 context manager (runtime FFmpeg DLL), and video frame pipeline |
+| `crates/input` | Native Windows XInput + big-endian keyboard fallback (including `X`/`Y`/`Back`) and press-script driver |
+| `crates/kernel` | `xboxkrnl.exe` + `xam.xex` (incl. LDI, XCTD, Xbox avatars, STFS DLC enumeration, `NtQueryDirectoryFile`, Kinect Guide/Tuner UI notifications), native OS threads, sharded critical sections, bucketed `Dispatcher`, and NUI hooks |
+| `crates/runner` | `xenrust` CLI (`analyze`, `recompile`, `link`, `run`, `boot`, `disasm`, `diffcall`, `extract`, `callers`), Xbox-360-styled `egui` launcher with embedded icon, and interactive Kinect Guide/Tuner overlay |
 
 ## License
 

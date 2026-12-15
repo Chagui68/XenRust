@@ -13,3 +13,10 @@
 # IDE settings stay local.
 /.idea/
 tools/
+.superpowers/
+docs/
+.claude/
+# Local knowledge graph of the code (graphify).
+/graphify-out/
+# Local utility for inspecting/extracting Xbox 360 STFS packages: kept local only.
+/crates/iso/examples/stfs_ls.rs
