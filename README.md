@@ -69,8 +69,9 @@ cargo run --release -p xenrust-kinect --bin kinect-view -- --kinect
   - **Kinect Guide** (`XamShowNuiGuideUI` / `0x0356`, or press **`F1`** anytime in windowed mode): native Xbox-360-styled overlay with **3 tabs** — *1 Guide* (mirrored live camera + 20-joint skeleton + framing checklist), *2 Manual* (`-31°..+31°` tilt gauge and motor controls), and *3 Auto* (automatic player-framing tilt). Navigable with mouse, keyboard (`Arrows`, `Enter`, `1`–`3`, `PageUp`/`PageDown`/`Home`, `Esc`), or an Xbox controller (`D-Pad`, `LB`/`RB`, `A`, `B`, `X`).
   - **Kinect Tuner** (`XamShowNuiTroubleshooterUI` / `0x046B`, opened by pressing **`Y`** on Kinect Sports' title screen or from pause-menu Troubleshooter): automatic tilt configuration mode.
 - **Direct tilt hotkeys**: `PageUp` / `PageDown` tilt the Kinect 360 motor by ±2°, and `Home` levels it to 0°.
-- **Kinect 360 / Webcam tracking**: stand ~2–3 m from the sensor with good lighting. Measured depth uses per-bone 3D capsules and strict floor/knee edge filtering so objects near the feet stay out of the player silhouette, paired with anatomical proportion checks (`fusion::is_person`) and single-player tracking lock.
+- **Kinect 360 / Webcam tracking**: stand ~2–3 m from the sensor with good lighting. Measured depth uses per-bone 3D capsules and strict floor/knee edge filtering so objects near the feet stay out of the player silhouette, paired with anatomical proportion checks (`fusion::is_person`) and single-player tracking lock. Those strict checks only decide who becomes the player: once tracked, the player is kept in any pose (bending over to bowl, an arm hiding the hips) while their hips stay within 0.4 m of where they were (`fusion::is_player`).
 - **Unattended test scripts**: `XENRUST_FAKE_PLAYER=1` stands a simulated player in front of the sensor; `XENRUST_FAKE_PLAYER=44:-0.2/-0.95,52:down` scripts hand motion; `XENRUST_PRESS='28:Y'` scripts controller presses.
+- **GPU debugging**: `XENOS_TRACE_FILE=<path>` traces every draw (textures, constants, vertices) of each frame while that file exists, so it can be switched on mid-game; `XENOS_TRACE_VS=<hash>` limits it to one vertex shader.
 - **Pose backend override**: `XENRUST_POSE_BACKEND=auto|dgpu|igpu|cpu|cpu:N` (defaults to `auto` = DirectML dGPU).
 
 ## Performance
@@ -80,7 +81,7 @@ Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 | Metric | Measured Result |
 | --- | --- |
 | **Just Dance 2015 ("Happy" & DLC "Break Free")** | **60.0 swaps/s**, **25.0 fps** native VP8 (`75.0 k_8 planes/s`, `0` drops), **0** audio gaps, **0** OOMs |
-| **Kinect Sports (Plaza, Table Tennis, Bowling)** | **59–60 fps** steady gameplay, **~5 s** warmed Bowling load (`394` cached pipelines), **0** audio gaps |
+| **Kinect Sports (Plaza, Table Tennis, Bowling)** | **59–60 fps** steady gameplay (3 min of bowling with no frame gaps), **~5 s** warmed Bowling load (`394` cached pipelines), **0** audio gaps; the hand cursor's ring fills smoothly over ~30 frames |
 | **Kinect Sports HD intro video (WMV/XMV)** | **34.8–45.2 fps** native x86-64 (0 audio gaps) |
 | **Real Kinect 360 + BlazePose DirectML** | **30 fps** colour + measured depth, **5–13 ms** inference latency |
 | **Native x86-64 coverage** | **JD2015:** 56,558 funcs (**99.88%** Cranelift IR) · **Kinect Sports:** 55,570 funcs (**99.91%** Cranelift IR) |
@@ -95,7 +96,7 @@ Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 | `crates/ppc` | Full Xenon PowerPC decoder (integer, FPU, AltiVec, VMX128), `.pdata`/switch/jump-table analysis, and signature-based NUI hook matcher |
 | `crates/cpu` | C-ABI `CpuContext`, 4 GiB big-endian `VirtualAlloc` address space, lock-free `commit`/`physical_to_virtual`, physical memory quarantine, and reference interpreter |
 | `crates/recomp` | Static PowerPC → x86-64 COFF `.obj` recompiler using Cranelift with 128-bit VMX128 SIMD, `PreserveAll` cold MMIO/fallback trampolines, uniform splat shifts, real tail calls, and `XENRUST_FUNC_TABLE` |
-| `crates/gpu` | PM4 command processor, Xenos microcode → WGSL translator, 10 MiB EDRAM, `wgpu` renderer (2D/3D/cube, points/lines, depth/`k_8` resolves), async submission thread, persistent pipeline cache, and `SurfacePresenter` |
+| `crates/gpu` | PM4 command processor, Xenos microcode → WGSL translator, 10 MiB EDRAM, `wgpu` renderer (2D/3D/cube, points/lines, depth/`k_8` resolves), async submission thread, persistent pipeline cache, static vertices/indices checked once per batch (UI geometry rewritten mid-frame stays current), and `SurfacePresenter` |
 | `crates/audio` | Multi-client XAudio2 mixer over `cpal` (WASAPI), XMA2 context manager (runtime FFmpeg DLL), and video frame pipeline |
 | `crates/input` | Native Windows XInput + big-endian keyboard fallback (including `X`/`Y`/`Back`) and press-script driver |
 | `crates/kernel` | `xboxkrnl.exe` + `xam.xex` (incl. LDI, XCTD, Xbox avatars, STFS DLC enumeration, `NtQueryDirectoryFile`, Kinect Guide/Tuner UI notifications), native OS threads, sharded critical sections, bucketed `Dispatcher`, and NUI hooks |
