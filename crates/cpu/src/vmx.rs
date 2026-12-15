@@ -255,7 +255,7 @@ pub fn exec_vector(ctx: &mut CpuContext, mem: &GuestMemory, insn: Instruction) -
             );
         }
         Opcode::Vnmsubfp128 => {
-            // VD = -(VA * VD - VB)
+            // VD = -(VA * VB - VD), like vmaddfp128: there is no room for a fourth register.
             let d = insn.vd128();
             let va = ctx.vr_f32(insn.va128());
             let vb = ctx.vr_f32(insn.vb128());
@@ -263,10 +263,10 @@ pub fn exec_vector(ctx: &mut CpuContext, mem: &GuestMemory, insn: Instruction) -
             ctx.set_vr_f32(
                 d,
                 [
-                    -(va[0] * vd[0] - vb[0]),
-                    -(va[1] * vd[1] - vb[1]),
-                    -(va[2] * vd[2] - vb[2]),
-                    -(va[3] * vd[3] - vb[3]),
+                    -(va[0] * vb[0] - vd[0]),
+                    -(va[1] * vb[1] - vd[1]),
+                    -(va[2] * vb[2] - vd[2]),
+                    -(va[3] * vb[3] - vd[3]),
                 ],
             );
         }
@@ -1471,140 +1471,103 @@ fn exec_pixel_pack(ctx: &mut CpuContext, insn: Instruction) {
     }
 }
 
-/// Implements Xenon `vpkd3d128` packing (D3DCOLOR, NORMSHORT2, NORMPACKED32, FLOAT16_2/4, SHORT2/4).
+/// Implements Xenon `vpkd3d128` as Xenia's `PackD3D*`: the source floats sit on a bias (3.0, so the
+/// value is in the low bits), saturate to what the type holds, and the 32 or 64 packed bits
+/// replace the words `shift` from the right in `vD`.
 fn exec_vpkd3d128(ctx: &mut CpuContext, insn: Instruction) {
     let d = insn.vd128();
-    let imm = insn.ra();
-    let pack_type = imm >> 2;
-    let pack = imm & 3;
-    let shift = usize::from(insn.vx128_z());
+    let (kind, pack) = (insn.ra() >> 2, insn.ra() & 3);
     let vb = ctx.vr[usize::from(insn.vb128())];
-    let mut vd = ctx.vr[usize::from(d)];
-
-    // D3D pack expects biased floats (value + 3.0) in the bottom bits or raw floats depending on type.
-    let packed: [u32; 2] = match pack_type {
-        0 => {
-            // D3DCOLOR: 4 x 8-bit from bottom 8 bits of [X,Y,Z,W] (biased +3.0)
-            let w = ((vb[3] & 0xFF) << 24)
-                | ((vb[0] & 0xFF) << 16)
-                | ((vb[1] & 0xFF) << 8)
-                | (vb[2] & 0xFF);
-            [w, 0]
-        }
-        1 => {
-            // NORMSHORT2
-            let w = ((vb[0] & 0xFFFF) << 16) | (vb[1] & 0xFFFF);
-            [w, 0]
-        }
+    // `i` as the low bits of a float in `lo..=hi` (given as bits); NaN packs as `lo`.
+    let sat = |i: usize, lo: u32, hi: u32| {
+        let (lo, hi) = (f32::from_bits(lo), f32::from_bits(hi));
+        f32::from_bits(vb[i]).max(lo).min(hi).to_bits()
+    };
+    let byte = |i| sat(i, 0x4040_0000, 0x4040_00FF) & 0xFF;
+    let short = |i| sat(i, 0x403F_8001, 0x4040_7FFF) & 0xFFFF;
+    let ten = |i| sat(i, 0x403F_FE01, 0x4040_01FF) & 0x3FF;
+    let twenty = |i| u64::from(sat(i, 0x4038_0001, 0x4047_FFFF) & 0xF_FFFF);
+    let half = |i: usize| u32::from(f32_to_f16(f32::from_bits(vb[i])));
+    // The packed value in the low bits, as `[high word, low word]`.
+    let [hi, lo] = match kind {
+        // D3DCOLOR: ARGB
+        0 => [0, byte(3) << 24 | byte(0) << 16 | byte(1) << 8 | byte(2)],
+        // NORMSHORT2
+        1 => [0, short(0) << 16 | short(1)],
+        // NORMPACKED32 (2:10:10:10)
         2 => {
-            // NORMPACKED32 (2:10:10:10)
-            let w = ((vb[3] & 3) << 30)
-                | ((vb[2] & 0x3FF) << 20)
-                | ((vb[1] & 0x3FF) << 10)
-                | (vb[0] & 0x3FF);
-            [w, 0]
+            let w = sat(3, 0x4040_0000, 0x4040_0003) & 3;
+            [0, w << 30 | ten(2) << 20 | ten(1) << 10 | ten(0)]
         }
-        3 => {
-            // FLOAT16_2
-            let h0 = u32::from(f32_to_f16(f32::from_bits(vb[0])));
-            let h1 = u32::from(f32_to_f16(f32::from_bits(vb[1])));
-            [(h0 << 16) | h1, 0]
-        }
-        4 => {
-            // SHORT2
-            let w = ((vb[0] & 0xFFFF) << 16) | (vb[1] & 0xFFFF);
-            [w, 0]
-        }
-        5 => {
-            // FLOAT16_4
-            let h0 = u32::from(f32_to_f16(f32::from_bits(vb[0])));
-            let h1 = u32::from(f32_to_f16(f32::from_bits(vb[1])));
-            let h2 = u32::from(f32_to_f16(f32::from_bits(vb[2])));
-            let h3 = u32::from(f32_to_f16(f32::from_bits(vb[3])));
-            [(h0 << 16) | h1, (h2 << 16) | h3]
-        }
+        // FLOAT16_2
+        3 => [0, half(0) << 16 | half(1)],
+        // NORMSHORT4
+        4 => [short(0) << 16 | short(1), short(2) << 16 | short(3)],
+        // FLOAT16_4
+        5 => [half(0) << 16 | half(1), half(2) << 16 | half(3)],
+        // NORMPACKED64 (4:20:20:20)
         _ => {
-            // SHORT4 / UINT2
-            [
-                ((vb[0] & 0xFFFF) << 16) | (vb[1] & 0xFFFF),
-                ((vb[2] & 0xFFFF) << 16) | (vb[3] & 0xFFFF),
-            ]
+            let w = u64::from(sat(3, 0x4040_0000, 0x4040_000F) & 0xF);
+            let v = w << 60 | twenty(2) << 40 | twenty(1) << 20 | twenty(0);
+            [(v >> 32) as u32, v as u32]
         }
     };
-
-    if pack == 1 {
-        // 64-bit write
-        let dst_idx = (3usize.saturating_sub(shift)) & 2;
-        vd[dst_idx] = packed[0];
-        vd[(dst_idx + 1) & 3] = packed[1];
-    } else {
-        let dst_idx = 3usize.saturating_sub(shift) & 3;
-        vd[dst_idx] = packed[0];
+    let vd = &mut ctx.vr[usize::from(d)];
+    let at = 3 - usize::from(insn.vx128_z());
+    match pack {
+        0 => {}
+        1 => vd[at] = lo,
+        // 64 bits that would start left of the register: mode 2 keeps the low word, mode 3 the
+        // high one, in the far word.
+        2 if at == 0 => vd[0] = lo,
+        _ if at == 0 => vd[3] = hi,
+        _ => (vd[at - 1], vd[at]) = (hi, lo),
     }
-    ctx.vr[usize::from(d)] = vd;
 }
 
-/// Implements Xenon `vupkd3d128` unpacking (D3DCOLOR, NORMSHORT2, NORMPACKED32, FLOAT16_2/4, SHORT2/4).
+/// Implements Xenon `vupkd3d128` as Xenia's `UnpackD3D*`: the packed value in the low bits of `vB`
+/// becomes floats on a bias (3.0 for the signed fields, 1.0 for the unsigned), for the game to
+/// subtract and scale.
 fn exec_vupkd3d128(ctx: &mut CpuContext, insn: Instruction) {
-    let d = insn.vd128();
-    let unpack_type = insn.ra() >> 2;
-    let vb = ctx.vr[usize::from(insn.vb128())];
-    let w3 = vb[3];
-    let w2 = vb[2];
-    let out: [u32; 4] = match unpack_type {
-        0 => {
-            // D3DCOLOR: biased by 3.0 (0x4040_0000 | byte)
-            [
-                0x4040_0000 | ((w3 >> 16) & 0xFF),
-                0x4040_0000 | ((w3 >> 8) & 0xFF),
-                0x4040_0000 | (w3 & 0xFF),
-                0x4040_0000 | ((w3 >> 24) & 0xFF),
-            ]
+    const ONE: u32 = 0x3F80_0000;
+    let [.., w2, w3] = ctx.vr[usize::from(insn.vb128())];
+    // A signed field of `bits` bits on 3.0; its most negative value is NaN.
+    let signed = |v: u32, bits: u32| {
+        let v = ((v << (32 - bits)) as i32) >> (32 - bits);
+        if v == -1 << (bits - 1) {
+            0x7FC0_0000
+        } else {
+            0x4040_0000u32.wrapping_add_signed(v)
         }
-        1 => {
-            // NORMSHORT2
-            [
-                0x4040_0000 | ((w3 >> 16) & 0xFFFF),
-                0x4040_0000 | (w3 & 0xFFFF),
-                0.0f32.to_bits(),
-                1.0f32.to_bits(),
-            ]
-        }
-        2 => {
-            // NORMPACKED32 (2:10:10:10)
-            [
-                0x4040_0000 | (w3 & 0x3FF),
-                0x4040_0000 | ((w3 >> 10) & 0x3FF),
-                0x4040_0000 | ((w3 >> 20) & 0x3FF),
-                0x4040_0000 | ((w3 >> 30) & 0x3),
-            ]
-        }
-        3 => {
-            // FLOAT16_2
-            [
-                f16_to_f32((w3 >> 16) as u16).to_bits(),
-                f16_to_f32(w3 as u16).to_bits(),
-                0.0f32.to_bits(),
-                1.0f32.to_bits(),
-            ]
-        }
-        5 => {
-            // FLOAT16_4
-            [
-                f16_to_f32((w2 >> 16) as u16).to_bits(),
-                f16_to_f32(w2 as u16).to_bits(),
-                f16_to_f32((w3 >> 16) as u16).to_bits(),
-                f16_to_f32(w3 as u16).to_bits(),
-            ]
-        }
+    };
+    let short = |w: u32| signed(w & 0xFFFF, 16);
+    let half = |w: u32| f16_to_f32(w as u16).to_bits();
+    ctx.vr[usize::from(insn.vd128())] = match insn.ra() >> 2 {
+        // D3DCOLOR: ARGB to RGBA
+        0 => [16, 8, 0, 24].map(|sh| ONE | (w3 >> sh) & 0xFF),
+        // NORMSHORT2
+        1 => [short(w3 >> 16), short(w3), 0, ONE],
+        // NORMPACKED32 (2:10:10:10)
+        2 => [
+            signed(w3, 10),
+            signed(w3 >> 10, 10),
+            signed(w3 >> 20, 10),
+            ONE | w3 >> 30,
+        ],
+        // FLOAT16_2
+        3 => [half(w3 >> 16), half(w3), 0, ONE],
+        // NORMSHORT4
+        4 => [short(w2 >> 16), short(w2), short(w3 >> 16), short(w3)],
+        // FLOAT16_4
+        5 => [half(w2 >> 16), half(w2), half(w3 >> 16), half(w3)],
+        // NORMPACKED64 (4:20:20:20)
         _ => [
-            0x4040_0000 | ((w2 >> 16) & 0xFFFF),
-            0x4040_0000 | (w2 & 0xFFFF),
-            0x4040_0000 | ((w3 >> 16) & 0xFFFF),
-            0x4040_0000 | (w3 & 0xFFFF),
+            signed(w3, 20),
+            signed(w3 >> 20 | w2 << 12, 20),
+            signed(w2 >> 8, 20),
+            ONE | w2 >> 28,
         ],
     };
-    ctx.vr[usize::from(d)] = out;
 }
 
 fn f32_to_f16(val: f32) -> u16 {
@@ -1631,5 +1594,100 @@ fn f16_to_f32(h: u16) -> f32 {
         f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
     } else {
         f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: u32 = 0x3F80_0000;
+    const THREE: u32 = 0x4040_0000;
+
+    fn run(raw: u32, vd: [u32; 4], vb: [u32; 4]) -> [u32; 4] {
+        let mut ctx = CpuContext::new(std::ptr::null_mut(), std::ptr::null_mut());
+        (ctx.vr[1], ctx.vr[2]) = (vd, vb);
+        let insn = xenrust_ppc::decode(raw);
+        match insn.opcode {
+            Opcode::Vupkd3d128 => exec_vupkd3d128(&mut ctx, insn),
+            Opcode::Vpkd3d128 => exec_vpkd3d128(&mut ctx, insn),
+            o => panic!("{o:?}"),
+        }
+        ctx.vr[1]
+    }
+
+    /// `vupkd3d128 v1, v2, kind`
+    fn unpack(kind: u32, vb: [u32; 4]) -> [u32; 4] {
+        run(
+            6 << 26 | 1 << 21 | (kind << 2) << 16 | 2 << 11 | 0x7F << 4,
+            [0; 4],
+            vb,
+        )
+    }
+
+    /// `vpkd3d128 v1, v2, kind, pack, shift`, v1 holding 0xA0..0xA3.
+    fn pack(kind: u32, pack: u32, shift: u32, vb: [u32; 4]) -> [u32; 4] {
+        let imm = kind << 2 | pack;
+        let raw = 6 << 26 | 1 << 21 | imm << 16 | 2 << 11 | 6 << 8 | shift << 6 | 1 << 4;
+        run(raw, [0xA0, 0xA1, 0xA2, 0xA3], vb)
+    }
+
+    #[test]
+    fn unpacked_d3d_values_sit_on_the_bias_of_their_type() {
+        // Games take the bias off and scale: (x - 1.0) * 2^23 / 255 for a colour byte. With 3.0
+        // Kinect Sports' light colours came out 2^24 / 255 = 65793 too big and the menu white.
+        let argb = unpack(0, [0, 0, 0, 0x80FF_0102]);
+        assert_eq!(argb, [ONE | 0xFF, ONE | 1, ONE | 2, ONE | 0x80]);
+        // Shorts are signed, on 3.0; the two a NORMSHORT2 has no room for are 0 and 1.0.
+        let s2 = unpack(1, [0, 0, 0, 0x7FFF_FFFF]);
+        assert_eq!(s2, [THREE + 0x7FFF, THREE - 1, 0, ONE]);
+        let s4 = unpack(4, [0, 0, 0x0001_FFFE, 0x8001_0000]);
+        assert_eq!(s4, [THREE + 1, THREE - 2, THREE - 0x7FFF, THREE]);
+        // 2:10:10:10: signed x, y, z on 3.0, unsigned w on 1.0.
+        let u10 = unpack(2, [0, 0, 0, 3 << 30 | 1 << 20 | 0x3FF << 10 | 2]);
+        assert_eq!(u10, [THREE + 2, THREE - 1, THREE + 1, ONE | 3]);
+        // 4:20:20:20 in the low 64 bits.
+        let u20 = unpack(6, [0, 0, 0x5000_01FF, 0xFFF0_0002]);
+        assert_eq!(u20, [THREE + 2, THREE - 1, THREE + 1, ONE | 5]);
+        // The most negative value of each is no number.
+        assert!(f32::from_bits(unpack(1, [0, 0, 0, 0x8000_0000])[0]).is_nan());
+    }
+
+    #[test]
+    fn packing_saturates_and_puts_32_or_64_bits_where_it_is_told() {
+        let colour = [THREE | 0x11, THREE | 0x22, 0x4100_0000, 0]; // 8.0 and 0.0: out of range
+        assert_eq!(pack(0, 1, 0, colour), [0xA0, 0xA1, 0xA2, 0x0011_22FF]);
+        assert_eq!(pack(0, 1, 3, colour), [0x0011_22FF, 0xA1, 0xA2, 0xA3]);
+        let shorts = [THREE - 1, THREE + 5, 0x4200_0000, 0];
+        assert_eq!(pack(1, 1, 0, shorts), [0xA0, 0xA1, 0xA2, 0xFFFF_0005]);
+        let (hi, lo) = (0xFFFF_0005, 0x7FFF_8001);
+        assert_eq!(pack(4, 2, 0, shorts), [0xA0, 0xA1, hi, lo]);
+        assert_eq!(pack(4, 2, 1, shorts), [0xA0, hi, lo, 0xA3]);
+        assert_eq!(pack(4, 2, 2, shorts), [hi, lo, 0xA2, 0xA3]);
+        assert_eq!(pack(4, 2, 3, shorts), [lo, 0xA1, 0xA2, 0xA3]);
+        assert_eq!(pack(4, 3, 3, shorts), [0xA0, 0xA1, 0xA2, hi]);
+        let halves = [ONE, 0xC000_0000, 0, ONE].map(|b| b); // 1, -2, 0, 1
+        assert_eq!(
+            pack(5, 2, 2, halves),
+            [0x3C00_C000, 0x0000_3C00, 0xA2, 0xA3]
+        );
+        // What is packed unpacks to itself.
+        let v = [THREE + 2, THREE - 1, THREE + 1, ONE | 5];
+        let p = pack(6, 2, 0, [v[0], v[1], v[2], THREE | 5]);
+        assert_eq!(unpack(6, p), v);
+    }
+
+    /// One Newton step of `1 / sqrt(x)` as games write it: `y + y * (0.5 - 0.5 * x * y * y)`.
+    #[test]
+    fn vnmsubfp128_subtracts_the_product_from_its_destination() {
+        let mut ctx = CpuContext::new(std::ptr::null_mut(), std::ptr::null_mut());
+        ctx.vr[5] = [0.5f32.to_bits(); 4];
+        ctx.vr[12] = [0.125f32.to_bits(); 4]; // 0.5 * x
+        ctx.vr[11] = [3.0f32.to_bits(); 4]; // y * y
+        let insn = xenrust_ppc::decode(0x14AC_5950); // vnmsubfp128 v5, v12, v11
+        assert_eq!(insn.opcode, Opcode::Vnmsubfp128);
+        let mem = GuestMemory::new().expect("guest memory");
+        assert!(exec_vector(&mut ctx, &mem, insn));
+        assert_eq!(ctx.vr_f32(5), [0.5 - 0.125 * 3.0; 4]);
     }
 }

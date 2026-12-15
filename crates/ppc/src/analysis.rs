@@ -183,6 +183,7 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
             .filter_map(|sec| xex.section_bytes(&sec.name))
             .collect();
         seeds.extend(pointer_seeds(&data, text_start, text_bytes, &pdata_ranges));
+        leaf_tail_seeds(text_start, text_bytes, &pdata_ranges, &mut seeds);
     }
 
     // Build ordered boundaries so non-.pdata functions stop cleanly at the next known start,
@@ -326,6 +327,47 @@ fn pointer_seeds(
         .collect()
 }
 
+/// Function starts that only the tail call of a function outside `.pdata` reaches, when they are
+/// not in `.pdata` either: small helpers that hand over to each other. Added to `seeds`.
+fn leaf_tail_seeds(
+    text_start: u32,
+    text: &[u8],
+    pdata_ranges: &[(u32, u32)],
+    seeds: &mut BTreeSet<u32>,
+) {
+    let words = text.as_chunks::<4>().0;
+    let text_end = text_start.saturating_add(words.len() as u32 * 4);
+    let branches: Vec<(u32, u32)> = (words.iter().enumerate())
+        .filter_map(|(i, w)| {
+            let (cia, insn) = (text_start + i as u32 * 4, decode(u32::from_be_bytes(*w)));
+            let target = insn.branch_target(cia)?;
+            let outside = |a| enclosing_pdata_range(pdata_ranges, a).is_none();
+            (insn.opcode == Opcode::B
+                && !insn.lk()
+                && (text_start..text_end).contains(&target)
+                && outside(cia)
+                && outside(target))
+            .then_some((cia, target))
+        })
+        .collect();
+    // Each new start may make more branches leave their function.
+    loop {
+        let new: Vec<u32> = (branches.iter())
+            .filter(|&&(cia, target)| {
+                let start = seeds.range(..=cia).next_back();
+                let next = seeds.range(cia + 1..).next();
+                !seeds.contains(&target)
+                    && (start.is_some_and(|&s| target < s) || next.is_some_and(|&n| target > n))
+            })
+            .map(|&(_, target)| target)
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        seeds.extend(new);
+    }
+}
+
 fn enclosing_pdata_range(sorted_ranges: &[(u32, u32)], addr: u32) -> Option<(u32, u32)> {
     let idx = sorted_ranges.partition_point(|&(s, _)| s <= addr);
     if idx == 0 {
@@ -413,7 +455,9 @@ fn scan_function_cfg(
                     }
                 }
                 Opcode::Bcctr if !insn.lk() && insn.is_unconditional_bo() => {
-                    if let Some(sw) = detect_switch_table(xex, pc, start, hard_limit) {
+                    if let Some(sw) =
+                        detect_switch_table(|a, n| xex.guest_slice(a, n), pc, start, hard_limit)
+                    {
                         for &t in &sw.targets {
                             if t >= start && t < hard_limit {
                                 queue.push_back(t);
@@ -447,8 +491,8 @@ fn scan_function_cfg(
 ///   [add   rDest, rBase2, rOff]
 ///   mtctr  rDest
 ///   bctr
-fn detect_switch_table(
-    xex: &XexImage,
+fn detect_switch_table<'a>(
+    slice: impl Fn(u32, usize) -> Option<&'a [u8]>,
     bctr_addr: u32,
     func_start: u32,
     func_limit: u32,
@@ -457,7 +501,8 @@ fn detect_switch_table(
     let mut insns = Vec::new();
     let mut pc = win_start;
     while pc < bctr_addr {
-        insns.push((pc, decode(read_guest_u32(xex, pc)?)));
+        let raw = slice(pc, 4)?.first_chunk::<4>()?;
+        insns.push((pc, decode(u32::from_be_bytes(*raw))));
         pc += 4;
     }
 
@@ -465,9 +510,11 @@ fn detect_switch_table(
     let mut reg_hi: [Option<u32>; 32] = [None; 32];
     let mut reg_addr: [Option<u32>; 32] = [None; 32];
     let mut case_bound: Option<usize> = None;
-    let mut load_kind: Option<(Opcode, u8, u8)> = None; // (op, rt, base_ra)
+    // The table's address and the base its offsets are from, as they are when used: the same
+    // register often holds both, one after the other.
+    let mut load: Option<(Opcode, u32)> = None;
     let mut shift_left: u32 = 0;
-    let mut add_base_reg: Option<u8> = None;
+    let mut add_base: Option<u32> = None;
     let mut mtctr_src: Option<u8> = None;
 
     for &(_, insn) in &insns {
@@ -503,10 +550,10 @@ fn detect_switch_table(
                 // Base register is whichever of ra/rb holds a resolved address
                 let ra = insn.ra();
                 let rb = insn.rb();
-                if reg_addr[usize::from(ra)].is_some() {
-                    load_kind = Some((insn.opcode, insn.rt(), ra));
-                } else if reg_addr[usize::from(rb)].is_some() {
-                    load_kind = Some((insn.opcode, insn.rt(), rb));
+                if let Some(table) = reg_addr[usize::from(ra)].or(reg_addr[usize::from(rb)]) {
+                    load = Some((insn.opcode, table));
+                    // A shift before the load scaled the index, not the offset loaded.
+                    (shift_left, add_base) = (0, None);
                 }
             }
             Opcode::Rlwinm => {
@@ -519,10 +566,8 @@ fn detect_switch_table(
             Opcode::Add => {
                 let ra = insn.ra();
                 let rb = insn.rb();
-                if reg_addr[usize::from(ra)].is_some() {
-                    add_base_reg = Some(ra);
-                } else if reg_addr[usize::from(rb)].is_some() {
-                    add_base_reg = Some(rb);
+                if let Some(base) = reg_addr[usize::from(ra)].or(reg_addr[usize::from(rb)]) {
+                    add_base = Some(base);
                 }
             }
             Opcode::Mtspr if insn.spr() == 9 => {
@@ -533,15 +578,14 @@ fn detect_switch_table(
     }
 
     let _ = mtctr_src?;
-    let (load_op, _, table_reg) = load_kind?;
-    let table_addr = reg_addr[usize::from(table_reg)]?;
+    let (load_op, table_addr) = load?;
     let count = case_bound?;
 
     let mut targets = Vec::with_capacity(count);
     match load_op {
         Opcode::Lwzx => {
-            let bytes = xex.guest_slice(table_addr, count * 4)?;
-            let base = add_base_reg.and_then(|r| reg_addr[usize::from(r)]);
+            let bytes = slice(table_addr, count * 4)?;
+            let base = add_base;
             for chunk in bytes.as_chunks::<4>().0 {
                 let val = u32::from_be_bytes(*chunk);
                 let target = match base {
@@ -555,8 +599,8 @@ fn detect_switch_table(
             }
         }
         Opcode::Lhzx => {
-            let base = add_base_reg.and_then(|r| reg_addr[usize::from(r)])?;
-            let bytes = xex.guest_slice(table_addr, count * 2)?;
+            let base = add_base?;
+            let bytes = slice(table_addr, count * 2)?;
             for chunk in bytes.as_chunks::<2>().0 {
                 let off = u32::from(u16::from_be_bytes(*chunk)) << shift_left;
                 let target = base.wrapping_add(off);
@@ -567,8 +611,8 @@ fn detect_switch_table(
             }
         }
         Opcode::Lbzx => {
-            let base = add_base_reg.and_then(|r| reg_addr[usize::from(r)])?;
-            let bytes = xex.guest_slice(table_addr, count)?;
+            let base = add_base?;
+            let bytes = slice(table_addr, count)?;
             for &b in bytes {
                 let off = u32::from(b) << shift_left;
                 let target = base.wrapping_add(off);
@@ -689,6 +733,66 @@ pub fn find_address_xrefs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_that_reuses_its_table_register_for_the_base_is_found() {
+        // Kinect Sports 0x826CC36C: the index is scaled before the load, and r12 holds the
+        // table, then the base the offsets are from.
+        let text: Vec<u8> = [
+            0x2B0B_0002u32, // 0x00 cmplwi cr6, r11, 2
+            0x4199_0038,    // 0x04 bgt cr6, 0x3C
+            0x3D80_8200,    // 0x08 lis r12, 0x8200
+            0x5560_083C,    // 0x0C slwi r0, r11, 1
+            0x398C_1000,    // 0x10 addi r12, r12, 0x1000
+            0x7C0C_022E,    // 0x14 lhzx r0, r12, r0
+            0x3D80_8200,    // 0x18 lis r12, 0x8200
+            0x398C_0030,    // 0x1C addi r12, r12, 0x30
+            0x6000_0000,    // 0x20 nop
+            0x7D8C_0214,    // 0x24 add r12, r12, r0
+            0x7D89_03A6,    // 0x28 mtctr r12
+            0x4E80_0420,    // 0x2C bctr
+            0x6000_0000,
+            0x6000_0000,
+            0x6000_0000,
+            0x4E80_0020, // 0x3C blr
+        ]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+        let table = [0u8, 0, 0, 8, 0, 4];
+        let slice = |a: u32, n: usize| {
+            let (from, at) = if a >= 0x8200_1000 {
+                (&table[..], a - 0x8200_1000)
+            } else {
+                (&text[..], a - 0x8200_0000)
+            };
+            from.get(at as usize..at as usize + n)
+        };
+        let sw = detect_switch_table(slice, 0x8200_002C, 0x8200_0000, 0x8200_0040).expect("switch");
+        assert_eq!(sw.table_addr, 0x8200_1000);
+        assert_eq!(sw.targets, [0x8200_0030, 0x8200_0038, 0x8200_0034]);
+    }
+
+    #[test]
+    fn a_leaf_function_reached_only_by_another_leaf_s_tail_call_is_found() {
+        let text: Vec<u8> = [
+            0x3863_00A4u32, // 0x00 addi r3, r3, 0xA4: a known leaf
+            0x4800_000C,    // 0x04 b 0x10
+            0x3860_0001,    // 0x08 li r3, 1: another known leaf
+            0x4E80_0020,    // 0x0C blr
+            0x3860_0002,    // 0x10 li r3, 2
+            0x4082_0008,    // 0x14 bne 0x1C
+            0x4800_0008,    // 0x18 b 0x20, inside the function
+            0x3860_0003,    // 0x1C li r3, 3
+            0x4E80_0020,    // 0x20 blr
+        ]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+        let mut seeds = BTreeSet::from([0x8200_0000, 0x8200_0008]);
+        leaf_tail_seeds(0x8200_0000, &text, &[], &mut seeds);
+        assert!(seeds.iter().eq(&[0x8200_0000, 0x8200_0008, 0x8200_0010]));
+    }
 
     #[test]
     fn data_pointers_seed_functions_that_only_tables_reach() {

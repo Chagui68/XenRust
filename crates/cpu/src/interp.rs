@@ -1231,19 +1231,22 @@ pub fn step_instruction(
                     mask |= 0xFu32 << ((7 - i) * 4);
                 }
             }
-            ctx.fpscr = (ctx.fpscr & !mask) | (val & mask);
+            set_fpscr(ctx, (ctx.fpscr & !mask) | (val & mask));
         }
         Opcode::Mtfsfi => {
             let field = insn.crfd();
             let imm = (insn.rb() >> 1) & 0xF;
             let shift = (7 - field) * 4;
-            ctx.fpscr = (ctx.fpscr & !(0xFu32 << shift)) | (u32::from(imm) << shift);
+            set_fpscr(
+                ctx,
+                (ctx.fpscr & !(0xFu32 << shift)) | (u32::from(imm) << shift),
+            );
         }
         Opcode::Mtfsb0 => {
-            ctx.fpscr &= !(1u32 << (31 - insn.rt()));
+            set_fpscr(ctx, ctx.fpscr & !(1u32 << (31 - insn.rt())));
         }
         Opcode::Mtfsb1 => {
-            ctx.fpscr |= 1u32 << (31 - insn.rt());
+            set_fpscr(ctx, ctx.fpscr | 1u32 << (31 - insn.rt()));
         }
         Opcode::Mcrfs => {
             let shift = (7 - insn.crfs()) * 4;
@@ -1256,6 +1259,22 @@ pub fn step_instruction(
     }
 
     StepOutcome::Continue(next_pc)
+}
+
+/// Writes FPSCR and gives this host thread its rounding mode (RN, bits 0-1), so the recompiled
+/// and interpreted float arithmetic round as the guest asked.
+fn set_fpscr(ctx: &mut CpuContext, v: u32) {
+    ctx.fpscr = v;
+    // RN: nearest, zero, +inf, -inf. MXCSR bits 13-14: nearest, -inf, +inf, zero.
+    let rc = [0u32, 3, 2, 1][(v & 3) as usize] << 13;
+    let mut mxcsr = 0u32;
+    // SAFETY: only MXCSR's rounding control changes, and the guest puts it back itself, as it
+    // must on the console; host code in between only does arithmetic that any mode serves.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+        mxcsr = mxcsr & !(3 << 13) | rc;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+    }
 }
 
 fn eval_trap(ctx: &CpuContext, insn: Instruction) -> bool {
@@ -1371,5 +1390,29 @@ mod tests {
         assert_eq!(ctx.ctr, 0x1_0000_0000);
         ctx.ctr = 0x1_0000_0001;
         assert!(eval_branch_condition(&mut ctx, 18, 0), "bdz branches");
+    }
+
+    #[test]
+    fn arithmetic_rounds_the_way_fpscr_rn_says() {
+        // The CRT's `floor` sets RN to "toward zero" and adds then subtracts 2^52. Kinect Sports'
+        // HLSL compiler takes constant register indices as floor(i + 0.5) this way.
+        let mem = GuestMemory::new().unwrap();
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        let two52 = f64::from_bits(0x4330_0000_0000_0000);
+        let mut add_sub = |rn: u64, x: f64| {
+            ctx.f[0] = f64::from_bits(rn);
+            ctx.f[1] = x;
+            ctx.f[5] = two52;
+            // mtfsf 0xff, f0; fadd f4, f1, f5; fsub f1, f4, f5
+            for raw in [0xFDFE_058E, 0xFC81_282A, 0xFC24_2828] {
+                // SAFETY: `ctx` has valid guest memory.
+                unsafe { xenrust_exec_fallback(&mut ctx, raw, 0x8200_0000) };
+            }
+            ctx.f[1]
+        };
+        assert_eq!(add_sub(1, 1.5), 1.0, "toward zero");
+        assert_eq!(add_sub(2, 1.25), 2.0, "toward +infinity");
+        assert_eq!(add_sub(3, 1.75), 1.0, "toward -infinity");
+        assert_eq!(add_sub(0, 1.5), 2.0, "to nearest even");
     }
 }

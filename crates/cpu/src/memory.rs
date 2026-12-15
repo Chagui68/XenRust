@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -20,6 +21,10 @@ pub const COMMIT_GRANULE: u32 = 0x1_0000;
 /// GPU MMIO register aperture start (`0x7FC8_0000..=0x7FFF_FFFF`).
 pub const MMIO_START: u32 = 0x7FC8_0000;
 pub const MMIO_END: u32 = 0x8000_0000;
+/// How long a freed physical range waits before reuse: the GPU command processor and the XMA
+/// contexts run behind the game and can still read a block it just freed.
+/// shortcut: a fixed delay, not GPU/XMA progress; tie it to a GPU fence if 2 s ever falls short.
+const PHYS_REUSE_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryError {
@@ -60,6 +65,32 @@ struct MemoryBookkeeping {
     allocations: BTreeMap<u32, u32>,
     /// Freed physical ranges below `next_phys` (`offset -> size`, merged with their neighbours).
     phys_free: BTreeMap<u32, u32>,
+    /// Freed physical ranges not yet reusable (`freed at, offset, size`), oldest first.
+    phys_quarantine: VecDeque<(Instant, u32, u32)>,
+    phys_reuse_delay: Duration,
+}
+
+impl MemoryBookkeeping {
+    /// Moves quarantined physical ranges that `ready` accepts (by free time, oldest first) to
+    /// `phys_free`, merged with their free neighbours.
+    fn release_quarantined(&mut self, ready: impl Fn(Instant) -> bool) {
+        while let Some(&(freed, mut start, mut len)) = self.phys_quarantine.front() {
+            if !ready(freed) {
+                break;
+            }
+            self.phys_quarantine.pop_front();
+            if let Some((&prev, &plen)) = self.phys_free.range(..start).next_back()
+                && prev + plen == start
+            {
+                self.phys_free.remove(&prev);
+                (start, len) = (prev, plen + len);
+            }
+            if let Some(nlen) = self.phys_free.remove(&(start + len)) {
+                len += nlen;
+            }
+            self.phys_free.insert(start, len);
+        }
+    }
 }
 
 /// Reserved contiguous 4 GiB guest virtual address space for Xbox 360 execution.
@@ -101,6 +132,8 @@ impl GuestMemory {
                 next_phys: 0x0100_0000,
                 allocations: BTreeMap::new(),
                 phys_free: BTreeMap::new(),
+                phys_quarantine: VecDeque::new(),
+                phys_reuse_delay: PHYS_REUSE_DELAY,
             }),
         })
     }
@@ -120,6 +153,8 @@ impl GuestMemory {
                 next_phys: 0,
                 allocations: BTreeMap::new(),
                 phys_free: BTreeMap::new(),
+                phys_quarantine: VecDeque::new(),
+                phys_reuse_delay: PHYS_REUSE_DELAY,
             }),
         }
     }
@@ -264,11 +299,24 @@ impl GuestMemory {
         let size = align_up(size.max(0x1000), 0x1000);
         let (va, phys, reused) = {
             let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-            // First fit in a freed range, else past everything handed out so far.
-            let reuse = book.phys_free.iter().find_map(|(&start, &len)| {
-                let phys = align_up(start, align);
-                (phys.checked_add(size)? <= start + len).then_some((start, len, phys))
-            });
+            let now = Instant::now();
+            let delay = book.phys_reuse_delay;
+            book.release_quarantined(|freed| now.duration_since(freed) >= delay);
+            // First fit in a freed range, else past everything handed out so far; when that runs
+            // out, ranges still in quarantine beat failing the allocation.
+            let fits = |book: &MemoryBookkeeping| {
+                book.phys_free.iter().find_map(|(&start, &len)| {
+                    let phys = align_up(start, align);
+                    (phys.checked_add(size)? <= start + len).then_some((start, len, phys))
+                })
+            };
+            let mut reuse = fits(&book);
+            if reuse.is_none()
+                && align_up(book.next_phys, align).saturating_add(size) >= 0x1FE0_0000
+            {
+                book.release_quarantined(|_| true);
+                reuse = fits(&book);
+            }
             let reused = reuse.is_some();
             let phys = match reuse {
                 Some((start, len, phys)) => {
@@ -323,18 +371,14 @@ impl GuestMemory {
         let Some(size) = book.allocations.remove(&va) else {
             return false;
         };
-        let (mut start, mut len) = (va - 0xA000_0000, size);
-        if let Some((&prev, &plen)) = book.phys_free.range(..start).next_back()
-            && prev + plen == start
-        {
-            book.phys_free.remove(&prev);
-            (start, len) = (prev, plen + len);
-        }
-        if let Some(nlen) = book.phys_free.remove(&(start + len)) {
-            len += nlen;
-        }
-        book.phys_free.insert(start, len);
+        book.phys_quarantine
+            .push_back((Instant::now(), va - 0xA000_0000, size));
         true
+    }
+
+    #[cfg(test)]
+    fn set_phys_reuse_delay(&self, delay: Duration) {
+        self.book.lock().unwrap().phys_reuse_delay = delay;
     }
 
     /// Queries the size of a prior allocation (`MmQueryAllocationSize`).
@@ -362,6 +406,17 @@ impl GuestMemory {
             }
         }
         0xA000_0000 + pa
+    }
+
+    /// [`Self::hash_bytes_at`] of 64 bytes out of every 2048: enough to tell that a whole buffer
+    /// has been written again, reading little of it.
+    pub fn hash_sample_at(&self, guest_addr: u32, len: usize) -> u64 {
+        (0..len).step_by(2048).fold(len as u64, |h, at| {
+            let part = self.hash_bytes_at(guest_addr + at as u32, (len - at).min(64));
+            (h ^ part)
+                .wrapping_mul(0x9E37_79B1_85EB_CA87)
+                .rotate_left(27)
+        })
     }
 
     /// Zero-copy 4-lane striped 64-bit hash over `[guest_addr, guest_addr + len)` directly in
@@ -817,6 +872,7 @@ mod tests {
     #[test]
     fn freed_physical_memory_is_reused() {
         let mem = GuestMemory::new().expect("reserve");
+        mem.set_phys_reuse_delay(Duration::ZERO);
         let a = mem.alloc_physical(0x3000, 0x1000).unwrap();
         let b = mem.alloc_physical(0x1000, 0x1000).unwrap();
         assert!(mem.free_physical(a));
@@ -829,6 +885,28 @@ mod tests {
             let p = mem
                 .alloc_physical(0x10_0000, 0x1000)
                 .expect("reuses freed memory");
+            assert!(mem.free_physical(p));
+        }
+    }
+
+    #[test]
+    fn freed_physical_memory_waits_before_reuse() {
+        let mem = GuestMemory::new().expect("reserve");
+        let a = mem.alloc_physical(0x1000, 0x1000).unwrap();
+        assert!(mem.free_physical(a));
+        assert_ne!(
+            mem.alloc_physical(0x1000, 0x1000).unwrap(),
+            a,
+            "still in quarantine"
+        );
+        mem.set_phys_reuse_delay(Duration::ZERO);
+        assert_eq!(mem.alloc_physical(0x1000, 0x1000).unwrap(), a);
+        // Running out takes quarantined ranges too (JD2015 frees and reallocates all session).
+        mem.set_phys_reuse_delay(Duration::from_secs(3600));
+        for _ in 0..2000 {
+            let p = mem
+                .alloc_physical(0x10_0000, 0x1000)
+                .expect("reuses quarantined memory");
             assert!(mem.free_physical(p));
         }
     }

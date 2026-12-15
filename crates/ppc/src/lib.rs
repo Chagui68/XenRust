@@ -4,7 +4,9 @@
 pub mod analysis;
 pub mod decode;
 pub mod nui;
+pub mod nui_signatures;
 pub mod opcode;
+pub mod similar;
 
 pub use analysis::{
     BinaryAnalysis, FunctionInfo, PdataEntry, SwitchTable, analyze_binary, find_address_xrefs,
