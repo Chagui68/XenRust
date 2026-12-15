@@ -19,6 +19,9 @@
 )]
 mod sampler;
 
+mod kinect_ui;
+mod launcher;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,19 +31,21 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use xenrust_cpu::{CpuContext, StepOutcome, run_until, step_instruction, xenrust_exec_fallback};
 use xenrust_gpu::{SurfacePresenter, WgpuBackend};
 use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
-    PresentedFrame, RuntimeInterpreterHooks, XenRuntime, init_thread_context, nui_hook,
-    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
-    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
+    KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame, RuntimeInterpreterHooks,
+    XenRuntime, init_thread_context, nui_hook, xenrust_call_hook, xenrust_call_import,
+    xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
+    xenrust_timebase,
 };
-use xenrust_ppc::{analyze_binary, decode, locate_nui_functions};
+use xenrust_ppc::{BinaryAnalysis, analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
 use xenrust_xex::XexImage;
 
@@ -238,8 +243,12 @@ fn load_xex_from_arg(
             .parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
-            .map(|p| p.join("iso/Just Dance 2015 (Europe).iso"))
-            .filter(|p| p.exists());
+            .and_then(|p| std::fs::read_dir(p.join("iso")).ok())
+            .and_then(|dir| {
+                dir.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")))
+            });
         Ok((xex, iso_guess))
     }
 }
@@ -248,6 +257,8 @@ fn load_xex_from_arg(
 /// the XDK NUI functions the recompiler replaces with `crates/kinect` (ADR-016).
 struct Title {
     id: u32,
+    /// Shown in the launcher.
+    name: &'static str,
     /// `generated/<stem>.obj` and `generated/<stem>_native.exe`.
     stem: &'static str,
     entry: u32,
@@ -259,6 +270,7 @@ struct Title {
 const TITLES: &[Title] = &[
     Title {
         id: 0x5553_08CD,
+        name: "Just Dance 2015",
         stem: "jd2015",
         entry: 0x82B7_B178,
         default_path: "../Native-port/Just Dance 2015/out/extracted/default.xex",
@@ -269,6 +281,8 @@ const TITLES: &[Title] = &[
             (0x82AE_1EA0, nui_hook::NUI_INITIALIZE),
             (0x82AE_2F18, nui_hook::SET_FRAME_END_EVENT),
             (0x82AE_4820, nui_hook::SKELETON_TRACKING_ENABLE),
+            // Only called by the library's own NuiShutdown (0x82ADFA40), which ignores its result.
+            (0x82AE_4048, nui_hook::SKELETON_TRACKING_DISABLE),
             (0x82AE_3C00, nui_hook::IMAGE_STREAM_OPEN),
             (0x82AE_2FC0, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME),
             (0x82AE_49C0, nui_hook::SKELETON_GET_NEXT_FRAME),
@@ -276,6 +290,7 @@ const TITLES: &[Title] = &[
     },
     Title {
         id: 0x4D53_08C9,
+        name: "Kinect Sports",
         stem: "kinect_sports",
         entry: 0x82A7_8010,
         default_path: "../Native-port/Kinect Sports Temp 1/iso/Kinect Sports (World) (En,Ja,Fr,De,Es,It,Nl,Pt,Zh,Ko,Pl,Ru) (Rev 1).iso",
@@ -297,20 +312,98 @@ fn title(id: u32) -> Option<&'static Title> {
     TITLES.iter().find(|t| t.id == id)
 }
 
+/// The name of a title's files in `generated/`: its title ID when it has no entry in `TITLES`.
+fn stem(id: u32) -> String {
+    title(id).map_or(format!("{id:08X}"), |t| t.stem.to_string())
+}
+
+/// The title this executable's linked game is, if there is one and `TITLES` has it.
+fn linked_title() -> Option<&'static Title> {
+    #[cfg(xenrust_linked_game)]
+    // SAFETY: emitted by `xenrust-recomp` into the linked object.
+    let entry = Some(unsafe { std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_ENTRY_POINT)) });
+    #[cfg(not(xenrust_linked_game))]
+    let entry = None;
+    TITLES.iter().find(|t| Some(t.entry) == entry)
+}
+
 fn default_game_path() -> PathBuf {
     if let Ok(p) = std::env::var("XENRUST_XEX") {
         return PathBuf::from(p);
     }
-    #[cfg(xenrust_linked_game)]
-    // SAFETY: emitted by `xenrust-recomp` into the linked object.
-    let entry = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(XENRUST_ENTRY_POINT)) };
-    #[cfg(not(xenrust_linked_game))]
-    let entry = TITLES[0].entry;
-    let t = TITLES
-        .iter()
-        .find(|t| t.entry == entry)
-        .unwrap_or(&TITLES[0]);
-    PathBuf::from(t.default_path)
+    let rel = linked_title().unwrap_or(&TITLES[0]).default_path;
+    let direct = PathBuf::from(rel);
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for base in [dir, dir.parent().unwrap_or(dir)] {
+            let cand = base.join(rel);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    let from_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
+    if from_src.exists() {
+        return from_src;
+    }
+    direct
+}
+
+/// Locates the ONNX pose `models/` directory regardless of the working directory (whether
+/// launched from the repo root, double-clicked inside `generated/`, or copied next to `models/`).
+fn find_models_dir() -> PathBuf {
+    let has_models = |d: &Path| d.join("pose_detector.onnx").is_file();
+    let cwd = PathBuf::from("models");
+    if has_models(&cwd) {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for cand in [dir.join("models"), dir.join("..").join("models")] {
+            if has_models(&cand) {
+                return cand;
+            }
+        }
+    }
+    let from_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    if has_models(&from_src) {
+        return from_src;
+    }
+    cwd
+}
+
+/// Executes one manual tilt move (`Some(delta)` degrees, or `None` to level to 0°).
+fn apply_manual_tilt(
+    k: &xenrust_kinect::kinect360::Kinect360,
+    step: Option<i32>,
+    last: &mut Option<(i32, Instant)>,
+) -> (Option<f32>, String) {
+    let now = match *last {
+        Some((t, at)) if at.elapsed() < Duration::from_secs(2) => t,
+        _ => k.motor_state().map_or(0, |m| m.tilt_deg.round() as i32),
+    };
+    let max = xenrust_kinect::kinect360::TILT_MAX;
+    let target = step.map_or(0, |s| (now + s).clamp(-max, max));
+    match k.set_tilt(target) {
+        Ok(()) => {
+            println!(
+                "[kinect] tilt {target} degrees (PageUp/PageDown in the game window, Home levels)"
+            );
+            *last = Some((target, Instant::now()));
+            (Some(target as f32), format!("TILT SET TO {target:+} DEG"))
+        }
+        Err(e) => {
+            println!("[kinect] tilt: {e}");
+            (None, format!("TILT ERROR: {e}"))
+        }
+    }
 }
 
 /// Manual Kinect tilt from the game window: PageUp / PageDown move it 2 degrees, Home levels it.
@@ -320,53 +413,43 @@ fn manual_tilt(
     kinect: &xenrust_kinect::Kinect,
     held: &mut [bool; 3],
     last: &mut Option<(i32, Instant)>,
-) {
+    suppress_hotkeys: bool,
+) -> Option<(Option<f32>, String)> {
     use xenrust_input::keys::{HOME, PAGE_DOWN, PAGE_UP};
-    let Some(k) = kinect.sensor() else {
-        return;
-    };
+    let k = kinect.sensor()?;
+    let mut updated = None;
     for (i, (key, step)) in [(PAGE_UP, Some(2)), (PAGE_DOWN, Some(-2)), (HOME, None)]
         .into_iter()
         .enumerate()
     {
-        let down = xenrust_input::game_key_down(key);
+        let down = !suppress_hotkeys && xenrust_input::game_key_down(key);
         if down && !held[i] {
-            let now = match *last {
-                Some((t, at)) if at.elapsed() < Duration::from_secs(2) => t,
-                _ => k.motor_state().map_or(0, |m| m.tilt_deg.round() as i32),
-            };
-            let max = xenrust_kinect::kinect360::TILT_MAX;
-            let target = step.map_or(0, |s| (now + s).clamp(-max, max));
-            match k.set_tilt(target) {
-                Ok(()) => println!(
-                    "[kinect] tilt {target} degrees (PageUp/PageDown in the game window, Home levels)"
-                ),
-                Err(e) => println!("[kinect] tilt: {e}"),
-            }
-            *last = Some((target, Instant::now()));
+            updated = Some(apply_manual_tilt(k, step, last));
         }
         held[i] = down;
     }
+    updated
 }
 
-/// One step of the pause menu's Kinect tuner: tilts the Kinect toward the player (the motor is
-/// slow: one move, then the caller waits), waits for the player until `give_up`, then levels
-/// it. Some(moves made) while it goes on; the LED is yellow until it ends green.
+/// One step of the Kinect tuner: tilts the Kinect toward the player (the motor is slow: one move,
+/// then the caller waits), waits for the player until `give_up`, then levels it. Returns
+/// `(Some(moves made) while continuing, human-readable status)`.
 fn tune_step(
     kinect: &xenrust_kinect::Kinect,
     skel: &xenrust_kinect::frame::SkeletonFrame,
     moves: u32,
     give_up: Instant,
-) -> Option<u32> {
+) -> (Option<u32>, String) {
     use xenrust_kinect::kinect360::Led;
     let Some(k) = kinect.sensor() else {
-        println!("[kinect] Kinect tuner: the webcam has no motor; run with --kinect");
-        return None;
+        let msg = "WEBCAM HAS NO MOTOR; RUN WITH --KINECT".to_string();
+        println!("[kinect] Kinect tuner: {msg}");
+        return (None, msg);
     };
     let done = |msg: String| {
         println!("[kinect] Kinect tuner: {msg}");
         let _ = k.set_led(Led::Green);
-        None
+        (None, msg)
     };
     let now = match k.motor_state() {
         Ok(m) => m.tilt_deg,
@@ -374,34 +457,69 @@ fn tune_step(
     };
     let Some(target) = xenrust_kinect::centring_tilt(skel, now) else {
         if Instant::now() < give_up {
-            return Some(moves);
+            return (
+                Some(moves),
+                "WAITING FOR PLAYER (STAND 2-3M IN FRONT OF KINECT)".into(),
+            );
         }
         let _ = k.set_tilt(0);
-        return done("nobody stepped in front; levelled the Kinect".into());
+        return done("NOBODY STEPPED IN FRONT; LEVELLED THE KINECT".into());
     };
     if (target as f32 - now).abs() < 2.0 || moves >= 4 {
-        return done(format!("{now:.0} degrees frames the player"));
+        return done(format!("{now:.0} DEGREES FRAMES THE PLAYER"));
     }
-    println!("[kinect] Kinect tuner: tilting {now:.0} -> {target} degrees");
+    let msg = format!("TILTING {now:+.0} -> {target:+} DEGREES...");
+    println!("[kinect] Kinect tuner: {msg}");
     if let Err(e) = k.set_tilt(target) {
         return done(e.to_string());
     }
-    Some(moves + 1)
+    (Some(moves + 1), msg)
 }
 
 fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     if let Some(fake) = std::env::var_os("XENRUST_FAKE_PLAYER") {
         let hand = fake == "hand";
+        let fake = fake.to_string_lossy().into_owned();
+        // `@file` drives a run by hand: the file's text (`x/y/z` or `down`) is the next place
+        // each time it changes.
+        let live = fake.strip_prefix('@').map(String::from);
+        let mut steps = if live.is_some() {
+            "0:down".into()
+        } else {
+            fake
+        };
+        let mut script = xenrust_kinect::HandScript::parse(&steps);
         println!(
             "Fake Kinect player standing 2.5 m away{} (XENRUST_FAKE_PLAYER)",
-            if hand { ", right hand up" } else { "" }
+            match &script {
+                Some(_) => ", hand following the script",
+                None if hand => ", right hand up",
+                None => "",
+            }
         );
         let rt = Arc::clone(rt);
         let rt_start = std::time::Instant::now();
         std::thread::spawn(move || {
+            let mut status = "SIMULATED PLAYER - NO KINECT MOTOR".to_string();
+            rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
             loop {
-                let turns = rt_start.elapsed().as_secs_f32() * std::f32::consts::TAU;
-                rt.update_skeleton(if hand {
+                let t = rt_start.elapsed().as_secs_f32();
+                let turns = t * std::f32::consts::TAU;
+                if let Some(place) = live.as_ref().and_then(|f| std::fs::read_to_string(f).ok())
+                    && !steps.ends_with(&format!(":{}", place.trim()))
+                {
+                    let next = format!("{steps},{t}:{}", place.trim());
+                    if let Some(parsed) = xenrust_kinect::HandScript::parse(&next) {
+                        (steps, script) = (next, Some(parsed));
+                    }
+                }
+                if rt.take_kinect_tune_request() || !rt.take_kinect_motor_cmds().is_empty() {
+                    status = "SIMULATED PLAYER - NO REAL KINECT MOTOR".into();
+                    rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
+                }
+                rt.update_skeleton(if let Some(script) = &script {
+                    script.player(t)
+                } else if hand {
                     xenrust_kinect::hand_up_player(turns / 8.0)
                 } else {
                     xenrust_kinect::standing_player(turns)
@@ -414,7 +532,7 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     if !enable_webcam {
         return;
     }
-    let models_dir = PathBuf::from("models");
+    let models_dir = find_models_dir();
     let rt_cam = Arc::clone(rt);
     let opened = if std::env::args().any(|a| a == "--kinect") {
         xenrust_kinect::Kinect::open_sensor(&models_dir).or_else(|e| {
@@ -426,40 +544,161 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     };
     match opened {
         Ok(mut kinect) => {
+            let motor_err = kinect
+                .sensor()
+                .and_then(|k| k.motor_error().map(str::to_string));
+            let has_motor = kinect.sensor().is_some() && motor_err.is_none();
             if kinect.sensor().is_some() {
                 println!("Kinect for Xbox 360 active over WinUSB, measured depth (ADR-032)");
+                if let Some(err) = &motor_err {
+                    eprintln!("[kinect] motor unavailable ({err})");
+                }
             } else {
                 println!("Native webcam Kinect active (ADR-003/ADR-007)");
             }
             std::thread::spawn(move || {
+                use xenrust_kinect::kinect360::Led;
                 let (mut since, mut frames) = (Instant::now(), 0u32);
                 let mut lat_ms: Vec<f32> = Vec::with_capacity(64);
                 // Kinect tuner in progress: moves made, next check (the motor settling), and
                 // until when it waits for someone to step in front.
                 let mut tune: Option<(u32, Instant, Instant)> = None;
                 let (mut keys_held, mut last_tilt) = ([false; 3], None);
+                let mut cached_tilt: Option<f32> = None;
+                let mut last_tilt_poll = Instant::now() - Duration::from_secs(5);
+                let mut tuner_status = if has_motor {
+                    "KINECT 360 READY".to_string()
+                } else if let Some(err) = &motor_err {
+                    format!("MOTOR UNAVAILABLE: {err}")
+                } else {
+                    "WEBCAM ACTIVE (NO TILT MOTOR)".to_string()
+                };
                 loop {
                     match kinect.next_frame() {
                         Ok(frame) => {
-                            manual_tilt(&kinect, &mut keys_held, &mut last_tilt);
-                            if rt_cam.take_kinect_tune_request()
-                                && let Some(k) = kinect.sensor()
+                            let ui_open = rt_cam.is_ui_active();
+                            if let Some((deg, msg)) =
+                                manual_tilt(&kinect, &mut keys_held, &mut last_tilt, ui_open)
                             {
-                                println!(
-                                    "[kinect] Kinect tuner: stand 2-3 m in front of the Kinect; it tilts to frame you"
-                                );
-                                let _ = k.set_led(xenrust_kinect::kinect360::Led::Yellow);
-                                let now = Instant::now();
-                                tune = Some((0, now, now + Duration::from_secs(15)));
+                                if deg.is_some() {
+                                    cached_tilt = deg;
+                                }
+                                tuner_status = msg;
+                            }
+                            let mut start_tune = rt_cam.take_kinect_tune_request();
+                            for cmd in rt_cam.take_kinect_motor_cmds() {
+                                match cmd {
+                                    KinectMotorCmd::TiltStep(delta) => {
+                                        if tune.take().is_some()
+                                            && let Some(k) = kinect.sensor()
+                                        {
+                                            let _ = k.set_led(Led::Green);
+                                        }
+                                        if let Some(k) = kinect.sensor() {
+                                            let (deg, msg) =
+                                                apply_manual_tilt(k, Some(delta), &mut last_tilt);
+                                            if deg.is_some() {
+                                                cached_tilt = deg;
+                                            }
+                                            tuner_status = msg;
+                                        } else {
+                                            tuner_status =
+                                                "MOTOR CONTROL NEEDS A REAL KINECT 360 (--KINECT)"
+                                                    .into();
+                                        }
+                                    }
+                                    KinectMotorCmd::Level => {
+                                        if tune.take().is_some()
+                                            && let Some(k) = kinect.sensor()
+                                        {
+                                            let _ = k.set_led(Led::Green);
+                                        }
+                                        if let Some(k) = kinect.sensor() {
+                                            let (deg, msg) =
+                                                apply_manual_tilt(k, None, &mut last_tilt);
+                                            if deg.is_some() {
+                                                cached_tilt = deg;
+                                            }
+                                            tuner_status = msg;
+                                        } else {
+                                            tuner_status =
+                                                "MOTOR CONTROL NEEDS A REAL KINECT 360 (--KINECT)"
+                                                    .into();
+                                        }
+                                    }
+                                    KinectMotorCmd::AutoTune => start_tune = true,
+                                    KinectMotorCmd::CancelAutoTune => {
+                                        if tune.take().is_some() {
+                                            if let Some(k) = kinect.sensor() {
+                                                let _ = k.set_led(Led::Green);
+                                            }
+                                            tuner_status = "AUTO TILT STOPPED".into();
+                                        }
+                                    }
+                                }
+                            }
+                            if start_tune {
+                                if let Some(k) = kinect.sensor() {
+                                    println!(
+                                        "[kinect] Kinect tuner: stand 2-3 m in front of the Kinect; it tilts to frame you"
+                                    );
+                                    let _ = k.set_led(Led::Yellow);
+                                    let now = Instant::now();
+                                    tune = Some((0, now, now + Duration::from_secs(15)));
+                                    tuner_status =
+                                        "STAND 2-3M IN FRONT OF KINECT; AUTO-TILTING...".into();
+                                } else {
+                                    tuner_status = "WEBCAM HAS NO MOTOR; RUN WITH --KINECT".into();
+                                    println!("[kinect] Kinect tuner: {tuner_status}");
+                                }
                             }
                             if let Some((moves, at, give_up)) = tune
                                 && Instant::now() >= at
                             {
-                                tune =
-                                    tune_step(&kinect, &frame.skeletons, moves, give_up).map(|m| {
-                                        let wait = if m > moves { 1500 } else { 500 };
-                                        (m, Instant::now() + Duration::from_millis(wait), give_up)
-                                    });
+                                let (next_moves, msg) =
+                                    tune_step(&kinect, &frame.skeletons, moves, give_up);
+                                tuner_status = msg;
+                                tune = next_moves.map(|m| {
+                                    let wait = if m > moves { 1500 } else { 500 };
+                                    (m, Instant::now() + Duration::from_millis(wait), give_up)
+                                });
+                                last_tilt_poll = Instant::now() - Duration::from_secs(5);
+                            }
+                            if let Some(k) = kinect.sensor()
+                                && (cached_tilt.is_none()
+                                    || last_tilt_poll.elapsed() >= Duration::from_millis(500))
+                            {
+                                if let Ok(m) = k.motor_state() {
+                                    cached_tilt = Some(m.tilt_deg);
+                                }
+                                last_tilt_poll = Instant::now();
+                            }
+                            // Mean brightness (strided sample for negligible CPU cost).
+                            let (mut lsum, mut lcnt) = (0u64, 0u64);
+                            for &v in frame.rgb.iter().step_by(16) {
+                                lsum += u64::from(v);
+                                lcnt += 1;
+                            }
+                            let light = (lsum / lcnt.max(1)).min(255) as u8;
+                            if ui_open {
+                                rt_cam.update_kinect_preview(KinectPreview {
+                                    rgb: frame.rgb.clone(),
+                                    width: xenrust_kinect::pose::WIDTH,
+                                    height: xenrust_kinect::pose::HEIGHT,
+                                    has_motor,
+                                    tilt_deg: cached_tilt,
+                                    tuner_status: tuner_status.clone(),
+                                    tuner_running: tune.is_some(),
+                                    brightness: light,
+                                });
+                            } else {
+                                rt_cam.update_kinect_telemetry(
+                                    has_motor,
+                                    cached_tilt,
+                                    tuner_status.clone(),
+                                    tune.is_some(),
+                                    light,
+                                );
                             }
                             frames += 1;
                             lat_ms.push(frame.latency.as_secs_f32() * 1000.0);
@@ -468,9 +707,6 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
                                 lat_ms.sort_by(f32::total_cmp);
                                 let med_lat = lat_ms.get(lat_ms.len() / 2).copied().unwrap_or(0.0);
                                 let seen = xenrust_kinect::describe(&frame.skeletons);
-                                // Mean brightness: a dark room or a covered lens shows here.
-                                let light = frame.rgb.iter().map(|&v| u64::from(v)).sum::<u64>()
-                                    / frame.rgb.len().max(1) as u64;
                                 let dark = if light < 30 {
                                     " (too dark: open the lens cover or turn on a light)"
                                 } else {
@@ -494,6 +730,7 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
         }
         Err(e) => {
             eprintln!("Webcam Kinect unavailable ({e}); continuing with empty skeleton frames");
+            rt_cam.update_kinect_telemetry(false, None, format!("KINECT ERROR: {e}"), false, 0);
         }
     }
 }
@@ -580,6 +817,71 @@ fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The NUI hooks of a game that is not in `TITLES`: each stored signature's best match.
+fn find_nui_hooks(xex: &XexImage, analysis: &BinaryAnalysis) -> Vec<(u32, u32)> {
+    use xenrust_ppc::{nui_signatures as sig, similar::best_matches};
+    // The same function scores 1.00; the most alike other one in the known games, 0.66.
+    const MIN_SIMILARITY: f32 = 0.8;
+    let mut hooks = Vec::new();
+    for (name, hook, signature) in [
+        (
+            "NuiInitialize",
+            nui_hook::NUI_INITIALIZE,
+            sig::NUI_INITIALIZE,
+        ),
+        (
+            "NuiSetFrameEndEvent",
+            nui_hook::SET_FRAME_END_EVENT,
+            sig::NUI_SET_FRAME_END_EVENT,
+        ),
+        (
+            "NuiSkeletonTrackingEnable",
+            nui_hook::SKELETON_TRACKING_ENABLE,
+            sig::NUI_SKELETON_TRACKING_ENABLE,
+        ),
+        (
+            "NuiSkeletonTrackingDisable",
+            nui_hook::SKELETON_TRACKING_DISABLE,
+            sig::NUI_SKELETON_TRACKING_DISABLE,
+        ),
+        (
+            "NuiImageStreamOpen",
+            nui_hook::IMAGE_STREAM_OPEN,
+            sig::NUI_IMAGE_STREAM_OPEN,
+        ),
+        (
+            "NuiImageStreamGetNextFrame",
+            nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
+            sig::NUI_IMAGE_STREAM_GET_NEXT_FRAME,
+        ),
+        (
+            "NuiSkeletonGetNextFrame",
+            nui_hook::SKELETON_GET_NEXT_FRAME,
+            sig::NUI_SKELETON_GET_NEXT_FRAME,
+        ),
+    ] {
+        let signature = signature.iter().copied().collect();
+        let Some(&(addr, score)) = best_matches(xex, analysis, &signature, 1).first() else {
+            continue;
+        };
+        if score >= MIN_SIMILARITY {
+            println!("{name}: 0x{addr:08X} (similarity {score:.2})");
+            hooks.push((addr, hook));
+        } else {
+            println!("{name}: not found (best 0x{addr:08X}, similarity {score:.2})");
+        }
+    }
+    for (name, hook) in [
+        ("NuiInitialize", nui_hook::NUI_INITIALIZE),
+        ("NuiSkeletonGetNextFrame", nui_hook::SKELETON_GET_NEXT_FRAME),
+    ] {
+        if !hooks.iter().any(|h| h.1 == hook) {
+            eprintln!("WARNING: {name} not found: the Kinect may not work in this game");
+        }
+    }
+    hooks
+}
+
 fn cmd_recompile(
     path: &Path,
     out_obj: Option<PathBuf>,
@@ -599,14 +901,14 @@ fn cmd_recompile(
     for &addr in &nui.nui_shutdown_funcs {
         hooks.insert(addr, nui_hook::NUI_SHUTDOWN);
     }
-    // The title's own XDK NUI entry points (`TITLES`); another game finds its own with `matchfn`.
+    // The title's own XDK NUI entry points: from `TITLES`, else found by signature.
     let title_id = xex.header.execution_info.map_or(0, |e| e.title_id);
-    let out_obj = out_obj.unwrap_or_else(|| {
-        let stem = title(title_id).map_or(format!("{title_id:08X}"), |t| t.stem.to_string());
-        PathBuf::from(format!("generated/{stem}.obj"))
-    });
+    let out_obj =
+        out_obj.unwrap_or_else(|| PathBuf::from(format!("generated/{}.obj", stem(title_id))));
     let out_obj = out_obj.as_path();
-    for &(addr, hook) in title(title_id).map_or(&[][..], |t| t.nui_hooks) {
+    let title_hooks =
+        title(title_id).map_or_else(|| find_nui_hooks(&xex, &analysis), |t| t.nui_hooks.to_vec());
+    for (addr, hook) in title_hooks {
         if analysis.functions.contains_key(&addr) {
             hooks.insert(addr, hook);
         }
@@ -761,6 +1063,46 @@ struct WindowApp {
     last_seen_swap: u64,
     needs_present: bool,
     last_standby: Instant,
+    overlay: kinect_ui::KinectOverlayState,
+    overlay_rgba: Vec<u8>,
+    last_overlay_draw: Instant,
+    last_ui_mode: KinectUiMode,
+    window_size: (u32, u32),
+    cursor_phys: (f32, f32),
+}
+
+impl WindowApp {
+    fn frame_dims(&self) -> (u32, u32) {
+        self.rt
+            .latest_frame()
+            .map_or((1280, 720), |f| (f.width.max(1), f.height.max(1)))
+    }
+
+    fn cursor_in_frame(&self) -> (f32, f32) {
+        let (fw, fh) = self.frame_dims();
+        let (ww, wh) = (
+            self.window_size.0.max(1) as f32,
+            self.window_size.1.max(1) as f32,
+        );
+        (
+            self.cursor_phys.0 * fw as f32 / ww,
+            self.cursor_phys.1 * fh as f32 / wh,
+        )
+    }
+
+    fn apply_overlay_action(&mut self, action: kinect_ui::OverlayAction) {
+        match action {
+            kinect_ui::OverlayAction::None => {}
+            kinect_ui::OverlayAction::Close => {
+                self.rt.close_kinect_ui();
+                self.needs_present = true;
+            }
+            kinect_ui::OverlayAction::Motor(cmd) => {
+                self.rt.push_kinect_motor_cmd(cmd);
+                self.needs_present = true;
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for WindowApp {
@@ -771,8 +1113,15 @@ impl ApplicationHandler for WindowApp {
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
             .with_inner_size(LogicalSize::new(1280u32, 720u32));
+        // The executable's own icon (`build.rs` embeds it as resource 1).
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::IconExtWindows;
+            attrs.with_window_icon(winit::window::Icon::from_resource(1, None).ok())
+        };
         let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let size = win.inner_size();
+        self.window_size = (size.width.max(1), size.height.max(1));
         match SurfacePresenter::new(Arc::clone(&win), size.width, size.height) {
             Ok(p) => {
                 println!(
@@ -799,14 +1148,128 @@ impl ApplicationHandler for WindowApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
+                self.window_size = (new_size.width.max(1), new_size.height.max(1));
                 if let Some(p) = &mut self.presenter {
                     p.resize(new_size.width, new_size.height);
                     self.needs_present = true;
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_phys = (position.x as f32, position.y as f32);
+                if self.rt.is_ui_active() {
+                    self.overlay.hover = Some(self.cursor_in_frame());
+                    self.needs_present = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let mode = self.rt.kinect_ui_mode();
+                if mode != KinectUiMode::None {
+                    self.overlay.sync_mode(mode);
+                    let (fw, fh) = self.frame_dims();
+                    let (fx, fy) = self.cursor_in_frame();
+                    let action = self.overlay.handle_click(mode, fw, fh, fx, fy);
+                    self.apply_overlay_action(action);
+                    self.needs_present = true;
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let mode = self.rt.kinect_ui_mode();
+                if event.physical_key == PhysicalKey::Code(KeyCode::F1) {
+                    if mode == KinectUiMode::None {
+                        self.rt.open_kinect_ui(KinectUiMode::Guide);
+                    } else {
+                        self.rt.close_kinect_ui();
+                    }
+                    self.needs_present = true;
+                    return;
+                }
+                if mode != KinectUiMode::None {
+                    self.overlay.sync_mode(mode);
+                    let action = match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Escape | KeyCode::Backspace) => {
+                            kinect_ui::OverlayAction::Close
+                        }
+                        PhysicalKey::Code(KeyCode::Digit1) => {
+                            self.overlay.select_tab(mode, kinect_ui::GuideTab::Guide);
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::Digit2) => {
+                            self.overlay.select_tab(mode, kinect_ui::GuideTab::Manual);
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::Digit3) => {
+                            self.overlay.select_tab(mode, kinect_ui::GuideTab::Auto);
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                            self.overlay.select_tab(mode, self.overlay.tab.prev());
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowRight) => {
+                            self.overlay.select_tab(mode, self.overlay.tab.next());
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowUp) => {
+                            self.overlay.move_selection(mode, -1);
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowDown) => {
+                            self.overlay.move_selection(mode, 1);
+                            kinect_ui::OverlayAction::None
+                        }
+                        PhysicalKey::Code(KeyCode::Enter | KeyCode::Space) => {
+                            self.overlay.activate_selected(mode)
+                        }
+                        PhysicalKey::Code(KeyCode::PageUp) if mode == KinectUiMode::Guide => {
+                            kinect_ui::OverlayAction::Motor(KinectMotorCmd::TiltStep(2))
+                        }
+                        PhysicalKey::Code(KeyCode::PageDown) if mode == KinectUiMode::Guide => {
+                            kinect_ui::OverlayAction::Motor(KinectMotorCmd::TiltStep(-2))
+                        }
+                        PhysicalKey::Code(KeyCode::Home) if mode == KinectUiMode::Guide => {
+                            kinect_ui::OverlayAction::Motor(KinectMotorCmd::Level)
+                        }
+                        _ => kinect_ui::OverlayAction::None,
+                    };
+                    self.apply_overlay_action(action);
+                    self.needs_present = true;
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(p) = &mut self.presenter {
-                    if let Some(frame) = self.rt.latest_frame() {
+                    let mode = self.rt.kinect_ui_mode();
+                    self.overlay.sync_mode(mode);
+                    if mode != KinectUiMode::None {
+                        let (w, h) = if let Some(frame) = self.rt.latest_frame() {
+                            self.overlay_rgba.clear();
+                            self.overlay_rgba.extend_from_slice(&frame.rgba);
+                            self.last_presented_frame = Some(frame.frame_index);
+                            (frame.width, frame.height)
+                        } else {
+                            self.tick = self.tick.wrapping_add(1);
+                            self.overlay_rgba =
+                                render_standby_frame(&self.rt, 1280, 720, self.tick);
+                            (1280, 720)
+                        };
+                        self.overlay.tick = self.overlay.tick.wrapping_add(1);
+                        let preview = self.rt.kinect_preview();
+                        let skel = self.rt.latest_skeleton();
+                        kinect_ui::render_overlay(
+                            &mut self.overlay_rgba,
+                            w,
+                            h,
+                            mode,
+                            &self.overlay,
+                            &preview,
+                            &skel,
+                        );
+                        let _ = p.present_rgba(w, h, &self.overlay_rgba);
+                        self.needs_present = false;
+                    } else if let Some(frame) = self.rt.latest_frame() {
                         if self.needs_present
                             || self.last_presented_frame != Some(frame.frame_index)
                         {
@@ -827,13 +1290,54 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let mode = self.rt.kinect_ui_mode();
+        if mode != self.last_ui_mode {
+            self.last_ui_mode = mode;
+            self.overlay.sync_mode(mode);
+            // Capture already-held gamepad buttons on entry so the button that opened the UI
+            // does not trigger an action inside it on the first poll.
+            self.overlay.last_pad_buttons = xenrust_input::poll_xinput_buttons(0);
+            self.needs_present = true;
+        }
+        if mode != KinectUiMode::None {
+            use xenrust_input::buttons;
+            let cur = xenrust_input::poll_xinput_buttons(0);
+            let pressed = cur & !self.overlay.last_pad_buttons;
+            self.overlay.last_pad_buttons = cur;
+            if pressed != 0 {
+                let mut action = kinect_ui::OverlayAction::None;
+                if pressed & buttons::DPAD_UP != 0 {
+                    self.overlay.move_selection(mode, -1);
+                } else if pressed & buttons::DPAD_DOWN != 0 {
+                    self.overlay.move_selection(mode, 1);
+                } else if pressed & (buttons::DPAD_LEFT | buttons::LEFT_SHOULDER) != 0 {
+                    self.overlay.select_tab(mode, self.overlay.tab.prev());
+                } else if pressed & (buttons::DPAD_RIGHT | buttons::RIGHT_SHOULDER) != 0 {
+                    self.overlay.select_tab(mode, self.overlay.tab.next());
+                } else if pressed & buttons::A != 0 {
+                    action = self.overlay.activate_selected(mode);
+                } else if pressed & (buttons::B | buttons::BACK) != 0 {
+                    action = kinect_ui::OverlayAction::Close;
+                } else if pressed & buttons::X != 0 {
+                    action = kinect_ui::OverlayAction::Motor(KinectMotorCmd::AutoTune);
+                }
+                self.apply_overlay_action(action);
+                self.needs_present = true;
+            }
+        }
         let swaps = self.rt.swap_count();
         let has_new_frame = swaps != self.last_seen_swap;
         let standby_due = swaps == 0 && self.last_standby.elapsed() >= Duration::from_millis(33);
-        if has_new_frame || standby_due || self.needs_present {
+        let overlay_due = mode != KinectUiMode::None
+            && self.last_overlay_draw.elapsed() >= Duration::from_millis(33);
+        if has_new_frame || standby_due || overlay_due || self.needs_present {
             self.last_seen_swap = swaps;
             if standby_due {
                 self.last_standby = Instant::now();
+            }
+            if overlay_due {
+                self.last_overlay_draw = Instant::now();
+                self.needs_present = true;
             }
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -922,6 +1426,8 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
     println!("Draws by primitive type: {:?}", rt.prim_histogram());
     {
         let g = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        // read != write means the ring is parked on an unmet WAIT_REG_MEM.
+        println!("PM4 ring read/write: {} / {}", g.read_ptr, g.write_ptr);
         println!("Constant packets [opcode, first register] x count:");
         for (k, n) in &g.constant_packets {
             println!("  {:02X} {:04X} x {n}", k[0], k[1]);
@@ -952,6 +1458,7 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
                 s.vertex_bytes >> 20,
                 s.time
             );
+            println!("  shaders, pipelines compiled: {:?}", r.cache_sizes());
             for ((prim, vs, ps, surface, mask), (n, most)) in &s.unsupported {
                 println!(
                     "  unsupported prim {prim} vs {vs:016x} ps {ps:016x} surface {surface:08X} mask {mask:X}: {n} draws, up to {most} indices"
@@ -994,7 +1501,8 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
 
 /// Runs guest function `addr` in the reference interpreter and as linked native code from the
 /// same start state, then compares r3 and a 4 KiB scratch area: finds recompiler bugs.
-/// Arguments go to r3.. as hex; `@N` is a pointer to scratch + N.
+/// Arguments go to r3.. as hex; `@N` is a pointer to scratch + N. `N=W,W..` fills scratch + N with
+/// words first (`@N` again a pointer), `vN=W,W,W,W` and `fN=1.5` set registers.
 fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, _) = load_xex_from_arg(&default_game_path())?;
@@ -1004,22 +1512,36 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
     let rt = Arc::new(rt);
     let (thread, _) = rt.load_xex(&xex)?;
     let scratch = rt.memory.alloc_system(0x1000, 16)?;
-    let regs: Vec<u64> = args
-        .iter()
-        .map(|a| match a.strip_prefix('@') {
-            Some(off) => {
-                u64::from(scratch)
-                    + u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0)
-            }
-            None => u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0),
-        })
-        .collect();
+    let value = |a: &str| match a.strip_prefix('@') {
+        Some(off) => {
+            u64::from(scratch) + u64::from_str_radix(off.trim_start_matches("0x"), 16).unwrap_or(0)
+        }
+        None => u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0),
+    };
+    let (set, regs): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.contains('='));
+    let regs: Vec<u64> = regs.iter().map(|a| value(a)).collect();
     let run = |native: bool| {
         let _ = rt.memory.write_bytes(scratch, &[0u8; 0x1000]);
         let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
         init_thread_context(&mut ctx, &thread);
         for (i, &v) in regs.iter().enumerate() {
             ctx.r[3 + i] = v;
+        }
+        for (to, words) in set.iter().filter_map(|a| a.split_once('=')) {
+            let n = |r: &str| r.parse::<usize>().ok();
+            let words = words.split(',');
+            if let Some(f) = to.strip_prefix('f').and_then(n).filter(|&n| n < 32) {
+                ctx.f[f] = words.filter_map(|w| w.parse().ok()).next().unwrap_or(0.0);
+            } else if let Some(v) = to.strip_prefix('v').and_then(n).filter(|&n| n < 128) {
+                for (lane, w) in words.take(4).enumerate() {
+                    ctx.vr[v][lane] = value(w) as u32;
+                }
+            } else {
+                let at = scratch + u32::from_str_radix(to, 16).unwrap_or(0);
+                for (i, w) in words.enumerate() {
+                    rt.memory.write_be_u32(at + i as u32 * 4, value(w) as u32);
+                }
+            }
         }
         ctx.lr = 0xFFFF_FFF0;
         if native {
@@ -1045,7 +1567,7 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
     let (ri, mi) = run(false);
     let (rn, mn) = run(true);
     println!("r3 interpreter 0x{ri:X}, native 0x{rn:X}");
-    for row in (0..0x180).step_by(0x20) {
+    for row in (0..mn.len()).step_by(0x20) {
         if mn[row..row + 0x20].iter().any(|&b| b != 0) {
             println!(
                 "  native scratch+0x{row:03X}: {:02X?}",
@@ -1071,6 +1593,7 @@ fn cmd_diffcall(addr: u32, args: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     path: &Path,
     windowed: bool,
@@ -1079,6 +1602,7 @@ fn cmd_run(
     timeout_secs: u64,
     dump_dir: Option<PathBuf>,
     shader_dir: Option<PathBuf>,
+    dlc_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, iso_path) = load_xex_from_arg(path)?;
@@ -1091,7 +1615,22 @@ fn cmd_run(
     // Saved games live in `saves/` next to the executable (ADR-024).
     let saves = std::env::current_exe()?.with_file_name("saves");
     println!("Saves: {}", saves.display());
+    if let Some(dir) = dlc_dir {
+        // Downloadable content: each STFS package is unpacked once into the saves, where the
+        // title's content enumerator and XamContentCreateEx find it.
+        let title_id = xex.header.execution_info.map_or(0, |e| e.title_id);
+        let found = xenrust_iso::stfs::find_packages(&dir, title_id, 2);
+        println!("DLC: {} package(s) in {}", found.len(), dir.display());
+        for (path, info) in found {
+            match xenrust_kernel::content::install_dlc(&saves, &path) {
+                Ok(true) => println!("  installed {}", info.display_name),
+                Ok(false) => {}
+                Err(e) => eprintln!("  {} not installed: {e}", path.display()),
+            }
+        }
+    }
     rt.vfs.set_save_root(saves);
+    rt.set_windowed(windowed);
     rt.set_trace_imports(trace);
     if let Some(dir) = shader_dir {
         rt.set_shader_dump_dir(dir);
@@ -1106,14 +1645,21 @@ fn cmd_run(
     #[cfg(not(xenrust_linked_game))]
     let (linked_count, linked_entry) = {
         eprintln!(
-            "Note: this `xenrust` binary has no statically linked game `.obj`. Run `xenrust recompile` + `xenrust link` to build `generated/jd2015_native.exe`."
+            "Note: this `xenrust` binary has no statically linked game `.obj`. Run `xenrust recompile` + `xenrust link` to build `generated/<title>_native.exe`."
         );
         (0usize, xex.entry_point())
     };
 
     match xenrust_gpu::xenos::XenosRenderer::new() {
-        Ok(r) => {
+        Ok(mut r) => {
             println!("Xenos renderer on GPU: {}", r.adapter_name);
+            // Next to the executable, like the saves: made of the game's shaders, so local only.
+            let title_id = xex.header.execution_info.map_or(0, |e| e.title_id);
+            let path = std::env::current_exe()?.with_file_name("pipelines");
+            match r.remember_pipelines(&path.join(format!("{title_id:08X}.bin"))) {
+                Ok(n) => println!("Pipelines of earlier runs: {n}"),
+                Err(e) => eprintln!("Pipelines are not remembered: {e}"),
+            }
             rt.gpu.lock().unwrap_or_else(|e| e.into_inner()).renderer = Some(Box::new(r));
         }
         Err(e) => eprintln!("No Xenos renderer, draws are not rendered: {e}"),
@@ -1200,6 +1746,12 @@ fn cmd_run(
             last_seen_swap: 0,
             needs_present: true,
             last_standby: Instant::now(),
+            overlay: kinect_ui::KinectOverlayState::default(),
+            overlay_rgba: Vec::new(),
+            last_overlay_draw: Instant::now(),
+            last_ui_mode: KinectUiMode::None,
+            window_size: (1280, 720),
+            cursor_phys: (0.0, 0.0),
         };
         event_loop.run_app(&mut app)?;
     } else {
@@ -1236,10 +1788,11 @@ fn cmd_run(
                 (last_other, last_decode) = (other, decode);
             }
             if let Some(dir) = &dump_dir
-                && Instant::now() >= next_dump
+                // A file `burst` in the folder asks for every frame this loop sees.
+                && (Instant::now() >= next_dump || dir.join("burst").exists())
                 && let Some(frame) = rt.latest_frame()
             {
-                next_dump += Duration::from_secs(1);
+                next_dump = Instant::now() + Duration::from_secs(1);
                 dump_frame_png(dir, &frame)?;
             }
         }
@@ -1446,6 +1999,12 @@ impl Drop for HighResTimerGuard {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A linked game opened with no arguments (a double click) shows the launcher.
+    if (cfg!(xenrust_linked_game) && args.is_empty())
+        || args.first().is_some_and(|a| a == "launcher")
+    {
+        return launcher::run();
+    }
     let default_cmd = if cfg!(xenrust_linked_game) {
         "run"
     } else {
@@ -1514,6 +2073,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--dump-shaders")
                 .map(|w| PathBuf::from(&w[1]));
+            let dlc_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--dlc")
+                .map(|w| PathBuf::from(&w[1]));
             cmd_run(
                 &path,
                 windowed,
@@ -1522,6 +2085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timeout_secs,
                 dump_dir,
                 shader_dir,
+                dlc_dir,
             )
         }
         "boot" => {
@@ -1672,6 +2236,24 @@ mod tests {
         assert!(title(0x1234_5678).is_none());
     }
 
+    /// Real games: the stored signatures alone find every NUI hook of `TITLES`.
+    #[test]
+    fn nui_signatures_find_the_hooks_of_each_title() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for t in TITLES {
+            let path = root.join(t.default_path);
+            if !path.exists() {
+                continue;
+            }
+            let (xex, _) = load_xex_from_arg(&path).unwrap();
+            let mut found = find_nui_hooks(&xex, &analyze_binary(&xex));
+            let mut expected = t.nui_hooks.to_vec();
+            found.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(found, expected, "{}: {found:08X?}", t.name);
+        }
+    }
+
     /// Real games: Kinect Sports' NUI hooks are the very functions JD2015 hooks (`matchfn`).
     #[test]
     fn kinect_sports_nui_hooks_are_jd2015_s_library_functions() {
@@ -1712,5 +2294,15 @@ mod tests {
         // SAFETY: the current-process pseudo-handle is always valid.
         let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
         assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
+    fn find_models_dir_locates_pose_models() {
+        let dir = find_models_dir();
+        assert!(
+            dir.join("pose_detector.onnx").is_file(),
+            "models dir not found: {}",
+            dir.display()
+        );
     }
 }

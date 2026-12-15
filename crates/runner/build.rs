@@ -3,6 +3,13 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(xenrust_linked_game)");
     println!("cargo:rerun-if-env-changed=XENRUST_LINK_OBJ");
+    println!("cargo:rerun-if-changed=../../assets/logo.ico");
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        winresource::WindowsResource::new()
+            .set_icon("../../assets/logo.ico")
+            .compile()
+            .expect("embed the executable's icon");
+    }
 
     if let Ok(raw) = std::env::var("XENRUST_LINK_OBJ") {
         let trimmed = raw.trim();

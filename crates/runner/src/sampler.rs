@@ -98,7 +98,7 @@ fn report(
     let mut rows: Vec<_> = per_thread.into_iter().collect();
     rows.sort_by_key(|(_, v)| std::cmp::Reverse(share(v, 0)));
     let mut out = format!("CPU samples, seconds {}-{}:", w.0, w.1);
-    for (tid, v) in rows.into_iter().take(8) {
+    for (tid, v) in rows.into_iter().take(64) {
         let total = v.values().sum::<u64>().max(1);
         let pct = |n: u64| 100.0 * n as f64 / total as f64;
         let name = names.get(&tid).map_or("?", String::as_str);
