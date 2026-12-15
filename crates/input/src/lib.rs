@@ -4,7 +4,7 @@
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::XboxController::{
@@ -136,6 +136,15 @@ impl InputSystem {
         let buttons = self.get_state(idx)?.gamepad.buttons;
         Ok(next_keystroke(&mut self.keys_last[idx as usize], buttons)
             .map(|(vk, f)| (vk, f, idx as u8)))
+    }
+
+    /// Marks any currently held buttons on slot 0 as already seen so closing a host overlay
+    /// (such as the Kinect Guide or Tuner) does not leak a trailing `Enter`/`Esc`/`B` keydown
+    /// into the game behind it.
+    pub fn suppress_currently_held(&mut self) {
+        if let Ok(state) = self.poll(0) {
+            self.keys_last[0] = state.gamepad.buttons;
+        }
     }
 
     fn poll(&mut self, idx: u32) -> Result<ControllerState, u32> {
@@ -331,6 +340,17 @@ fn poll_keyboard_gamepad() -> GamepadState {
     if key_down(i32::from(VK_SPACE)) {
         b |= buttons::START;
     }
+    if key_down(i32::from(VK_BACK)) {
+        b |= buttons::BACK;
+    }
+    if key_down(0x58) {
+        // 'X'
+        b |= buttons::X;
+    }
+    if key_down(0x59) {
+        // 'Y' (e.g. "Press Y to launch the Kinect Tuner" on Kinect Sports title screen)
+        b |= buttons::Y;
+    }
     GamepadState {
         buttons: b,
         ..GamepadState::default()
@@ -358,6 +378,39 @@ pub fn game_key_down(vk: u16) -> bool {
 #[cfg(not(windows))]
 pub fn game_key_down(_vk: u16) -> bool {
     false
+}
+
+/// Polls the live XInput button bitmask of physical controller `idx` (`0..=3`), bypassing game-side
+/// UI suppression so host overlays (Kinect Guide/Tuner) remain navigable with a gamepad.
+#[cfg(windows)]
+pub fn poll_xinput_buttons(idx: u32) -> u16 {
+    if idx >= 4 {
+        return 0;
+    }
+    let mut state = XINPUT_STATE {
+        dwPacketNumber: 0,
+        Gamepad: XINPUT_GAMEPAD {
+            wButtons: 0,
+            bLeftTrigger: 0,
+            bRightTrigger: 0,
+            sThumbLX: 0,
+            sThumbLY: 0,
+            sThumbRX: 0,
+            sThumbRY: 0,
+        },
+    };
+    // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
+    let rc = unsafe { XInputGetState(idx, &mut state) };
+    if rc == ERROR_SUCCESS {
+        state.Gamepad.wButtons
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn poll_xinput_buttons(_idx: u32) -> u16 {
+    0
 }
 
 #[cfg(test)]

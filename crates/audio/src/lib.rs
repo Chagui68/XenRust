@@ -6,7 +6,8 @@ pub mod xma;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -90,6 +91,8 @@ pub struct AudioClient {
     pub callback_guest_addr: u32,
     pub callback_arg: u32,
     pub frames_submitted: u64,
+    /// Frames other clients queued that this one has not added its sound to yet.
+    behind: usize,
 }
 
 /// Shared stereo PCM ring buffer feeding the host audio output device.
@@ -97,6 +100,9 @@ pub struct AudioClient {
 pub struct AudioSystem {
     clients: Mutex<Vec<AudioClient>>,
     next_client_id: Mutex<u32>,
+    /// The client whose callback is running, and the sign that it ended.
+    calling: Mutex<Option<u32>>,
+    called: Condvar,
     pcm_stereo_queue: Arc<Mutex<VecDeque<f32>>>,
     xma_allocated: Mutex<[bool; MAX_XMA_CONTEXTS]>,
     driver_tic: Mutex<u32>,
@@ -123,6 +129,8 @@ impl AudioSystem {
         Self {
             clients: Mutex::new(Vec::new()),
             next_client_id: Mutex::new(1),
+            calling: Mutex::new(None),
+            called: Condvar::new(),
             pcm_stereo_queue: Arc::new(Mutex::new(VecDeque::with_capacity(48_000))),
             xma_allocated: Mutex::new([false; MAX_XMA_CONTEXTS]),
             driver_tic: Mutex::new(0),
@@ -172,28 +180,54 @@ impl AudioSystem {
             callback_guest_addr,
             callback_arg,
             frames_submitted: 0,
+            behind: 0,
         });
         id
     }
 
-    /// `(callback, r3 argument)` of each registered client, for the audio thread to call.
-    pub fn clients(&self) -> Vec<(u32, u32)> {
-        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients
+    /// Hands the callback and r3 argument of each registered client to `call`, for the audio
+    /// thread to run.
+    pub fn call_clients(&self, mut call: impl FnMut(u32, u32)) {
+        let ids: Vec<u32> = (self.clients.lock().unwrap_or_else(|e| e.into_inner()))
             .iter()
-            .map(|c| (c.callback_guest_addr, c.callback_arg))
-            .collect()
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            let mut calling = self.calling.lock().unwrap_or_else(|e| e.into_inner());
+            let client = (self.clients.lock().unwrap_or_else(|e| e.into_inner()))
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| (c.callback_guest_addr, c.callback_arg));
+            let Some((callback, arg)) = client else {
+                continue;
+            };
+            *calling = Some(id);
+            drop(calling);
+            call(callback, arg);
+            *self.calling.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.called.notify_all();
+        }
     }
 
-    /// Unregisters a client (`XAudioUnregisterRenderDriverClient`).
+    /// Unregisters a client (`XAudioUnregisterRenderDriverClient`). Its callback does not run
+    /// after this: the game frees what it uses. A callback that never ends is left after 1 s.
     pub fn unregister_client(&self, client_id: u32) -> bool {
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        let before = clients.len();
-        clients.retain(|c| c.id != client_id);
-        clients.len() != before
+        let found = {
+            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            let before = clients.len();
+            clients.retain(|c| c.id != client_id);
+            clients.len() != before
+        };
+        let calling = self.calling.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .called
+            .wait_timeout_while(calling, Duration::from_secs(1), |c| *c == Some(client_id));
+        found
     }
 
     /// Submits one 6-channel x 256-sample big-endian `f32` XAudio2 frame, downmixing 5.1 -> stereo.
+    /// Clients play at the same time: a frame is added to the one another client already queued
+    /// for the same tick (Kinect Sports has two clients, one of them mostly silent).
     pub fn submit_render_frame(&self, client_id: u32, frame_be_bytes: &[u8]) {
         if frame_be_bytes.len() < XAUDIO_FRAME_BYTES {
             return;
@@ -221,23 +255,50 @@ impl AudioSystem {
             let _ = q.pop_front();
             let _ = q.pop_front();
         }
+        const FRAME: usize = 2 * XAUDIO_FRAME_SAMPLES;
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let client = clients.iter().position(|c| c.id == client_id);
+        // Frames already played are gone: a client that stalled joins the oldest one still queued.
+        let behind = client.map_or(0, |i| clients[i].behind.min(q.len() / FRAME));
+        if behind == 0 {
+            let end = q.len() + FRAME;
+            q.resize(end, 0.0);
+            if let Some(r) = recording.as_mut() {
+                r.resize(r.len() + FRAME, 0);
+            }
+            for c in clients.iter_mut() {
+                c.behind += 1;
+            }
+        }
+        if let Some(i) = client {
+            clients[i].behind = behind.saturating_sub(1);
+            clients[i].frames_submitted += 1;
+        }
+        let back = behind.max(1) * FRAME;
+        let at = q.len() - back;
         for s in 0..XAUDIO_FRAME_SAMPLES {
             let fl = samples[s];
             let fr = samples[XAUDIO_FRAME_SAMPLES + s];
             let c = samples[2 * XAUDIO_FRAME_SAMPLES + s];
             let bl = samples[4 * XAUDIO_FRAME_SAMPLES + s];
             let br = samples[5 * XAUDIO_FRAME_SAMPLES + s];
-            let left = (fl + 0.707 * c + 0.5 * bl).clamp(-1.0, 1.0);
-            let right = (fr + 0.707 * c + 0.5 * br).clamp(-1.0, 1.0);
-            q.push_back(left);
-            q.push_back(right);
-            peak = peak.max(left.abs()).max(right.abs());
-            if let Some(r) = recording.as_mut() {
-                r.extend([(left * 32767.0) as i16, (right * 32767.0) as i16]);
+            let side = [fl + 0.707 * c + 0.5 * bl, fr + 0.707 * c + 0.5 * br];
+            for (i, v) in side.into_iter().enumerate() {
+                let out = &mut q[at + 2 * s + i];
+                *out = (*out + v).clamp(-1.0, 1.0);
+                peak = peak.max(out.abs());
+                // A recording started later than the queued frame has no room for it.
+                if let Some(r) = recording.as_mut()
+                    && let Some(at) = r.len().checked_sub(back)
+                {
+                    r[at + 2 * s + i] = (*out * 32767.0) as i16;
+                }
             }
         }
         let mut m = self.mix_meter.lock().unwrap_or_else(|e| e.into_inner());
-        m.0 += XAUDIO_FRAME_SAMPLES;
+        if behind == 0 {
+            m.0 += XAUDIO_FRAME_SAMPLES;
+        }
         m.1 = m.1.max(peak);
         if m.0 >= 48_000 {
             let second_peak = m.1;
@@ -245,10 +306,6 @@ impl AudioSystem {
             (m.0, m.1) = (m.0 - 48_000, 0.0);
         }
 
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cl) = clients.iter_mut().find(|c| c.id == client_id) {
-            cl.frames_submitted += 1;
-        }
         let mut tic = self.driver_tic.lock().unwrap_or_else(|e| e.into_inner());
         *tic = tic.wrapping_add(1);
     }
@@ -382,6 +439,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unregistering_a_client_waits_for_its_callback() {
+        let audio = AudioSystem::new();
+        let id = audio.register_client(1, 2);
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let (started, start) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                audio.call_clients(|_, _| {
+                    started.send(()).expect("test thread");
+                    std::thread::sleep(Duration::from_millis(50));
+                    ended.store(true, Ordering::Release);
+                });
+            });
+            start.recv().expect("callback");
+            assert!(audio.unregister_client(id));
+            assert!(ended.load(Ordering::Acquire), "still running");
+        });
+        audio.call_clients(|_, _| panic!("called after it was unregistered"));
+    }
+
+    #[test]
     fn xaudio_downmixes_be_frame_and_drains_stereo() {
         let audio = AudioSystem::new();
         let id = audio.register_client(0x8200_1000, 0x1000);
@@ -400,6 +478,44 @@ mod tests {
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] - 0.25).abs() < 1e-6);
         assert!(audio.unregister_client(id));
+    }
+
+    #[test]
+    fn two_clients_are_mixed_into_the_same_frames_not_queued_one_after_the_other() {
+        let audio = AudioSystem::new();
+        let a = audio.register_client(0x8200_1000, 0x1000);
+        let b = audio.register_client(0x8200_2000, 0x2000);
+        let frame = |v: f32| {
+            let mut f = vec![0u8; XAUDIO_FRAME_BYTES];
+            for s in f[..XAUDIO_FRAME_SAMPLES * 4].as_chunks_mut::<4>().0 {
+                *s = v.to_be_bytes();
+            }
+            f
+        };
+        audio.record_mix();
+        for _ in 0..2 {
+            audio.submit_render_frame(a, &frame(0.5));
+            audio.submit_render_frame(b, &frame(0.25));
+        }
+        let mut out = vec![9.0f32; 4 * XAUDIO_FRAME_SAMPLES + 2];
+        let n = audio.drain_stereo_pcm(&mut out);
+        assert_eq!(
+            n,
+            4 * XAUDIO_FRAME_SAMPLES,
+            "two ticks are two frames of sound"
+        );
+        assert!(out[..n].chunks(2).all(|f| f == [0.75, 0.0]));
+        assert_eq!(audio.take_mix_recording().len(), n);
+
+        // A client that stops does not hold the other back, and joins at the newest sound.
+        for _ in 0..500 {
+            audio.submit_render_frame(a, &frame(0.5));
+        }
+        audio.drain_stereo_pcm(&mut vec![0.0; 48_000]);
+        audio.submit_render_frame(a, &frame(0.5));
+        audio.submit_render_frame(b, &frame(0.25));
+        let n = audio.drain_stereo_pcm(&mut out);
+        assert_eq!((n, out[0]), (2 * XAUDIO_FRAME_SAMPLES, 0.75));
     }
 
     #[test]

@@ -171,11 +171,18 @@ impl XmaContextData {
         self.input_buffer_read_offset = BITS_PER_PACKET_HEADER;
     }
 
+    /// Whether the next packet is the loop's first again. Whole packets are decoded, so a loop
+    /// goes back after the packet that holds its end, which can be the buffer's last.
+    fn loop_ended(&self) -> bool {
+        self.loop_count != 0
+            && self.loop_end > self.loop_start
+            && self.input_buffer_read_offset >= self.loop_end
+    }
+
     /// Moves past one input packet and returns its address, `None` when a buffer ran out, and
     /// whether the read went back to the loop start first.
     fn next_packet(&mut self, mem: &GuestMemory) -> (Option<u32>, bool) {
-        let looped = self.loop_count != 0
-            && self.input_buffer_read_offset == self.loop_end.max(BITS_PER_PACKET_HEADER);
+        let looped = self.loop_ended();
         if looped {
             self.input_buffer_read_offset = self.loop_start.max(BITS_PER_PACKET_HEADER);
             if self.loop_count != 255 {
@@ -196,14 +203,40 @@ impl XmaContextData {
             self.swap_input_buffer();
             return (None, looped);
         }
-        let packet = mem.physical_to_virtual(ptr) + index * BYTES_PER_PACKET;
-        if index + 1 >= count {
+        self.input_buffer_read_offset = (index + 1) * BITS_PER_PACKET + BITS_PER_PACKET_HEADER;
+        if index + 1 >= count && !self.loop_ended() {
             self.swap_input_buffer();
-        } else {
-            self.input_buffer_read_offset = (index + 1) * BITS_PER_PACKET + BITS_PER_PACKET_HEADER;
         }
+        let packet = mem.physical_to_virtual(ptr) + index * BYTES_PER_PACKET;
         (Some(packet), looped)
     }
+}
+
+/// The 15 bits of `packet` from bit `at` on.
+fn bits15(packet: &[u8], at: u32) -> u32 {
+    (at..at + 15).fold(0, |v, i| {
+        v << 1 | u32::from(packet[i as usize / 8] >> (7 - i % 8) & 1)
+    })
+}
+
+/// Bits of `packet` that finish a frame of the packet before it.
+fn continued_bits(packet: &[u8]) -> u32 {
+    bits15(packet, 6)
+}
+
+/// How many frames of `packet` start after `bit` and end inside it.
+fn frames_after(packet: &[u8], bit: u32) -> usize {
+    let mut at = BITS_PER_PACKET_HEADER + continued_bits(packet);
+    let mut n = 0;
+    while at + 15 <= BITS_PER_PACKET {
+        let len = bits15(packet, at); // a frame starts with its length
+        if !(15..0x7FFF).contains(&len) || at + len > BITS_PER_PACKET {
+            break;
+        }
+        n += usize::from(at > bit);
+        at += len;
+    }
+    n
 }
 
 /// Fills a kicked context's output ring with its decoded frames, or with silence when there is
@@ -272,11 +305,20 @@ fn work(
         };
         let bytes = mem.read_bytes(packet, BYTES_PER_PACKET as usize);
         if let Some((_, _, d)) = &mut s.decoder {
-            if looped {
+            // A packet that starts with a whole frame needs none of the one before, and going on
+            // from the loop's last frame, like the hardware, leaves no seam.
+            if looped && continued_bits(&bytes) != 0 {
                 d.reset();
             }
             fresh.clear();
             d.decode(&bytes, &mut fresh);
+            // What follows the loop's last frame is not part of the loop.
+            // shortcut: to the frame, not the subframe `XMA_CONTEXT_DATA` also gives.
+            if c.loop_ended() {
+                let frame = BYTES_PER_OUTPUT_BLOCK * blocks_per_frame as usize;
+                let after = frames_after(&bytes, c.loop_end % BITS_PER_PACKET) * frame;
+                fresh.truncate(fresh.len().saturating_sub(after));
+            }
             decoded.fetch_add(fresh.len() as u64, Ordering::Relaxed);
             empty_packets += u32::from(fresh.is_empty());
             s.pcm.extend(&fresh);
@@ -580,9 +622,57 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_back_resets_the_decoder() {
+    fn a_loop_whose_end_is_inside_the_last_packet_goes_on() {
+        // Kinect Sports' crowd: loop 255, from packet 0 to 67.63 of 68. It died after one pass.
         let mem = GuestMemory::new().unwrap();
         let (ctx, _, _) = mono_context(&mem, 2, 4);
+        let mut c = XmaContextData::load(&mem, ctx);
+        (c.loop_count, c.loop_start, c.loop_end) = (255, 32, 2048 * 8 + 9000);
+        c.store(&mem, ctx);
+        let apu = Apu::with_decoder(counter);
+        for _ in 0..20 {
+            apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+            c = XmaContextData::load(&mem, ctx);
+            assert!(c.input_buffer_0_valid, "an endless loop keeps its buffer");
+            c.output_buffer_valid = true; // the game played the whole ring
+            c.store(&mem, ctx);
+        }
+        assert!(apu.decoded_bytes() >= 20 * 1024);
+
+        // Without the loop the same buffer ends.
+        c.loop_count = 0;
+        c.store(&mem, ctx);
+        apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+        assert!(!XmaContextData::load(&mem, ctx).input_buffer_0_valid);
+    }
+
+    #[test]
+    fn the_frames_after_a_loop_end_are_counted() {
+        let mut packet = vec![0u8; 2048];
+        let mut put = |at: u32, v: u32| {
+            for k in (0..15).filter(|k| v >> (14 - k) & 1 != 0) {
+                packet[((at + k) / 8) as usize] |= 0x80 >> ((at + k) % 8);
+            }
+        };
+        put(6, 100); // the first frame starts 100 bits after the header
+        put(132, 5000);
+        put(5132, 5000);
+        put(10132, 5000);
+        put(15132, 5000); // goes on in the next packet
+        assert_eq!(frames_after(&packet, 0), 3);
+        assert_eq!(
+            frames_after(&packet, 5132),
+            1,
+            "the loop's last frame is heard"
+        );
+        assert_eq!(frames_after(&packet, 16000), 0);
+    }
+
+    #[test]
+    fn a_loop_back_resets_the_decoder() {
+        let mem = GuestMemory::new().unwrap();
+        let (ctx, input, _) = mono_context(&mem, 2, 4);
+        mem.write_be_u32(input, 100 << 11); // packet 0 starts inside a frame of the one before
         let mut c = XmaContextData::load(&mem, ctx);
         (c.loop_count, c.loop_start, c.loop_end) = (1, 32, 2048 * 8 + 32);
         c.input_buffer_read_offset = c.loop_end;
