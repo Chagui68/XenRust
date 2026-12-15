@@ -107,9 +107,11 @@ pub fn extract_pe_image(
                 (XexKeyKind::Devkit, &XEX2_DEVKIT_KEY),
             ] {
                 let session_key = decrypt_session_key(master, &header.security_info.aes_key);
-                let img = expand_payload(payload, header, Some(&session_key))?;
-                if has_mz_header(&img) {
-                    return Ok((img, kind));
+                // A wrong key garbles LZX block sizes: that error means "try the next key".
+                match expand_payload(payload, header, Some(&session_key)) {
+                    Ok(img) if has_mz_header(&img) => return Ok((img, kind)),
+                    Err(e) if kind == XexKeyKind::Devkit => return Err(e),
+                    _ => {}
                 }
             }
             Err(XexError::DecryptionFailed)
@@ -213,6 +215,80 @@ fn expand_payload(
             }
             Ok(out)
         }
-        CompressionInfo::Normal { .. } => Err(XexError::UnsupportedCompression(2)),
+        CompressionInfo::Normal {
+            window_size,
+            first_block_size,
+            ..
+        } => {
+            let mut plain = payload.to_vec();
+            if let Some(dec) = &mut decryptor {
+                let aligned_len = payload.len() & !15;
+                dec.decrypt_into(&payload[..aligned_len], &mut plain[..aligned_len])?;
+            }
+            let chunks = normal_chunks(&plain, *first_block_size)?;
+            lzx_expand(&chunks, *window_size, page_image_size)
+        }
     }
+}
+
+/// Splits a decrypted "normal" (LZX) payload into its compressed chunks, as Xenia's
+/// `ReadImageCompressed` walks it: blocks of `[next block size: u32][SHA-1: 20 bytes]` then
+/// chunks of `[size: u16 BE][LZX data]` until a zero size; each chunk is one 32 KiB LZX frame.
+fn normal_chunks(plain: &[u8], first_block_size: u32) -> Result<Vec<&[u8]>, XexError> {
+    let oob = |offset: usize, len: usize| XexError::InvalidBounds {
+        context: "lzx block",
+        offset,
+        len,
+    };
+    let mut chunks = Vec::new();
+    let (mut block, mut size) = (0usize, first_block_size as usize);
+    while size != 0 {
+        let header = plain.get(block..block + 24).ok_or(oob(block, 24))?;
+        let next = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut p = block + 24;
+        loop {
+            let len = plain.get(p..p + 2).ok_or(oob(p, 2))?;
+            let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+            p += 2;
+            if len == 0 {
+                break;
+            }
+            chunks.push(plain.get(p..p + len).ok_or(oob(p, len))?);
+            p += len;
+        }
+        block += size;
+        size = next;
+    }
+    Ok(chunks)
+}
+
+/// Decompresses one continuous LZX stream of 32 KiB frames into an image of `image_size` bytes.
+fn lzx_expand(chunks: &[&[u8]], window_size: u32, image_size: usize) -> Result<Vec<u8>, XexError> {
+    use lzxd::{Lzxd, WindowSize};
+    let window = [
+        WindowSize::KB32,
+        WindowSize::KB64,
+        WindowSize::KB128,
+        WindowSize::KB256,
+        WindowSize::KB512,
+        WindowSize::MB1,
+        WindowSize::MB2,
+        WindowSize::MB4,
+        WindowSize::MB8,
+        WindowSize::MB16,
+        WindowSize::MB32,
+    ]
+    .into_iter()
+    .find(|w| *w as u32 == window_size)
+    .ok_or(XexError::UnsupportedCompression(2))?;
+    let mut lzx = Lzxd::new(window);
+    let mut out = Vec::with_capacity(image_size.max(chunks.len() * lzxd::MAX_CHUNK_SIZE));
+    for (chunk, data) in chunks.iter().enumerate() {
+        let frame = lzx
+            .decompress_next(data, lzxd::MAX_CHUNK_SIZE)
+            .map_err(|_| XexError::LzxFailed { chunk })?;
+        out.extend_from_slice(frame);
+    }
+    out.resize(image_size.max(out.len()), 0);
+    Ok(out)
 }

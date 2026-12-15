@@ -23,6 +23,8 @@ pub enum XexError {
     UnsupportedEncryption(u16),
     /// Compression type value is unknown or unsupported.
     UnsupportedCompression(u16),
+    /// An LZX ("normal" compression) chunk did not decompress.
+    LzxFailed { chunk: usize },
     /// Decrypted payload is not a multiple of the AES block size (16 bytes).
     UnalignedCiphertext { block_index: usize, len: usize },
     /// None of the known XEX2 master keys decrypted a valid PE (`MZ`) image.
@@ -68,6 +70,7 @@ impl fmt::Display for XexError {
             }
             Self::UnsupportedEncryption(v) => write!(f, "unsupported XEX2 encryption type: {v}"),
             Self::UnsupportedCompression(v) => write!(f, "unsupported XEX2 compression type: {v}"),
+            Self::LzxFailed { chunk } => write!(f, "LZX chunk {chunk} failed to decompress"),
             Self::UnalignedCiphertext { block_index, len } => {
                 write!(
                     f,

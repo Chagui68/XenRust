@@ -3,6 +3,8 @@
 //! Supports bare XISO, XGD1, XGD2, and XGD3 Redump images, streaming reads from any
 //! `Read + Seek` source without loading multi-gigabyte disc images into RAM.
 
+pub mod stfs;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
