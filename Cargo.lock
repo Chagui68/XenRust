@@ -4915,6 +4915,7 @@ name = "xenrust-xex"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "lzxc",
  "lzxd",
 ]
 

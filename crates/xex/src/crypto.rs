@@ -284,11 +284,33 @@ fn lzx_expand(chunks: &[&[u8]], window_size: u32, image_size: usize) -> Result<V
     let mut lzx = Lzxd::new(window);
     let mut out = Vec::with_capacity(image_size.max(chunks.len() * lzxd::MAX_CHUNK_SIZE));
     for (chunk, data) in chunks.iter().enumerate() {
+        // The stream's last frame holds only what is left of the image.
+        let want = match image_size.saturating_sub(out.len()) {
+            0 => lzxd::MAX_CHUNK_SIZE,
+            left => left.min(lzxd::MAX_CHUNK_SIZE),
+        };
         let frame = lzx
-            .decompress_next(data, lzxd::MAX_CHUNK_SIZE)
+            .decompress_next(data, want)
             .map_err(|_| XexError::LzxFailed { chunk })?;
         out.extend_from_slice(frame);
     }
     out.resize(image_size.max(out.len()), 0);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image of 4 KiB pages need not be whole 32 KiB frames: the stream's last frame is
+    /// shorter, and only the image size says by how much (Xenia decompresses to `image_size`).
+    #[test]
+    fn an_lzx_image_whose_last_frame_is_short_expands_whole() {
+        let data: Vec<u8> = (0..70_000u32)
+            .map(|i| (i * 7 % 251) as u8 ^ (i >> 9) as u8)
+            .collect();
+        let frames = lzxc::Encoder::new(lzxc::WindowSize::KB64).encode_stream(&data);
+        let chunks: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        assert_eq!(lzx_expand(&chunks, 0x1_0000, data.len()).unwrap(), data);
+    }
 }
