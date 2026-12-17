@@ -19,6 +19,7 @@
 )]
 mod sampler;
 
+mod game_probe;
 mod kinect_ui;
 mod launcher;
 
@@ -34,16 +35,16 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use xenrust_cpu::{CpuContext, StepOutcome, run_until, step_instruction, xenrust_exec_fallback};
 use xenrust_gpu::{SurfacePresenter, WgpuBackend};
 use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
-    KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame, RuntimeInterpreterHooks,
-    XenRuntime, init_thread_context, nui_hook, xenrust_call_hook, xenrust_call_import,
-    xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
-    xenrust_timebase,
+    AvatarProfile, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame,
+    RuntimeInterpreterHooks, XboxLanguage, XenRuntime, init_thread_context, nui_hook,
+    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
+    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
 };
 use xenrust_ppc::{BinaryAnalysis, analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
@@ -476,7 +477,7 @@ fn tune_step(
     (Some(moves + 1), msg)
 }
 
-fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
+fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u32) {
     if let Some(fake) = std::env::var_os("XENRUST_FAKE_PLAYER") {
         let hand = fake == "hand";
         let fake = fake.to_string_lossy().into_owned();
@@ -537,10 +538,10 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool) {
     let opened = if std::env::args().any(|a| a == "--kinect") {
         xenrust_kinect::Kinect::open_sensor(&models_dir).or_else(|e| {
             eprintln!("Kinect for Xbox 360 unavailable ({e}); using the webcam");
-            xenrust_kinect::Kinect::open(0, &models_dir)
+            xenrust_kinect::Kinect::open(camera_index, &models_dir)
         })
     } else {
-        xenrust_kinect::Kinect::open(0, &models_dir)
+        xenrust_kinect::Kinect::open(camera_index, &models_dir)
     };
     match opened {
         Ok(mut kinect) => {
@@ -1068,6 +1069,8 @@ struct WindowApp {
     last_overlay_draw: Instant,
     last_ui_mode: KinectUiMode,
     window_size: (u32, u32),
+    initial_size: (u32, u32),
+    fullscreen: bool,
     cursor_phys: (f32, f32),
 }
 
@@ -1110,9 +1113,13 @@ impl ApplicationHandler for WindowApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let (iw, ih) = self.initial_size;
+        let mut attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(1280u32, 720u32));
+            .with_inner_size(LogicalSize::new(iw.max(640), ih.max(360)));
+        if self.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         // The executable's own icon (`build.rs` embeds it as resource 1).
         #[cfg(windows)]
         let attrs = {
@@ -1598,22 +1605,55 @@ fn cmd_run(
     path: &Path,
     windowed: bool,
     enable_webcam: bool,
+    camera_index: u32,
     trace: bool,
     timeout_secs: u64,
     dump_dir: Option<PathBuf>,
     shader_dir: Option<PathBuf>,
     dlc_dir: Option<PathBuf>,
+    saves_dir: Option<PathBuf>,
+    language: Option<XboxLanguage>,
+    avatar_path: Option<PathBuf>,
+    initial_size: (u32, u32),
+    fullscreen: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, iso_path) = load_xex_from_arg(path)?;
 
     let mut rt = XenRuntime::new()?;
+    if let Some(lang) = language {
+        rt.set_language(lang);
+        println!(
+            "Xbox 360 system language: {} (id={}, country={})",
+            lang.code(),
+            lang.xam_id(),
+            lang.default_country()
+        );
+    }
+    if let Some(av_path) = avatar_path {
+        match AvatarProfile::load_file(&av_path) {
+            Ok(profile) => {
+                println!(
+                    "Loaded Xbox 360 Avatar '{}' ({:?}) from {}",
+                    profile.name,
+                    profile.format,
+                    av_path.display()
+                );
+                rt.set_avatar_profile(profile);
+            }
+            Err(e) => eprintln!("Avatar file ignored ({}): {e}", av_path.display()),
+        }
+    }
     if let Some(iso) = &iso_path {
         rt.vfs.mount_iso(iso)?;
         println!("Mounted ISO VFS: {}", iso.display());
     }
-    // Saved games live in `saves/` next to the executable (ADR-024).
-    let saves = std::env::current_exe()?.with_file_name("saves");
+    // Saved games live in `--saves <dir>` when provided, or `saves/` next to the executable (ADR-024).
+    let saves = saves_dir.unwrap_or_else(|| {
+        std::env::current_exe()
+            .unwrap_or_default()
+            .with_file_name("saves")
+    });
     println!("Saves: {}", saves.display());
     if let Some(dir) = dlc_dir {
         // Downloadable content: each STFS package is unpacked once into the saves, where the
@@ -1678,7 +1718,7 @@ fn cmd_run(
     #[cfg(windows)]
     install_fault_diagnostics(rt.memory.base_ptr());
     rt.enable_native_threads();
-    maybe_start_webcam(&rt, enable_webcam);
+    maybe_start_webcam(&rt, enable_webcam, camera_index);
     if std::env::var_os("XENRUST_PROFILE_FALLBACKS").is_some() {
         xenrust_cpu::FALLBACK_PROFILE.store(true, Ordering::Relaxed);
     }
@@ -1750,7 +1790,9 @@ fn cmd_run(
             overlay_rgba: Vec::new(),
             last_overlay_draw: Instant::now(),
             last_ui_mode: KinectUiMode::None,
-            window_size: (1280, 720),
+            window_size: initial_size,
+            initial_size,
+            fullscreen,
             cursor_phys: (0.0, 0.0),
         };
         event_loop.run_app(&mut app)?;
@@ -1862,7 +1904,7 @@ fn cmd_boot(
     }
 
     let rt = Arc::new(rt);
-    maybe_start_webcam(&rt, enable_webcam);
+    maybe_start_webcam(&rt, enable_webcam, 0);
 
     let (main_thread, mut ctx) = rt.load_xex(&xex)?;
     ctx.runtime = Arc::as_ptr(&rt).cast_mut().cast();
@@ -2003,7 +2045,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if (cfg!(xenrust_linked_game) && args.is_empty())
         || args.first().is_some_and(|a| a == "launcher")
     {
-        return launcher::run();
+        let section = args
+            .windows(2)
+            .find(|w| w[0] == "--section")
+            .map(|w| w[1].as_str());
+        if let Some(out) = args
+            .windows(2)
+            .find(|w| w[0] == "--render-screenshot")
+            .map(|w| PathBuf::from(&w[1]))
+        {
+            let width = args
+                .windows(2)
+                .find(|w| w[0] == "--width")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(1140);
+            let height = args
+                .windows(2)
+                .find(|w| w[0] == "--height")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(730);
+            let yaw = args
+                .windows(2)
+                .find(|w| w[0] == "--yaw")
+                .and_then(|w| w[1].parse::<f32>().ok())
+                .unwrap_or(22.0);
+            return launcher::render_offscreen_png(section, &out, width, height, yaw);
+        }
+        return launcher::run(section);
     }
     let default_cmd = if cfg!(xenrust_linked_game) {
         "run"
@@ -2018,6 +2086,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(default_game_path);
 
     match cmd {
+        "kinect-view" => {
+            let prefer_kinect = args.iter().any(|a| a == "--kinect");
+            let camera_index = args
+                .windows(2)
+                .find(|w| w[0] == "--camera" || w[0] == "--camera-index")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(0);
+            let models_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--models")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(find_models_dir);
+            launcher::kinect_preview::run(prefer_kinect, camera_index, models_dir)
+        }
         "analyze" => cmd_analyze(&path),
         "recompile" => {
             let fast = args.iter().any(|a| a == "--fast");
@@ -2077,15 +2159,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .windows(2)
                 .find(|w| w[0] == "--dlc")
                 .map(|w| PathBuf::from(&w[1]));
+            let saves_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--saves")
+                .map(|w| PathBuf::from(&w[1]));
+            let camera_index = args
+                .windows(2)
+                .find(|w| w[0] == "--camera-index")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(0);
+            let language = args
+                .windows(2)
+                .find(|w| w[0] == "--lang")
+                .and_then(|w| XboxLanguage::parse(&w[1]));
+            let avatar_path = args
+                .windows(2)
+                .find(|w| w[0] == "--avatar")
+                .map(|w| PathBuf::from(&w[1]));
+            let width = args
+                .windows(2)
+                .find(|w| w[0] == "--width")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(1280);
+            let height = args
+                .windows(2)
+                .find(|w| w[0] == "--height")
+                .and_then(|w| w[1].parse::<u32>().ok())
+                .unwrap_or(720);
+            let fullscreen = args.iter().any(|a| a == "--fullscreen");
             cmd_run(
                 &path,
                 windowed,
                 webcam,
+                camera_index,
                 trace,
                 timeout_secs,
                 dump_dir,
                 shader_dir,
                 dlc_dir,
+                saves_dir,
+                language,
+                avatar_path,
+                (width, height),
+                fullscreen,
             )
         }
         "boot" => {
