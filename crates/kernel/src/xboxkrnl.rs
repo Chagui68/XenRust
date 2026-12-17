@@ -1382,12 +1382,19 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x0010 => {
             // ExGetXConfigSetting(category, setting, buf, size, req_size_ptr)
-            if a2 != 0 && a3 >= 4 {
-                mem.write_be_u32(a2, 1); // English / NTSC default
+            if a2 != 0 && (a0, a1) == (3, 0x09) {
+                // XCONFIG_USER_LANGUAGE
+                if a3 >= 4 {
+                    mem.write_be_u32(a2, rt.language());
+                } else if a3 >= 1 {
+                    mem.write_u8(a2, rt.language() as u8);
+                }
             } else if a2 != 0 && (a0, a1, a3) == (3, 0x0E, 1) {
-                // XCONFIG_USER_COUNTRY: United States, as Xenia. Kinect Sports builds its
-                // culture ("en-US") from it; garbage gave an empty one and a crash.
-                mem.write_u8(a2, 103);
+                // XCONFIG_USER_COUNTRY: matches active Xbox language (e.g. 103 US, 88 ES, 35 FR).
+                // Kinect Sports builds its culture ("en-US", "es-ES", ...) from this byte.
+                mem.write_u8(a2, rt.country());
+            } else if a2 != 0 && a3 >= 4 {
+                mem.write_be_u32(a2, rt.language());
             }
             if a4 != 0 {
                 mem.write_be_u32(a4, a3.min(4));

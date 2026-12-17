@@ -13,8 +13,9 @@ use xenrust_kinect::frame::SkeletonFrame;
 use xenrust_ppc::{Opcode, decode};
 use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
-use crate::avatar::{self, Body};
+use crate::avatar::{self, AvatarProfile, Body};
 use crate::dispatcher::Dispatcher;
+use crate::locale::XboxLanguage;
 use crate::objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
     init_thread_context, setup_guest_thread,
@@ -230,11 +231,14 @@ pub struct XenRuntime {
     probes: Mutex<BTreeMap<u32, (u64, u64, u64)>>,
     title_id: AtomicU32,
     game_region: AtomicU32,
+    language: AtomicU32,
+    country: AtomicU8,
     main_module_handle: AtomicU32,
     execution_id_addr: AtomicU32,
     tls_info: Mutex<Option<TlsInfo>>,
     sections: Mutex<BTreeMap<String, (u32, u32)>>,
     avatar_bodies: Mutex<Vec<Body>>,
+    avatar_profile: Mutex<Option<AvatarProfile>>,
     xex_header_fields: Mutex<BTreeMap<u32, u32>>,
     static_func_table: OnceLock<Vec<FuncTableEntry>>,
     direct_func_table: OnceLock<DirectFuncTable>,
@@ -318,11 +322,26 @@ impl XenRuntime {
             probes: Mutex::new(BTreeMap::new()),
             title_id: AtomicU32::new(0),
             game_region: AtomicU32::new(0x00FF_FFFF),
+            language: AtomicU32::new(
+                std::env::var("XENRUST_LANGUAGE")
+                    .ok()
+                    .and_then(|s| XboxLanguage::parse(&s))
+                    .unwrap_or(XboxLanguage::English)
+                    .xam_id(),
+            ),
+            country: AtomicU8::new(
+                std::env::var("XENRUST_LANGUAGE")
+                    .ok()
+                    .and_then(|s| XboxLanguage::parse(&s))
+                    .unwrap_or(XboxLanguage::English)
+                    .default_country(),
+            ),
             main_module_handle: AtomicU32::new(0x8000_1000),
             execution_id_addr: AtomicU32::new(0),
             tls_info: Mutex::new(None),
             sections: Mutex::new(BTreeMap::new()),
             avatar_bodies: Mutex::new(Vec::new()),
+            avatar_profile: Mutex::new(None),
             xex_header_fields: Mutex::new(BTreeMap::new()),
             static_func_table: OnceLock::new(),
             direct_func_table: OnceLock::new(),
@@ -1285,6 +1304,36 @@ impl XenRuntime {
         self.game_region.load(Ordering::Relaxed)
     }
 
+    pub fn language(&self) -> u32 {
+        self.language.load(Ordering::Relaxed)
+    }
+
+    pub fn country(&self) -> u8 {
+        self.country.load(Ordering::Relaxed)
+    }
+
+    /// Sets the active Xbox 360 system language and matching country code before booting a game.
+    pub fn set_language(&self, lang: XboxLanguage) {
+        self.language.store(lang.xam_id(), Ordering::Relaxed);
+        self.country
+            .store(lang.default_country(), Ordering::Relaxed);
+    }
+
+    /// Installs a user-supplied Xbox 360 avatar profile for `XamAvatar*` calls.
+    pub fn set_avatar_profile(&self, profile: AvatarProfile) {
+        *self
+            .avatar_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(profile);
+    }
+
+    pub fn avatar_profile(&self) -> Option<AvatarProfile> {
+        self.avatar_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// A callable guest address for a xam export XenRust implements (`XexGetProcedureAddress`):
     /// a `blr` stub that `handle_indirect` routes to `handle_import`.
     pub fn xam_procedure(&self, ordinal: u16) -> Option<u32> {
@@ -1323,12 +1372,12 @@ impl XenRuntime {
     pub fn avatar_body(&self, dressed: u32) -> Option<Body> {
         let mut bodies = self.avatar_bodies.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(body) = bodies.iter().find(|b| b.dressed == dressed) {
-            return Some(*body);
+            return Some(body.clone());
         }
         let (start, len) = self.lookup_section(".data")?;
         let model = avatar::find_default_model(&self.memory, start, len)?;
         let body = Body::new(&self.memory, model, dressed)?;
-        bodies.push(body);
+        bodies.push(body.clone());
         Some(body)
     }
 

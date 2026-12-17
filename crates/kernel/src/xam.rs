@@ -337,33 +337,68 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // succeed.
             if a3 != 0 {
                 let body = rt.avatar_body(avatar::dressed_by_title(a1));
-                avatar::write_assets(mem, a3, a0, a1, body.as_ref());
+                let profile = rt.avatar_profile();
+                avatar::write_assets_with_profile(mem, a3, a0, a1, body.as_ref(), profile.as_ref());
             }
             match ctx.r[8] as u32 {
                 0 => 0,
                 ov => complete_overlapped(rt, ctx, ov, 0),
             }
         }
-        0x05E7 | 0x05EB => match a3 {
-            // XamAvatarLoadAnimation(asset_id, flags, out, overlapped) and
+        0x05E7 => match a3 {
+            // XamAvatarLoadAnimation(asset_id, flags, out, overlapped)
+            0 => 0,
+            ov => complete_overlapped(rt, ctx, ov, 0),
+        },
+        0x05EB => {
             // XamAvatarGetMetadataRandom(body_type, count, metadata, overlapped)
-            0 => 0,
-            ov => complete_overlapped(rt, ctx, ov, 0),
-        },
-        0x05EF => match a2 {
-            // XamAvatarGetMetadataSignedOutProfile(index, metadata, overlapped)
-            0 => 0,
-            ov => complete_overlapped(rt, ctx, ov, 0),
-        },
-        0x05DE => {
-            // XamAvatarGetManifestLocalUser(user, metadata, overlapped): the profile has no
-            // avatar (ERROR_FUNCTION_FAILED, extended E_FAIL).
-            match a2 {
-                0 => 0x8000_4005,
-                ov => complete_overlapped_ex(rt, ctx, ov, 0x65B, 0x8000_4005, 0),
+            let count = (a1 as usize).clamp(1, 16);
+            static RAND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            if a2 != 0 {
+                for i in 0..count {
+                    let seed = RAND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    avatar::write_random_metadata(
+                        mem,
+                        a2 + (i as u32) * avatar::METADATA_SIZE as u32,
+                        seed,
+                        a0,
+                    );
+                }
+            }
+            match a3 {
+                0 => 0,
+                ov => complete_overlapped(rt, ctx, ov, 0),
             }
         }
-        0x05F1 => 1, // XamAvatarManifestGetBodyType -> male
+        0x05EF => {
+            // XamAvatarGetMetadataSignedOutProfile(index, metadata, overlapped)
+            if a1 != 0 {
+                avatar::write_random_metadata(mem, a1, a0.wrapping_add(100), 0);
+            }
+            match a2 {
+                0 => 0,
+                ov => complete_overlapped(rt, ctx, ov, 0),
+            }
+        }
+        0x05DE => {
+            // XamAvatarGetManifestLocalUser(user, metadata, overlapped): returns the user's
+            // uploaded Xbox 360 avatar if configured, otherwise ERROR_FUNCTION_FAILED.
+            if let Some(profile) = rt.avatar_profile() {
+                profile.write_manifest(mem, a1);
+                match a2 {
+                    0 => 0,
+                    ov => complete_overlapped(rt, ctx, ov, 0),
+                }
+            } else {
+                match a2 {
+                    0 => 0x8000_4005,
+                    ov => complete_overlapped_ex(rt, ctx, ov, 0x65B, 0x8000_4005, 0),
+                }
+            }
+        }
+        0x05F1 => rt
+            .avatar_profile()
+            .map_or(1, |p| u64::from(p.body_type.as_u32())), // XamAvatarManifestGetBodyType
 
         // =========================================================================
         // Voice: no headset
@@ -730,8 +765,10 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x01CF => u64::from(rt.title_id()), // XamGetCurrentTitleId
         0x03CC => u64::from(rt.game_region()), // XGetGameRegion
-        0x03D2 | 0x03CD => 1,               // XamGetLanguage / XGetLanguage -> English (1)
-        0x05D7 => 1,                        // XamGetLocaleEx
+        0x03D2 | 0x03CD => u64::from(rt.language()), // XamGetLanguage / XGetLanguage
+        // XamGetLocaleEx gives an XC_LOCALE, not a language.
+        // shortcut: always the one it gave before, whatever the language; map them if a game minds.
+        0x05D7 => 1,
         0x0280 => {
             // XamGetExecutionId(out_ptr_ptr)
             if a0 != 0 {

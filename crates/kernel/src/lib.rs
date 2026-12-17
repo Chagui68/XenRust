@@ -4,6 +4,7 @@ pub mod avatar;
 pub mod content;
 pub mod dispatcher;
 pub mod ldi;
+pub mod locale;
 pub mod objects;
 pub mod runtime;
 pub mod vfs;
@@ -11,6 +12,11 @@ pub mod xam;
 pub mod xboxkrnl;
 pub mod xctd;
 
+pub use avatar::{
+    AvatarAppearance, AvatarBodyType, AvatarFileFormat, AvatarProfile, DETAIL_TEX_SIZE,
+    detail_uv_for_pos, render_detail_atlas_rgba, sample_detail_overlay,
+};
+pub use locale::XboxLanguage;
 pub use objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
     init_thread_context, setup_guest_thread, status,
