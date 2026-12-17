@@ -14,7 +14,7 @@ xenrust-iso = { path = "../iso" }
 xenrust-kinect = { path = "../kinect" }
 xenrust-ppc = { path = "../ppc" }
 xenrust-xex = { path = "../xex" }
-lzxd = "0.2.7"
+lzxd = { package = "xenrust-lzxd", path = "../lzxd" }
 
 [dev-dependencies]
 lzxc = "0.2.0"

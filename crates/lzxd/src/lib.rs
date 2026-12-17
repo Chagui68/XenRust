@@ -13,6 +13,14 @@
 //! [LZX DELTA Compression and Decompression]: https://docs.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-patch/cc78752a-b4af-4eee-88cb-01f4d8a4c2bf
 //! [UASDC]: https://ieeexplore.ieee.org/document/1055714
 //! [`Lzxd`]: struct.Lzxd.html
+// XenRust: upstream's code stays as published, so its diff is only the fixes marked "XenRust".
+#![allow(
+    clippy::needless_late_init,
+    clippy::needless_range_loop,
+    clippy::needless_return_with_question_mark,
+    clippy::unusual_byte_groupings,
+    clippy::precedence
+)]
 use std::{fmt, mem};
 
 pub(crate) use bitstream::Bitstream;
@@ -61,7 +69,7 @@ struct PostProcessState {
 /// ```no_run
 /// # fn get_compressed_chunk() -> Option<(Vec<u8>, usize)> { unimplemented!() }
 /// # fn write_data(a: &[u8]) { unimplemented!() }
-/// use ::lzxd::{Lzxd, WindowSize};
+/// use ::xenrust_lzxd::{Lzxd, WindowSize};
 ///
 /// let mut lzxd = Lzxd::new(WindowSize::KB64);
 ///
@@ -354,7 +362,7 @@ impl Lzxd {
             // Related: https://github.com/kyz/libmspack/blob/master/libmspack/mspack/lzxd.c#L469
             if self.current_block.remaining == 0
                 && matches!(self.current_block.kind, BlockKind::Uncompressed { .. })
-                && self.current_block.size % 2 != 0
+                && !self.current_block.size.is_multiple_of(2)
             {
                 bitstream.read_byte();
             }
@@ -471,7 +479,7 @@ mod tests {
         // Data from fuzzer crash
         let data = vec![
             0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
-            0x32, 0x32
+            0x32, 0x32,
         ];
 
         let mut lzxd = Lzxd::new(WindowSize::KB32);

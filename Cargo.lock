@@ -1899,10 +1899,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0cc6c8be21bf14a789c60724ba56dbe7ff2e5ac28a40135ccac3b309655b38e"
 
 [[package]]
-name = "lzxd"
-version = "0.2.7"
-
-[[package]]
 name = "mach2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4846,13 +4842,13 @@ name = "xenrust-kernel"
 version = "0.1.0"
 dependencies = [
  "lzxc",
- "lzxd",
  "xenrust-audio",
  "xenrust-cpu",
  "xenrust-gpu",
  "xenrust-input",
  "xenrust-iso",
  "xenrust-kinect",
+ "xenrust-lzxd",
  "xenrust-ppc",
  "xenrust-xex",
 ]
@@ -4866,6 +4862,10 @@ dependencies = [
  "ort",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "xenrust-lzxd"
+version = "0.2.7"
 
 [[package]]
 name = "xenrust-ppc"
@@ -4916,7 +4916,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "lzxc",
- "lzxd",
+ "xenrust-lzxd",
 ]
 
 [[package]]

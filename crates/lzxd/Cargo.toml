@@ -1,0 +1,13 @@
+[package]
+name = "xenrust-lzxd"
+version = "0.2.7"
+authors = ["Lonami Exo <totufals@hotmail.com>"]
+license = "MIT OR Apache-2.0"
+description = """
+Microsoft LZXD decompression: Lonami Exo's lzxd 0.2.7 (https://github.com/Lonami/lzxd) with
+two fixes for uncompressed blocks, marked "XenRust" in lib.rs.
+"""
+edition = "2021"
+publish = false
+
+[dependencies]

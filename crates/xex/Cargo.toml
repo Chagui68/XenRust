@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 aes = "0.8.4"
-lzxd = "0.2.7"
+lzxd = { package = "xenrust-lzxd", path = "../lzxd" }
 
 [dev-dependencies]
 lzxc = "0.2.0"

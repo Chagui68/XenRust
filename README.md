@@ -88,12 +88,13 @@ Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 | **Real Kinect 360 + BlazePose DirectML** | **30 fps** colour + measured depth, **5–13 ms** inference latency |
 | **Native x86-64 coverage** | **JD2015:** 56,558 funcs (**99.88%** Cranelift IR) · **Kinect Sports:** 55,570 funcs (**99.91%** Cranelift IR) |
 
-## Workspace architecture (11 crates)
+## Workspace architecture (12 crates)
 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/kinect` | Native Kinect 360 WinUSB driver (colour, depth, motor, LED) + webcam → `NUI_SKELETON_FRAME` with BlazePose DirectML, per-bone 3D silhouette & `is_person` validation, stillness damper, and `kinect-view` |
-| `crates/xex` | XEX2 reader, AES-128-CBC decryption, basic & LZX decompression (`vendor/lzxd`), PowerPC PE validation, and imports |
+| `crates/xex` | XEX2 reader, AES-128-CBC decryption, basic & LZX decompression (`crates/lzxd`), PowerPC PE validation, and imports |
+| `crates/lzxd` | LZXD decompressor for LZX XEX images and the kernel's LDI/XCTD streams: Lonami Exo's `lzxd` 0.2.7 (MIT/Apache-2.0) with two fixes for uncompressed blocks that end a frame or are followed by padding |
 | `crates/iso` | Streaming XDVDFS reader (XGD1/XGD2/XGD3/XISO) and Xbox 360 STFS (`LIVE`/`PIRS`/`CON `) DLC package reader |
 | `crates/ppc` | Full Xenon PowerPC decoder (integer, FPU, AltiVec, VMX128), `.pdata`/switch/jump-table analysis, and signature-based NUI hook matcher |
 | `crates/cpu` | C-ABI `CpuContext`, 4 GiB big-endian `VirtualAlloc` address space, lock-free `commit`/`physical_to_virtual`, physical memory quarantine, and reference interpreter |

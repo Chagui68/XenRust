@@ -11,9 +11,6 @@ members = [
     "crates/input",
     "crates/kernel",
     "crates/runner",
+    "crates/lzxd",
 ]
 resolver = "3"
-
-[patch.crates-io]
-# lzxd 0.2.7 with two fixes for uncompressed blocks (marked "XenRust" in its lib.rs).
-lzxd = { path = "vendor/lzxd" }
