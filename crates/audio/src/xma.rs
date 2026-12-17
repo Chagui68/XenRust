@@ -316,7 +316,11 @@ fn work(
             // shortcut: to the frame, not the subframe `XMA_CONTEXT_DATA` also gives.
             if c.loop_ended() {
                 let frame = BYTES_PER_OUTPUT_BLOCK * blocks_per_frame as usize;
-                let after = frames_after(&bytes, c.loop_end % BITS_PER_PACKET) * frame;
+                // The loop's end from this packet's start (the read offset is past its header):
+                // an end at the next packet's first frame leaves all of this one in the loop.
+                let end = c.loop_end + BITS_PER_PACKET + BITS_PER_PACKET_HEADER
+                    - c.input_buffer_read_offset;
+                let after = frames_after(&bytes, end) * frame;
                 fresh.truncate(fresh.len().saturating_sub(after));
             }
             decoded.fetch_add(fresh.len() as u64, Ordering::Relaxed);
@@ -666,6 +670,27 @@ mod tests {
             "the loop's last frame is heard"
         );
         assert_eq!(frames_after(&packet, 16000), 0);
+    }
+
+    #[test]
+    fn a_loop_that_ends_where_the_next_packet_starts_keeps_its_last_packet() {
+        // The loop's end is the first frame of packet 1: all of packet 0 is in the loop.
+        let mem = GuestMemory::new().unwrap();
+        let (ctx, input, _) = mono_context(&mem, 2, 8);
+        let mut packet = vec![0u8; 2048];
+        for at in [32u32, 5032, 10032] {
+            for k in (0..15).filter(|k| 5000u32 >> (14 - k) & 1 != 0) {
+                packet[((at + k) / 8) as usize] |= 0x80 >> ((at + k) % 8);
+            }
+        }
+        mem.write_bytes(input, &packet).unwrap();
+        let mut c = XmaContextData::load(&mem, ctx);
+        (c.loop_count, c.loop_start, c.loop_end) = (1, 32, 2048 * 8 + 32);
+        c.store(&mem, ctx);
+        let apu = Apu::with_decoder(counter);
+        apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+        // Packet 0, packet 0 again after the loop, then packet 1: none of them cut.
+        assert_eq!(apu.decoded_bytes(), 3 * 640);
     }
 
     #[test]
