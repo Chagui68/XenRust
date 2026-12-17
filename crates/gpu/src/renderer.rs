@@ -7,6 +7,194 @@ use wgpu::{
 
 use crate::shader::TranslatedShader;
 
+/// GPU API backend preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuBackendKind {
+    #[default]
+    Auto,
+    Dx12,
+    Vulkan,
+    Other,
+}
+
+impl GpuBackendKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dx12 => "dx12",
+            Self::Vulkan => "vulkan",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(spec: &str) -> Self {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "dx12" | "d3d12" | "directx12" => Self::Dx12,
+            "vulkan" | "vk" => Self::Vulkan,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn to_wgpu_backends(self) -> wgpu::Backends {
+        match self {
+            Self::Dx12 => wgpu::Backends::DX12,
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Auto | Self::Other => wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+        }
+    }
+
+    fn from_wgpu(b: wgpu::Backend) -> Self {
+        match b {
+            wgpu::Backend::Dx12 => Self::Dx12,
+            wgpu::Backend::Vulkan => Self::Vulkan,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Physical GPU class reported by `wgpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuDeviceKind {
+    Discrete,
+    Integrated,
+    Virtual,
+    Cpu,
+    Other,
+}
+
+impl GpuDeviceKind {
+    fn from_wgpu(d: wgpu::DeviceType) -> Self {
+        match d {
+            wgpu::DeviceType::DiscreteGpu => Self::Discrete,
+            wgpu::DeviceType::IntegratedGpu => Self::Integrated,
+            wgpu::DeviceType::VirtualGpu => Self::Virtual,
+            wgpu::DeviceType::Cpu => Self::Cpu,
+            wgpu::DeviceType::Other => Self::Other,
+        }
+    }
+}
+
+/// One GPU adapter exposed by the system via `wgpu`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub backend: GpuBackendKind,
+    pub device_type: GpuDeviceKind,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver: String,
+    pub supports_float32_filterable: bool,
+    pub supports_clamp_to_border: bool,
+}
+
+/// Enumerates real DX12 and Vulkan GPUs visible to `wgpu`, deduplicated per `(name, backend)`
+/// and sorted with discrete GPUs first.
+pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
+    let desc = InstanceDescriptor {
+        backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+        ..InstanceDescriptor::new_without_display_handle()
+    };
+    let instance = Instance::new(desc);
+    let adapters = pollster::block_on(
+        instance.enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN),
+    );
+    let mut out: Vec<GpuAdapterInfo> = Vec::new();
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let backend = GpuBackendKind::from_wgpu(info.backend);
+        if out
+            .iter()
+            .any(|a| a.name == info.name && a.backend == backend)
+        {
+            continue;
+        }
+        let feats = adapter.features();
+        out.push(GpuAdapterInfo {
+            name: info.name,
+            backend,
+            device_type: GpuDeviceKind::from_wgpu(info.device_type),
+            vendor_id: info.vendor,
+            device_id: info.device,
+            driver: info.driver_info,
+            supports_float32_filterable: feats.contains(wgpu::Features::FLOAT32_FILTERABLE),
+            supports_clamp_to_border: feats.contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER),
+        });
+    }
+    out.sort_by_key(|a| {
+        let rank = match a.device_type {
+            GpuDeviceKind::Discrete => 0,
+            GpuDeviceKind::Integrated => 1,
+            GpuDeviceKind::Virtual => 2,
+            GpuDeviceKind::Other => 3,
+            GpuDeviceKind::Cpu => 4,
+        };
+        let api_rank = match a.backend {
+            GpuBackendKind::Dx12 => 0,
+            GpuBackendKind::Vulkan => 1,
+            _ => 2,
+        };
+        (rank, api_rank, a.name.clone())
+    });
+    out
+}
+
+fn configured_backends() -> wgpu::Backends {
+    std::env::var("XENRUST_GPU_BACKEND")
+        .map(|s| GpuBackendKind::parse(&s).to_wgpu_backends())
+        .unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
+}
+
+fn select_adapter(
+    instance: &Instance,
+    backends: wgpu::Backends,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, GpuError> {
+    let pref_spec = std::env::var("XENRUST_GPU").unwrap_or_default();
+    let pref = pref_spec.trim();
+    if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
+        let all = pollster::block_on(instance.enumerate_adapters(backends));
+        let matches_surface =
+            |a: &wgpu::Adapter| compatible_surface.is_none_or(|s| a.is_surface_supported(s));
+        let want_discrete =
+            pref.eq_ignore_ascii_case("discrete") || pref.eq_ignore_ascii_case("dgpu");
+        let want_integrated =
+            pref.eq_ignore_ascii_case("integrated") || pref.eq_ignore_ascii_case("igpu");
+        if want_discrete {
+            if let Some(a) = all.into_iter().find(|a| {
+                a.get_info().device_type == wgpu::DeviceType::DiscreteGpu && matches_surface(a)
+            }) {
+                return Ok(a);
+            }
+        } else if want_integrated {
+            if let Some(a) = all.into_iter().find(|a| {
+                a.get_info().device_type == wgpu::DeviceType::IntegratedGpu && matches_surface(a)
+            }) {
+                return Ok(a);
+            }
+        } else {
+            let needle = pref.to_ascii_lowercase();
+            if let Some(a) = all.into_iter().find(|a| {
+                a.get_info().name.to_ascii_lowercase().contains(&needle) && matches_surface(a)
+            }) {
+                return Ok(a);
+            }
+        }
+    }
+    let power_preference =
+        if pref.eq_ignore_ascii_case("integrated") || pref.eq_ignore_ascii_case("igpu") {
+            PowerPreference::LowPower
+        } else {
+            PowerPreference::HighPerformance
+        };
+    pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+        power_preference,
+        force_fallback_adapter: false,
+        compatible_surface,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|_| GpuError::NoAdapter)
+}
+
 #[derive(Debug)]
 pub enum GpuError {
     NoAdapter,
@@ -57,16 +245,15 @@ impl WgpuBackend {
         // inside Windows driver initialization.
         static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
-            power_preference: PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| GpuError::NoAdapter)?;
+        let backends = configured_backends();
+        let instance = Instance::new(InstanceDescriptor {
+            backends,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = select_adapter(&instance, backends, None)?;
 
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
@@ -242,20 +429,19 @@ impl SurfacePresenter {
         width: u32,
         height: u32,
     ) -> Result<Self, GpuError> {
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let backends = configured_backends();
+        let instance = Instance::new(InstanceDescriptor {
+            backends,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
         let surface = instance
             .create_surface(target)
             .map_err(|e| GpuError::Surface(e.to_string()))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
-            power_preference: PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| GpuError::NoAdapter)?;
+        let adapter = select_adapter(&instance, backends, Some(&surface))?;
 
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
@@ -279,17 +465,37 @@ impl SurfacePresenter {
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         // `VdSwap` (`SwapPacer`, ADR-020) already paces frames to the Xbox 360's 60 Hz vblank.
-        // Prefer low-latency non-blocking presentation (`Mailbox` / `FifoRelaxed` / `Immediate`)
-        // over `Fifo` so the window thread never double-VSyncs or queues stale frames.
-        let present_mode = [
-            wgpu::PresentMode::Mailbox,
-            wgpu::PresentMode::FifoRelaxed,
-            wgpu::PresentMode::Immediate,
-            wgpu::PresentMode::Fifo,
-        ]
-        .into_iter()
-        .find(|m| caps.present_modes.contains(m))
-        .unwrap_or(wgpu::PresentMode::Fifo);
+        // Honor `XENRUST_PRESENT_MODE` when set; otherwise prefer low-latency non-blocking
+        // presentation (`Mailbox` / `FifoRelaxed` / `Immediate`) over `Fifo`.
+        let desired_order = match std::env::var("XENRUST_PRESENT_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fifo" | "vsync" => [
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::FifoRelaxed,
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Immediate,
+            ],
+            "immediate" | "off" => [
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::FifoRelaxed,
+                wgpu::PresentMode::Fifo,
+            ],
+            _ => [
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::FifoRelaxed,
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Fifo,
+            ],
+        };
+        let present_mode = desired_order
+            .into_iter()
+            .find(|m| caps.present_modes.contains(m))
+            .unwrap_or(wgpu::PresentMode::Fifo);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -363,10 +569,19 @@ impl SurfacePresenter {
             cache: None,
         });
 
+        let filter = match std::env::var("XENRUST_SCALING")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "nearest" | "sharp" => wgpu::FilterMode::Nearest,
+            _ => wgpu::FilterMode::Linear,
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("xenrust_present_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: filter,
+            min_filter: filter,
             ..Default::default()
         });
 

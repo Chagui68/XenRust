@@ -16,7 +16,10 @@ pub use pm4::{
     CommandProcessor, GpuCommand, REGISTER_FILE_SIZE, SWAP_SIGNATURE, ShaderStage,
     make_packet_type0, make_packet_type2, make_packet_type3, pm4_op, reg,
 };
-pub use renderer::{GpuError, PRESENT_WGSL, SurfacePresenter, WgpuBackend};
+pub use renderer::{
+    GpuAdapterInfo, GpuBackendKind, GpuDeviceKind, GpuError, PRESENT_WGSL, SurfacePresenter,
+    WgpuBackend, enumerate_adapters,
+};
 pub use shader::{
     AluInstruction, CfInstruction, FetchInstruction, TranslatedShader, decode_alu, decode_cf,
     decode_fetch, translate_xenos_to_wgsl,
