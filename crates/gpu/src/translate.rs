@@ -42,6 +42,10 @@ pub struct Translated {
     /// Textures the shader samples, sorted by fetch constant.
     pub textures: Vec<TextureUse>,
     pub writes_depth: bool,
+    /// True if this vertex shader performs Xenos `MEMEXPORT` (`eA`/`eM0..eM4`).
+    pub has_memexport: bool,
+    /// Compute-shader WGSL capturing every `MEMEXPORT` write `(eA, eM#, slot, mask)`.
+    pub memexport_wgsl: Option<String>,
 }
 
 pub fn translate(stage: ShaderStage, dwords: &[u32]) -> Translated {
@@ -50,6 +54,9 @@ pub fn translate(stage: ShaderStage, dwords: &[u32]) -> Translated {
 
 /// Like [`translate`], the 3D fetches of the fetch constants in `flat` reading 2D textures.
 pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translated {
+    let cfs = parse_cf(dwords);
+    let has_memexport = stage == ShaderStage::Vertex
+        && cfs.iter().any(|cf| matches!(cf, Cf::Alloc { kind: 3, .. }));
     let mut g = Gen {
         stage,
         dwords,
@@ -60,9 +67,10 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
         r0x_is_vid: stage == ShaderStage::Vertex,
         textures: BTreeSet::new(),
         writes_depth: false,
+        has_memexport,
         prev_vfetch: VertexFetch::default(),
     };
-    for (i, cf) in parse_cf(dwords).iter().enumerate() {
+    for (i, cf) in cfs.iter().enumerate() {
         g.cf(i as u32, *cf);
     }
     g.finish()
@@ -103,6 +111,7 @@ struct Gen<'a> {
     r0x_is_vid: bool,
     textures: BTreeSet<TextureUse>,
     writes_depth: bool,
+    has_memexport: bool,
     prev_vfetch: VertexFetch,
 }
 
@@ -226,6 +235,10 @@ impl Gen<'_> {
                 self.r0x_is_vid = false;
                 let c = Self::cond(cond).unwrap_or_else(|| "true".into());
                 self.line(&format!("pc = select({next}u, {address}u, {c});"));
+            }
+            Cf::Alloc { kind: 3, .. } if self.has_memexport => {
+                self.line("me_flush(vid);");
+                self.line(&format!("pc = {next}u;"));
             }
             Cf::Nop | Cf::Alloc { .. } | Cf::MarkVsFetchDone => {
                 self.line(&format!("pc = {next}u;"));
@@ -696,6 +709,41 @@ impl Gen<'_> {
     }
 
     fn export(&mut self, alu: &Alu) {
+        let vmask = alu.vector_mask & !alu.scalar_mask;
+        let smask = alu.scalar_mask & !alu.vector_mask;
+        let one = alu.vector_mask & alu.scalar_mask;
+        let zero = if alu.scalar_dest_rel {
+            0b1111 & !(alu.vector_mask | alu.scalar_mask)
+        } else {
+            0
+        };
+        let total_mask = vmask | smask | one | zero;
+        if self.stage == ShaderStage::Vertex && (32..=37).contains(&alu.vector_dest) {
+            self.has_memexport = true;
+            if alu.vector_dest == 32 {
+                self.line("if me_ea_ok && (me_mask[0] | me_mask[1] | me_mask[2] | me_mask[3] | me_mask[4]) != 0u { me_flush(vid); }");
+                self.masked_store("me_ea", "v", vmask);
+                self.masked_store("me_ea", "vec4<f32>(s)", smask);
+                self.masked_store("me_ea", "vec4<f32>(1.0)", one);
+                self.masked_store("me_ea", "vec4<f32>(0.0)", zero);
+                if total_mask != 0 {
+                    self.line("me_ea_ok = true;");
+                }
+            } else {
+                let slot = alu.vector_dest - 33;
+                let dst = format!("me_data[{slot}]");
+                self.masked_store(&dst, "v", vmask);
+                self.masked_store(&dst, "vec4<f32>(s)", smask);
+                self.masked_store(&dst, "vec4<f32>(1.0)", one);
+                self.masked_store(&dst, "vec4<f32>(0.0)", zero);
+                if total_mask != 0 {
+                    self.line(&format!(
+                        "me_mask[{slot}] = me_mask[{slot}] | {total_mask}u;"
+                    ));
+                }
+            }
+            return;
+        }
         let dst = match (self.stage, alu.vector_dest) {
             (ShaderStage::Vertex, n @ 0..=15) => format!("oi[{n}]"),
             (ShaderStage::Vertex, 62) => "opos".into(),
@@ -706,14 +754,6 @@ impl Gen<'_> {
                 "odepth".into()
             }
             _ => "oscratch".into(),
-        };
-        let vmask = alu.vector_mask & !alu.scalar_mask;
-        let smask = alu.scalar_mask & !alu.vector_mask;
-        let one = alu.vector_mask & alu.scalar_mask;
-        let zero = if alu.scalar_dest_rel {
-            0b1111 & !(alu.vector_mask | alu.scalar_mask)
-        } else {
-            0
         };
         self.masked_store(&dst, "v", vmask);
         self.masked_store(&dst, "vec4<f32>(s)", smask);
@@ -729,6 +769,7 @@ impl Gen<'_> {
             w.push_str("@group(0) @binding(2) var<storage, read> vdata: array<u32>;\n");
             w.push_str(VERTEX_DECODE);
         }
+        let mut tex_decls = String::new();
         for t in &self.textures {
             let ty = match t.dimension {
                 2 => "texture_3d<f32>",
@@ -736,8 +777,20 @@ impl Gen<'_> {
                 _ => "texture_2d<f32>",
             };
             let k = t.fetch_const;
-            let _ = writeln!(w, "@group(0) @binding({}) var t{k}: {ty};", 16 + 2 * k);
-            let _ = writeln!(w, "@group(0) @binding({}) var s{k}: sampler;", 17 + 2 * k);
+            let _ = writeln!(
+                tex_decls,
+                "@group(0) @binding({}) var t{k}: {ty};",
+                16 + 2 * k
+            );
+            let _ = writeln!(
+                tex_decls,
+                "@group(0) @binding({}) var s{k}: sampler;",
+                17 + 2 * k
+            );
+        }
+        w.push_str(&tex_decls);
+        if self.has_memexport {
+            w.push_str(MEMEXPORT_VS_STUB);
         }
         w.push_str(INTERFACE);
         if pixel {
@@ -766,23 +819,52 @@ impl Gen<'_> {
             w.push_str(
                 "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n  var osize = vec4<f32>(-1.0);\n",
             );
+            if self.has_memexport {
+                w.push_str("  me_ea_ok = false;\n  me_mask = array<u32, 5>(0u, 0u, 0u, 0u, 0u);\n");
+            }
         }
         w.push_str("  loop {\n    if pc >= ");
         let _ = writeln!(w, "{END}u {{ break; }}\n    switch pc {{");
         w.push_str(&self.body);
         let _ = writeln!(w, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
         if pixel {
-            w.push_str("  if !alpha_pass(oc[0].w) { discard; }\n");
+            w.push_str("  if !alpha_pass(oc[0].w, input.pos.xy) { discard; }\n");
             w.push_str("  var out: PsOut;\n  out.c0 = oc[0];\n  out.c1 = oc[1];\n  out.c2 = oc[2];\n  out.c3 = oc[3];\n");
             if self.writes_depth {
                 w.push_str("  out.depth = odepth.x;\n");
             }
         } else {
+            if self.has_memexport {
+                w.push_str("  me_flush(vid);\n");
+            }
             w.push_str("  return VsRaw(opos, oi, osize.x);\n}\n");
         }
         if pixel {
             w.push_str("  return out;\n}\n");
         }
+        let memexport_wgsl = self.has_memexport.then(|| {
+            let mut c = String::new();
+            c.push_str(PRELUDE);
+            c.push_str("@group(0) @binding(2) var<storage, read> vdata: array<u32>;\n");
+            c.push_str(VERTEX_DECODE);
+            c.push_str("@group(0) @binding(3) var<storage, read> vlist: array<u32>;\n");
+            c.push_str(&tex_decls);
+            c.push_str(MEMEXPORT_CS_DECLS);
+            c.push_str("fn xvs_memexport(vid: u32) {\n");
+            c.push_str(LOCALS);
+            c.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
+            c.push_str(
+                "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n  var osize = vec4<f32>(-1.0);\n",
+            );
+            c.push_str("  me_ea_ok = false;\n  me_mask = array<u32, 5>(0u, 0u, 0u, 0u, 0u);\n");
+            c.push_str("  loop {\n    if pc >= ");
+            let _ = writeln!(c, "{END}u {{ break; }}\n    switch pc {{");
+            c.push_str(&self.body);
+            let _ = writeln!(c, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
+            c.push_str("  me_flush(vid);\n  _ = opos;\n  _ = osize;\n  _ = oi[0];\n}\n\n");
+            c.push_str(MEMEXPORT_CS_ENTRY);
+            c
+        });
         Translated {
             stage: self.stage,
             wgsl: w,
@@ -790,6 +872,8 @@ impl Gen<'_> {
             vertex_fetch_slices: self.vfetch_slices.into_values().flatten().collect(),
             textures: self.textures.into_iter().collect(),
             writes_depth: self.writes_depth,
+            has_memexport: self.has_memexport,
+            memexport_wgsl,
         }
     }
 }
@@ -907,8 +991,8 @@ struct Draw {
   vbase: array<vec4<u32>, 24>,
   ndc_scale: vec4<f32>,
   ndc_offset: vec4<f32>,
-  // x: alpha test function (Xenos CompareFunction), y: reference as f32 bits,
-  // z: PA_CL_VTE_CNTL bits 8-10.
+  // x: alpha test function (Xenos CompareFunction), 0x100 alpha to mask with its four dither
+  // offsets in bits 16-23, y: reference as f32 bits, z: PA_CL_VTE_CNTL bits 8-10.
   alpha: vec4<u32>,
   // Points and lines. xy: clip space per guest pixel, zw: size in pixels (lines: z) where the
   // vertex shader gives none.
@@ -953,9 +1037,17 @@ fn cube_dir(c: vec3<f32>) -> vec3<f32> {
     default: { return vec3<f32>(-s, -t, -1.0); }
   }
 }
-fn alpha_pass(a: f32) -> bool {
+fn alpha_pass(a: f32, pos: vec2<f32>) -> bool {
+  // Alpha to mask on a one-sample target, as Xenia: the quad's x picks the high bit of the
+  // offset's index and y the low one; the pixel is covered where alpha >= 1 - offset / 4
+  // (NaN is not).
+  if (draw.alpha.x & 0x100u) != 0u {
+    let q = vec2<u32>(floor(pos * draw.pixel.xy)) & vec2<u32>(1u);
+    let offset = (draw.alpha.x >> (16u + 2u * (q.x * 2u + q.y))) & 3u;
+    if !(a >= 1.0 - f32(offset) / 4.0) { return false; }
+  }
   let r = bitcast<f32>(draw.alpha.y);
-  switch draw.alpha.x {
+  switch draw.alpha.x & 7u {
     case 0u: { return false; }
     case 1u: { return a < r; }
     case 2u: { return a == r; }
@@ -1087,6 +1179,63 @@ fn main(@builtin(vertex_index) n: u32) -> VsOut {
   return out;
 }
 
+";
+
+const MEMEXPORT_VS_STUB: &str = r"
+var<private> me_ea: vec4<f32> = vec4<f32>(0.0);
+var<private> me_ea_ok: bool = false;
+var<private> me_data: array<vec4<f32>, 5>;
+var<private> me_mask: array<u32, 5>;
+fn me_flush(vid: u32) {
+  _ = vid;
+  me_ea_ok = false;
+  me_mask = array<u32, 5>(0u, 0u, 0u, 0u, 0u);
+}
+";
+
+const MEMEXPORT_CS_DECLS: &str = r"
+struct MemExpRec {
+  ea: vec4<u32>,
+  data: vec4<f32>,
+  info: vec4<u32>,
+}
+struct MemExpOut {
+  count: atomic<u32>,
+  cap: u32,
+  _p0: u32,
+  _p1: u32,
+  recs: array<MemExpRec>,
+}
+@group(0) @binding(4) var<storage, read_write> memexp_out: MemExpOut;
+
+var<private> me_ea: vec4<f32> = vec4<f32>(0.0);
+var<private> me_ea_ok: bool = false;
+var<private> me_data: array<vec4<f32>, 5>;
+var<private> me_mask: array<u32, 5>;
+
+fn me_flush(vid: u32) {
+  if me_ea_ok {
+    let ea = bitcast<vec4<u32>>(me_ea);
+    for (var s: u32 = 0u; s < 5u; s = s + 1u) {
+      let m = me_mask[s];
+      if m != 0u {
+        let idx = atomicAdd(&memexp_out.count, 1u);
+        if idx < memexp_out.cap {
+          memexp_out.recs[idx] = MemExpRec(ea, me_data[s], vec4<u32>(s, m, vid, 1u));
+        }
+        me_mask[s] = 0u;
+      }
+    }
+  }
+  me_ea_ok = false;
+}
+";
+
+const MEMEXPORT_CS_ENTRY: &str = r"@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if gid.x >= draw.alpha.w { return; }
+  xvs_memexport(vlist[gid.x]);
+}
 ";
 
 const LOCALS: &str = "  var r: array<vec4<f32>, 64>;
@@ -1414,9 +1563,16 @@ mod tests {
     #[ignore]
     fn dump_corpus_wgsl() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generated");
-        let out = root.join("shaders_wgsl");
+        // `SHADERS=dir` reads another dump, such as one taken from a pipeline file, into `dir_wgsl`.
+        let (dir, out) = match std::env::var("SHADERS") {
+            Ok(d) => (d.clone().into(), format!("{d}_wgsl").into()),
+            Err(_) => (root.join("shaders"), root.join("shaders_wgsl")),
+        };
         std::fs::create_dir_all(&out).unwrap();
-        for e in std::fs::read_dir(root.join("shaders")).unwrap().flatten() {
+        for e in std::fs::read_dir::<&std::path::Path>(&dir)
+            .unwrap()
+            .flatten()
+        {
             let name = e.file_name().to_string_lossy().into_owned();
             let stage = if name.starts_with("vs") {
                 ShaderStage::Vertex
@@ -1475,5 +1631,63 @@ mod tests {
             n += 1;
         }
         eprintln!("{n} corpus shaders translated");
+    }
+
+    #[test]
+    fn memexport_shaders_translate_and_validate_compute_wgsl() {
+        // Synthetic MEMEXPORT VS: ALLOC kind=3 -> eA(32), eM0(33), eM3(36).
+        let cf0_lo = 2u32;
+        let cf0_hi = (12u32 << 12) | (3u32 << 9);
+        let cf1_lo = 1u32 | (3u32 << 12);
+        let cf1_hi = 2u32 << 12;
+        let mut dw = vec![
+            cf0_lo,
+            cf0_hi | (cf1_lo << 16),
+            (cf1_lo >> 16) | (cf1_hi << 16),
+        ];
+        dw.extend_from_slice(&mov(32, 0, true));
+        dw.extend_from_slice(&mov(33, 1, true));
+        dw.extend_from_slice(&mov(36, 2, true));
+        let t = translate(ShaderStage::Vertex, &dw);
+        assert!(t.has_memexport);
+        validate(&t);
+        let cs = t.memexport_wgsl.as_deref().expect("compute wgsl");
+        let module = naga::front::wgsl::parse_str(cs)
+            .unwrap_or_else(|e| panic!("{}\n{cs}", e.emit_to_string(cs)));
+        assert_eq!(module.entry_points.len(), 1);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}\n{cs}"));
+
+        // Also validate real Kinect Sports MEMEXPORT shaders when the local corpus is present.
+        let ks_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../generated/ks/shaders_bw");
+        for name in ["vs_b143666d8e692ea0.bin", "vs_4033d2baed4643c5.bin"] {
+            let path = ks_dir.join(name);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let kt = translate(ShaderStage::Vertex, &words);
+            assert!(kt.has_memexport, "{name} must detect memexport");
+            validate(&kt);
+            let kcs = kt.memexport_wgsl.as_deref().expect("ks compute wgsl");
+            let km = naga::front::wgsl::parse_str(kcs)
+                .unwrap_or_else(|e| panic!("{name}: {}\n{kcs}", e.emit_to_string(kcs)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&km)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}\n{kcs}"));
+        }
     }
 }

@@ -648,6 +648,13 @@ impl CommandProcessor {
                         wide: index_is_u32,
                         endian: payload.get(3).map_or(0, |s| s >> 30),
                     }),
+                    1 => Some(crate::xenos::IndexSource::Immediate(
+                        unpack_immediate_indices(
+                            payload.get(2..).unwrap_or(&[]),
+                            num_indices as usize,
+                            index_is_u32,
+                        ),
+                    )),
                     2 => Some(crate::xenos::IndexSource::Auto),
                     _ => None,
                 };
@@ -677,9 +684,18 @@ impl CommandProcessor {
                     index_phys_addr: 0,
                     is_resolve_copy,
                 });
-                // shortcut: immediate indices (source select 1) are not drawn yet.
-                if source_select == 2 {
-                    let index = crate::xenos::IndexSource::Auto;
+                let index = match source_select {
+                    1 => Some(crate::xenos::IndexSource::Immediate(
+                        unpack_immediate_indices(
+                            payload.get(1..).unwrap_or(&[]),
+                            num_indices as usize,
+                            index_is_u32,
+                        ),
+                    )),
+                    2 => Some(crate::xenos::IndexSource::Auto),
+                    _ => None,
+                };
+                if let Some(index) = index {
                     self.render(
                         mem,
                         crate::xenos::DrawCall {
@@ -765,6 +781,27 @@ impl CommandProcessor {
         }
         true
     }
+}
+
+/// Unpacks inline indices from a `DRAW_INDX` / `DRAW_INDX_2` packet with `source_select == 1`
+/// (big-endian 16-bit pairs or 32-bit words).
+fn unpack_immediate_indices(words: &[u32], count: usize, wide: bool) -> Vec<u32> {
+    let mut out = Vec::with_capacity(count);
+    if wide {
+        out.extend(words.iter().copied().take(count));
+    } else {
+        for &w in words {
+            if out.len() >= count {
+                break;
+            }
+            out.push((w >> 16) & 0xFFFF);
+            if out.len() >= count {
+                break;
+            }
+            out.push(w & 0xFFFF);
+        }
+    }
+    out
 }
 
 /// First register of a `SET_CONSTANT` / `LOAD_ALU_CONSTANT` range: index in bits 0-10, block

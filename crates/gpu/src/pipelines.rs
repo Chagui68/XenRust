@@ -112,7 +112,7 @@ pub enum Record {
 }
 
 /// "XRPL" and the layout's version: a file of another version is started over.
-const HEADER: [u32; 2] = [0x5852_504C, 1];
+const HEADER: [u32; 2] = [0x5852_504C, 2];
 const SHADER: u32 = 1;
 const PIPELINE: u32 = 2;
 /// The colour formats by their number in the file.
@@ -143,7 +143,14 @@ impl Record {
                 let color = COLORS.iter().position(|c| *c == k.color)? as u32;
                 let mut b = split(k.vs).to_vec();
                 b.extend(split(k.ps));
-                b.extend([color, k.depth_control, k.blend, k.mask, k.faces]);
+                b.extend([
+                    color,
+                    k.depth_control,
+                    u32::from(k.stencil_mask),
+                    k.blend,
+                    k.mask,
+                    k.faces,
+                ]);
                 (PIPELINE, b)
             }
         };
@@ -161,17 +168,30 @@ impl Record {
                 flat: *flat,
                 dwords: dwords.to_vec(),
             }),
-            (PIPELINE, &[v0, v1, p0, p1, color, depth_control, blend, mask, faces]) => {
-                Some(Record::Pipeline(PipelineKey {
-                    vs: join(v0, v1),
-                    ps: join(p0, p1),
-                    color: *COLORS.get(color as usize)?,
+            (
+                PIPELINE,
+                &[
+                    v0,
+                    v1,
+                    p0,
+                    p1,
+                    color,
                     depth_control,
+                    stencil_mask,
                     blend,
                     mask,
                     faces,
-                }))
-            }
+                ],
+            ) => Some(Record::Pipeline(PipelineKey {
+                vs: join(v0, v1),
+                ps: join(p0, p1),
+                color: *COLORS.get(color as usize)?,
+                depth_control,
+                stencil_mask: stencil_mask as u16,
+                blend,
+                mask,
+                faces,
+            })),
             _ => None,
         }
     }
@@ -243,6 +263,7 @@ mod tests {
             ps: 0x1234_5678_9ABC_DEF0,
             color: wgpu::TextureFormat::Rgba16Float,
             depth_control: 0x76,
+            stencil_mask: 0xFFFF,
             blend: 0x1_0001,
             mask: 0xF,
             faces: 6,

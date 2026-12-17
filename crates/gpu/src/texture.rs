@@ -780,9 +780,64 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The next mip level of a `w` x `h` RGBA8 image: each texel averages up to 2x2 with
+/// alpha-weighted RGB so thin alpha-cutout details (nets, foliage, UI strokes) stay bright
+/// instead of bleeding into transparent black texels.
+pub fn half_rgba8(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let (hw, hh) = ((w / 2).max(1), (h / 2).max(1));
+    let px = |x: u32, y: u32| -> [u32; 4] {
+        let base = ((y * w + x) * 4) as usize;
+        [
+            u32::from(src[base]),
+            u32::from(src[base + 1]),
+            u32::from(src[base + 2]),
+            u32::from(src[base + 3]),
+        ]
+    };
+    let mut out = Vec::with_capacity((hw * hh * 4) as usize);
+    for y in 0..hh {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        for x in 0..hw {
+            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+            let s = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
+            let a_sum = s[0][3] + s[1][3] + s[2][3] + s[3][3];
+            for c in 0..3 {
+                let sum: u32 = s.iter().map(|p| p[c]).sum();
+                let wsum: u32 = s.iter().map(|p| p[c] * p[3]).sum();
+                // All transparent: the plain average.
+                let v = (wsum + a_sum / 2)
+                    .checked_div(a_sum)
+                    .unwrap_or((sum + 2) / 4);
+                out.push(v as u8);
+            }
+            out.push(((a_sum + 2) / 4) as u8);
+        }
+    }
+    (out, hw, hh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mip_level_averages_each_2x2_and_keeps_odd_sides() {
+        // 2x2: white, black, black, white -> one mid grey texel.
+        let px = [255, 0, 0, 255].map(|v| [v, v, v, 255]).concat();
+        assert_eq!(half_rgba8(&px, 2, 2), (vec![128, 128, 128, 255], 1, 1));
+        // 3x1: the odd column is dropped, a 1-texel side stays 1.
+        let row = [[0, 0, 0, 0], [200, 0, 0, 0], [9, 9, 9, 9]].concat();
+        assert_eq!(half_rgba8(&row, 3, 1), (vec![100, 0, 0, 0], 1, 1));
+        // Thin opaque white wire next to transparent black stays white (not gray).
+        let net = [
+            [255, 255, 255, 255],
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [0, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(half_rgba8(&net, 2, 2), (vec![255, 255, 255, 128], 1, 1));
+    }
 
     #[test]
     fn tiled_2d_matches_xenia_reference_offsets() {
