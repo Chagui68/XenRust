@@ -2713,14 +2713,15 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.store_cr(cr);
                 false
             }
-            // Both clear a whole 128-byte cache line on this CPU.
+            // As Xenia: dcbz clears 32 bytes, dcbz128 the whole 128-byte cache line.
             Opcode::Dcbz | Opcode::Dcbz128 => {
                 self.stats.native_insns += 1;
+                let size: i64 = if insn.opcode == Opcode::Dcbz { 32 } else { 128 };
                 let ea = self.ea_x(insn);
-                let line = self.builder.ins().band_imm_s(ea, !0x7Fi64);
+                let line = self.builder.ins().band_imm_s(ea, !(size - 1));
                 let ptr = self.guest_ptr(line);
                 let zero = self.const_i8x16([0; 16]);
-                for i in 0..8 {
+                for i in 0..(size as i32 / 16) {
                     self.builder.ins().store(self.mf_guest, zero, ptr, i * 16);
                 }
                 false

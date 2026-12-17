@@ -276,9 +276,10 @@ pub fn step_instruction(
         | Opcode::Dcbi
         | Opcode::Icbi => {}
         Opcode::Dcbz | Opcode::Dcbz128 => {
-            // On Xenon, both dcbz and dcbz128 clear an entire 128-byte cache line.
-            let ea = ea_x(ctx, insn) & !0x7F;
-            let _ = mem.write_bytes(ea, &[0u8; 128]);
+            // As Xenia: dcbz clears 32 bytes, dcbz128 the whole 128-byte cache line.
+            let size = if insn.opcode == Opcode::Dcbz { 32 } else { 128 };
+            let ea = ea_x(ctx, insn) & !(size - 1);
+            let _ = mem.write_bytes(ea, &[0u8; 128][..size as usize]);
         }
 
         // --- Integer immediate & compare ---
@@ -1390,6 +1391,25 @@ mod tests {
         assert_eq!(ctx.ctr, 0x1_0000_0000);
         ctx.ctr = 0x1_0000_0001;
         assert!(eval_branch_condition(&mut ctx, 18, 0), "bdz branches");
+    }
+
+    #[test]
+    fn dcbz_clears_32_bytes_and_dcbz128_the_whole_line() {
+        // As Xenia: `dcbz` keeps the 32-byte block size code written for other PowerPCs expects.
+        let mem = GuestMemory::new().unwrap();
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        let line = 0x8201_0000u32;
+        // dcbz r0, r6 / dcbz128 r0, r6, at an address in the line's second 32 bytes.
+        for (raw, cleared) in [(0x7C00_37ECu32, 32..64), (0x7C20_37EC, 0..128)] {
+            mem.write_bytes(line, &[0xA5; 128]).unwrap();
+            ctx.r[6] = u64::from(line + 0x2F);
+            // SAFETY: `ctx` has valid guest memory.
+            unsafe { xenrust_exec_fallback(&mut ctx, raw, 0x8200_0000) };
+            for (i, b) in mem.read_bytes(line, 128).into_iter().enumerate() {
+                let want = if cleared.contains(&i) { 0 } else { 0xA5 };
+                assert_eq!(b, want, "{raw:08X} byte {i}");
+            }
+        }
     }
 
     #[test]
