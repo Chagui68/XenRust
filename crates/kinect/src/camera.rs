@@ -24,6 +24,37 @@ pub struct CameraFrame {
     pub arrived: Instant,
 }
 
+/// One camera device reported by the host OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebcamInfo {
+    pub index: u32,
+    pub name: String,
+}
+
+/// Enumerates connected webcams without starting any capture stream.
+pub fn list_webcams() -> Vec<WebcamInfo> {
+    let Ok(devs) = nokhwa::query(nokhwa::utils::ApiBackend::Auto) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (fallback_idx, dev) in devs.into_iter().enumerate() {
+        let index = match dev.index() {
+            CameraIndex::Index(i) => *i,
+            CameraIndex::String(_) => fallback_idx as u32,
+        };
+        let name = dev.human_name();
+        out.push(WebcamInfo {
+            index,
+            name: if name.trim().is_empty() {
+                format!("Webcam #{index}")
+            } else {
+                name
+            },
+        });
+    }
+    out
+}
+
 /// Opens camera `index` at 640x480 30 FPS in the first pixel format it offers there,
 /// else at whatever it offers (frames are then resized).
 fn open_camera(index: u32) -> Result<Camera, String> {

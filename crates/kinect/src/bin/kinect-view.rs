@@ -87,6 +87,7 @@ fn line(buf: &mut [u32], (x0, y0): (f32, f32), (x1, y1): (f32, f32), c: u32) {
 fn run() -> Result<(), Box<dyn Error>> {
     const USAGE: &str = "usage: kinect-view [--camera N | --kinect] [--models DIR]";
     let (mut camera, mut models, mut sensor) = (0u32, PathBuf::from("models"), false);
+    let mut explicit_models = false;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -106,12 +107,36 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .parse()
                     .map_err(|e| format!("--camera {value}: {e}"))?
             }
-            "--models" => models = value.into(),
+            "--models" => {
+                models = value.into();
+                explicit_models = true;
+            }
             _ => return Err(format!("unknown argument {flag}; {USAGE}").into()),
         }
     }
+    if !explicit_models
+        && !models.join("pose_detector.onnx").is_file()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for cand in [
+            dir.join("models"),
+            dir.join("..").join("models"),
+            dir.join("..").join("..").join("models"),
+        ] {
+            if cand.join("pose_detector.onnx").is_file() {
+                models = cand;
+                break;
+            }
+        }
+    }
     let mut kinect = if sensor {
-        Kinect::open_sensor(&models)?
+        Kinect::open_sensor(&models).or_else(|e| {
+            eprintln!(
+                "kinect-view: Kinect 360 unavailable ({e}); falling back to webcam #{camera}"
+            );
+            Kinect::open(camera, &models)
+        })?
     } else {
         Kinect::open(camera, &models)?
     };

@@ -64,6 +64,12 @@ fn device_paths(vid: u16, pid: u16) -> io::Result<Vec<Vec<u16>>> {
         .collect())
 }
 
+/// Returns whether at least one USB device interface matching `vid`:`pid` is currently present.
+/// Does not open an exclusive WinUSB handle, so it is safe to call from the launcher UI.
+pub fn is_device_present(vid: u16, pid: u16) -> bool {
+    device_paths(vid, pid).is_ok_and(|paths| !paths.is_empty())
+}
+
 /// An open USB device (first interface) through WinUSB.
 pub struct Device {
     file: HANDLE,

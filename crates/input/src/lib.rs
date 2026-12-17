@@ -85,6 +85,31 @@ pub fn gamepad_capabilities_be() -> [u8; 20] {
     out
 }
 
+/// Polls which physical Xbox/XInput controllers (slots 0..=3) are currently connected.
+pub fn connected_controllers() -> [bool; 4] {
+    let mut connected = [false; 4];
+    #[cfg(windows)]
+    {
+        for (idx, slot) in connected.iter_mut().enumerate() {
+            let mut state = XINPUT_STATE {
+                dwPacketNumber: 0,
+                Gamepad: XINPUT_GAMEPAD {
+                    wButtons: 0,
+                    bLeftTrigger: 0,
+                    bRightTrigger: 0,
+                    sThumbLX: 0,
+                    sThumbLY: 0,
+                    sThumbRX: 0,
+                    sThumbRY: 0,
+                },
+            };
+            // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
+            *slot = unsafe { XInputGetState(idx as u32, &mut state) } == ERROR_SUCCESS;
+        }
+    }
+    connected
+}
+
 /// Native input manager polling Windows XInput (slots 0..3) with keyboard fallback on slot 0.
 pub struct InputSystem {
     packet_counter: u32,

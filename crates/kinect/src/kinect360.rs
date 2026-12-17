@@ -28,6 +28,11 @@ type Res<T> = Result<T, Box<dyn Error>>;
 pub const HELP: &str = "connect the Kinect's power adapter, then give its camera (\"Kinect for \
 Windows Camera\" or \"Xbox NUI Camera\", 045E:02AE) the WinUSB driver with Zadig: see docs/KINECT_USB.md";
 
+/// Returns whether a Kinect for Xbox 360 camera (`045E:02AE`) is currently present on USB.
+pub fn is_sensor_connected() -> bool {
+    crate::usb::is_device_present(VID, PID_CAMERA)
+}
+
 /// A camera command: 8-byte little-endian header ("GM", length in 16-bit words, command, tag)
 /// and its words.
 fn command(cmd: u16, tag: u16, words: &[u16]) -> Vec<u8> {
