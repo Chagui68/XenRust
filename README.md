@@ -50,6 +50,8 @@ Double-click any game's native executable (or run `xenrust launcher`) to open th
 
 Compiled GPU pipelines are saved per title in `pipelines/<TITLEID>.bin` next to the executable (compiled in parallel on first visit and replayed on subsequent runs so loading screens stay fast).
 
+The launcher reads each game's disc for the languages it ships and whether it uses DLC or Xbox avatars, lists the GPUs (DirectX 12 / Vulkan), webcams, Kinect sensor and controllers it finds, and passes the choices to the game. From the command line, `run` takes the same options: `--lang <es|en|fr|...>` (system language and country the game sees), `--avatar <file>` (an avatar preset or `XAVATAR_METADATA` for the local player), `--camera-index N`, `--saves <folder>`, `--width W --height H` and `--fullscreen`. The renderer honours `XENRUST_GPU=auto|dgpu|igpu|<part of the name>`, `XENRUST_GPU_BACKEND=dx12|vulkan`, `XENRUST_PRESENT_MODE=fifo|immediate` (default: the lowest-latency mode available) and `XENRUST_SCALING=nearest`.
+
 DLC are standard Xbox 360 STFS packages (`LIVE`/`PIRS`/`CON `), e.g. `Content\0000000000000000\555308CD\00000002\<package>`; any folder containing them works, and `.zip` archives holding them can be extracted directly from the launcher. Each package is unpacked once into `saves\<title id>\00000002\` and enumerated like on the console. From the command line: `run <game> --window --kinect --dlc <folder>`.
 
 ### Other commands
@@ -71,7 +73,7 @@ cargo run --release -p xenrust-kinect --bin kinect-view -- --kinect
 - **Direct tilt hotkeys**: `PageUp` / `PageDown` tilt the Kinect 360 motor by ±2°, and `Home` levels it to 0°.
 - **Kinect 360 / Webcam tracking**: stand ~2–3 m from the sensor with good lighting. Measured depth uses per-bone 3D capsules and strict floor/knee edge filtering so objects near the feet stay out of the player silhouette, paired with anatomical proportion checks (`fusion::is_person`) and single-player tracking lock. Those strict checks only decide who becomes the player: once tracked, the player is kept in any pose (bending over to bowl, an arm hiding the hips) while their hips stay within 0.4 m of where they were (`fusion::is_player`).
 - **Unattended test scripts**: `XENRUST_FAKE_PLAYER=1` stands a simulated player in front of the sensor; `XENRUST_FAKE_PLAYER=44:-0.2/-0.95,52:down` scripts hand motion; `XENRUST_PRESS='28:Y'` scripts controller presses.
-- **GPU debugging**: `XENOS_TRACE_FILE=<path>` traces every draw (textures, constants, vertices) of each frame while that file exists, so it can be switched on mid-game; `XENOS_TRACE_VS=<hash>` limits it to one vertex shader.
+- **GPU debugging**: `XENOS_TRACE_FILE=<path>` traces every draw (textures, constants, vertices) of each frame while that file exists, so it can be switched on mid-game; `XENOS_TRACE_VS=<hash>` limits it to one vertex shader. `XENOS_SKIP_FILE=<path>` leaves out every draw using a shader hash listed in that file, read each frame, to find which draw paints what.
 - **Pose backend override**: `XENRUST_POSE_BACKEND=auto|dgpu|igpu|cpu|cpu:N` (defaults to `auto` = DirectML dGPU).
 
 ## Performance
