@@ -293,6 +293,8 @@ pub struct RenderStats {
     pub snapshots: Vec<(String, u32, u32, Vec<u8>)>,
     /// Frontbuffer swaps seen.
     pub swaps: u64,
+    /// Draws whose vertex shader ran as a `MEMEXPORT` compute pass.
+    pub memexport_draws: u64,
 }
 
 /// Debugging aid: `XENOS_TRACE_VS=hash` limits the per-frame trace to one vertex shader.
@@ -2293,6 +2295,10 @@ impl XenosRenderer {
                 None
             }
         };
+        if made.is_some() {
+            // Once per shader: its hash is what XENOS_SKIP_FILE takes to leave it out.
+            eprintln!("[xenos] memexport vs {vs_hash:016x}");
+        }
         self.memexport_pipelines.insert(vs_hash, made.clone());
         made
     }
@@ -2337,8 +2343,10 @@ impl XenosRenderer {
 
         // Submit and drain in-flight render batches so GPU textures are up to date and prior draws
         // reading the destination buffer have already consumed their vertex data.
+        let t0 = Instant::now();
         self.submit_encoder();
         self.sender.wait();
+        let sync = t0.elapsed();
 
         let mut d = [0u32; DRAW_SIZE / 4];
         d[0..8].copy_from_slice(&regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
@@ -2545,6 +2553,7 @@ impl XenosRenderer {
             pass.dispatch_workgroups((indices.len() as u32).div_ceil(64), 1, 1);
         }
         enc.copy_buffer_to_buffer(&bufs.out, 0, &bufs.read, 0, copy_bytes);
+        let t1 = Instant::now();
         self.queue.submit(Some(enc.finish()));
 
         let slice = bufs.read.slice(..copy_bytes);
@@ -2553,6 +2562,8 @@ impl XenosRenderer {
             let _ = tx.send(res);
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let gpu = t1.elapsed();
+        let t2 = Instant::now();
         let written_range = if let Ok(Ok(())) = rx.recv()
             && let Ok(mapped) = slice.get_mapped_range()
         {
@@ -2563,6 +2574,15 @@ impl XenosRenderer {
             None
         };
         bufs.read.unmap();
+        let apply = t2.elapsed();
+        for (k, t) in [
+            ("memexport sync", sync),
+            ("memexport gpu", gpu),
+            ("memexport apply", apply),
+        ] {
+            *self.stats.time.entry(k).or_default() += t;
+        }
+        self.stats.memexport_draws += 1;
 
         if let Some((lo, hi)) = written_range {
             let overlaps = |k: &VertexSlice| {

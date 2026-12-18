@@ -1461,8 +1461,9 @@ fn print_runtime_summary(rt: &XenRuntime, elapsed: Duration) {
             );
             println!("  texture uploads by format: {:?}", s.uploads);
             println!(
-                "  vertex bytes: {} MiB; time: {:?}",
+                "  vertex bytes: {} MiB; memexport draws: {}; time: {:?}",
                 s.vertex_bytes >> 20,
+                s.memexport_draws,
                 s.time
             );
             println!("  shaders, pipelines compiled: {:?}", r.cache_sizes());
