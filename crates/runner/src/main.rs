@@ -944,6 +944,23 @@ fn cmd_recompile(
     Ok(())
 }
 
+/// Puts the `DirectML.dll` the pose models are built with (cargo leaves it beside `built`) beside
+/// `out_exe`. Without it the game loads the one in Windows, on Windows 10 a version from 2020
+/// that runs them much slower.
+fn copy_directml(built: &Path, out_exe: &Path) -> std::io::Result<()> {
+    let from = built.with_file_name("DirectML.dll");
+    if !from.is_file() {
+        return Ok(());
+    }
+    let to = out_exe.with_file_name("DirectML.dll");
+    // Already there: the same folder, or another game's, which may be running and hold the file.
+    let dll = std::fs::read(&from)?;
+    if std::fs::read(&to).is_ok_and(|there| there == dll) {
+        return Ok(());
+    }
+    std::fs::copy(&from, &to).map(|_| ())
+}
+
 fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     if !obj_path.exists() {
@@ -985,6 +1002,14 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
         built.with_extension("pdb"),
         out_exe.with_file_name("xenrust.pdb"),
     );
+    if let Err(e) = copy_directml(&built, out_exe) {
+        // On stdout: the launcher's log cuts stderr short, which cargo fills.
+        println!(
+            "WARNING: could not copy DirectML.dll beside {} ({e}). Without it, Windows' own, \
+             older one may run the pose models much slower.",
+            out_exe.display()
+        );
+    }
     let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);
     println!(
         "Linked native executable {} ({:.2} MiB) in {:.2}s",
@@ -2411,6 +2436,40 @@ mod tests {
         // SAFETY: the current-process pseudo-handle is always valid.
         let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
         assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
+    fn a_linked_game_gets_the_directml_it_was_built_with() {
+        let dir = std::env::temp_dir().join(format!("xenrust-link-{}", std::process::id()));
+        let (built, game) = (dir.join("built"), dir.join("game"));
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let (exe, out) = (built.join("xenrust.exe"), game.join("game_native.exe"));
+        let (from, to) = (built.join("DirectML.dll"), game.join("DirectML.dll"));
+
+        // None was built: nothing to copy, and the link goes on.
+        copy_directml(&exe, &out).unwrap();
+        assert!(!to.exists());
+        // An older one is replaced.
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        copy_directml(&exe, &out).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // The same one may be in use, and linking into the build folder leaves it whole.
+        let mut read_only = std::fs::metadata(&to).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&to, read_only.clone()).unwrap();
+        copy_directml(&exe, &out).unwrap();
+        copy_directml(&exe, &exe).unwrap();
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        // Another one that can't be replaced is told about.
+        std::fs::write(&from, "newer").unwrap();
+        let refused = copy_directml(&exe, &out);
+        #[expect(clippy::permissions_set_readonly_false, reason = "to delete it")]
+        read_only.set_readonly(false);
+        std::fs::set_permissions(&to, read_only).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.is_err());
     }
 
     #[test]
