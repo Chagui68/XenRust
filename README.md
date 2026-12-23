@@ -105,6 +105,12 @@ Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 | `crates/kernel` | `xboxkrnl.exe` + `xam.xex` (incl. LDI, XCTD, Xbox avatars, STFS DLC enumeration, `NtQueryDirectoryFile`, Kinect Guide/Tuner UI notifications), native OS threads, sharded critical sections, bucketed `Dispatcher`, and NUI hooks |
 | `crates/runner` | `xenrust` CLI (`analyze`, `recompile`, `link`, `run`, `boot`, `disasm`, `diffcall`, `extract`, `callers`), Xbox-360-styled `egui` launcher with embedded icon, and interactive Kinect Guide/Tuner overlay |
 
+## Contributing
+
+Pull requests are welcome. Read [AGENTS.md](AGENTS.md) first, and test everything on the branch you send.
+
+Thanks to [Stefan (schteff)](https://github.com/schteff) for the first pull request, [gpu: free replaced textures](https://github.com/Chagui68/XenRust/pull/1). It was explained and measured so well that the [pull request template](.github/pull_request_template.md) follows its structure.
+
 ## License
 
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
