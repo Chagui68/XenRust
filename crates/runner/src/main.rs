@@ -189,7 +189,13 @@ fn install_fault_diagnostics(mem_base: *mut u8) {
             let slice = std::slice::from_raw_parts(ptr, count);
             let mut by_rip: Vec<(usize, u32)> = slice
                 .iter()
-                .map(|e| (e.host_fn as usize, e.guest_addr))
+                .flat_map(|e| {
+                    [
+                        (e.host_fn as usize, e.guest_addr),
+                        (e.tail_fn, e.guest_addr),
+                    ]
+                })
+                .filter(|&(rip, _)| rip != 0)
                 .collect();
             by_rip.sort_unstable_by_key(|&(rip, _)| rip);
             let _ = HOST_RIP_TABLE.set(by_rip);
