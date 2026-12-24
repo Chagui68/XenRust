@@ -62,7 +62,7 @@ impl Kinect {
     pub fn open(camera: u32, models: &Path) -> Result<Self, Box<dyn Error>> {
         // Models first: the camera thread never ends once started.
         let mut pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
-        pose.look_closer(models)?;
+        pose.look_closer = true;
         Ok(Self::with(Source::Webcam(Webcam::open(camera)?), pose))
     }
 
@@ -70,7 +70,7 @@ impl Kinect {
     /// camera finds the joints, its depth camera measures how far away they are.
     pub fn open_sensor(models: &Path) -> Result<Self, Box<dyn Error>> {
         let mut pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
-        pose.look_closer(models)?;
+        pose.look_closer = true;
         let sensor = Kinect360::open()?;
         Ok(Self::with(Source::Sensor(Box::new(sensor), None), pose))
     }

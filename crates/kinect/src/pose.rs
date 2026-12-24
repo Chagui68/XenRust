@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use ort::environment::Environment;
 use ort::ep;
@@ -49,6 +50,9 @@ const CLEAR: f32 = 0.8;
 /// An arm taken from the closer look stays there until the other look marks its wrist this much
 /// more clearly, so that it doesn't go back and forth.
 const KEEP_CLOSER: f32 = 0.1;
+/// The looks at a picture have to be done by then. The camera's next one comes after 33 ms, and
+/// the skeleton is still to be made from this one.
+const LOOKS_DONE: Duration = Duration::from_millis(30);
 /// The closer look found someone else if a shoulder is further than this from where the look at
 /// the whole person has it, in torso lengths. For the same person it is mostly 0.05.
 const SAME_SHOULDER: f32 = 0.5;
@@ -303,8 +307,6 @@ impl OneEuro {
 /// on image landmarks in pixels scaled by the ROI size, One-Euro on world landmarks.
 #[derive(Default)]
 struct Smoother {
-    /// Where to look closer at the arms in the next picture; None while both wrists are clear.
-    arms: Option<Rect>,
     /// Which arms (left, right) the last picture took from the closer look.
     from_closer: [bool; 2],
     vis: Vec<LowPass>,
@@ -454,6 +456,12 @@ fn take_arms(far: &mut Look, near: &Look, from_closer: &mut [bool; 2]) {
     }
 }
 
+/// Whether a closer look can still be done in time, `spent` into the picture, if it takes as long
+/// as the `look` at the whole person did. Better no closer look than a picture of the camera missed.
+fn in_time(spent: Duration, look: Duration) -> bool {
+    spent + look < LOOKS_DONE
+}
+
 struct Detection {
     score: f32,
     bbox: [f32; 4],
@@ -463,9 +471,8 @@ struct Detection {
 pub struct PoseEstimator {
     detector: Session,
     landmarker: Session,
-    /// The landmark model on the CPU, one for each person, for the closer looks at the arms
-    /// ([`Self::look_closer`]).
-    closer: Vec<Session>,
+    /// Look closer at the arms while a wrist is not clear, which MediaPipe doesn't do.
+    pub look_closer: bool,
     anchors: Vec<[f32; 2]>,
     num_poses: usize,
     /// Next frame's ROI of each tracked person, with that person's smoothing.
@@ -616,25 +623,6 @@ impl Backend {
     }
 }
 
-/// ONNX Runtime allows one environment per process.
-fn environment() -> Res<&'static Environment> {
-    static ENV: OnceLock<Environment> = OnceLock::new();
-    if ENV.get().is_none() {
-        let _ = ENV.set(ort::init().with_name("webcam-kinect-bridge").build()?);
-    }
-    Ok(ENV.get().expect("set above"))
-}
-
-/// With `spin`, waiting threads stay busy for a while: quicker to start, but that takes most of a
-/// core at 30 pictures a second.
-fn open_cpu(path: &Path, threads: usize, spin: bool) -> Res<Session> {
-    Session::builder(environment()?)?
-        .with_intra_threads(threads)?
-        .with_intra_op_spinning(spin)?
-        .commit_from_file(path)
-        .map_err(|e| format!("{}: {e}", path.display()).into())
-}
-
 impl PoseEstimator {
     /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` from `models` on CPU (2 threads).
     #[allow(dead_code)]
@@ -644,7 +632,18 @@ impl PoseEstimator {
 
     /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` using the chosen backend.
     pub fn new_with_backend(models: &Path, num_poses: usize, backend: Backend) -> Res<Self> {
-        let env = environment()?;
+        // ONNX Runtime allows one environment per process
+        static ENV: OnceLock<Environment> = OnceLock::new();
+        if ENV.get().is_none() {
+            let _ = ENV.set(ort::init().with_name("webcam-kinect-bridge").build()?);
+        }
+        let env = ENV.get().expect("set above");
+        let open_cpu = |path: &Path, threads: usize| -> Res<Session> {
+            Session::builder(env)?
+                .with_intra_threads(threads)?
+                .commit_from_file(path)
+                .map_err(|e| format!("{}: {e}", path.display()).into())
+        };
         let open_dml = |path: &Path,
                         device: Result<i32, ep::directml::PerformancePreference>|
          -> Res<Session> {
@@ -668,7 +667,7 @@ impl PoseEstimator {
             match backend {
                 Backend::Cpu(threads) => {
                     *active = "CPU";
-                    open_cpu(&path, threads, true)
+                    open_cpu(&path, threads)
                 }
                 Backend::DirectMl(id) => {
                     *active = "DirectML";
@@ -688,7 +687,7 @@ impl PoseEstimator {
                     Err(e) => {
                         eprintln!("DirectML unavailable ({e}), falling back to CPU (1 thread)");
                         *active = "CPU(fallback)";
-                        open_cpu(&path, 1, true)
+                        open_cpu(&path, 1)
                     }
                 },
             }
@@ -711,7 +710,7 @@ impl PoseEstimator {
         Ok(PoseEstimator {
             detector,
             landmarker,
-            closer: Vec::new(),
+            look_closer: false,
             anchors,
             num_poses,
             prev: Vec::new(),
@@ -832,7 +831,7 @@ impl PoseEstimator {
         clippy::neg_cmp_op_on_partial_ord,
         reason = "NaN must fail the checks, as with C++ `>`"
     )]
-    fn landmarks(landmarker: &mut Session, rgb: &[u8], roi: Rect) -> Res<Option<Look>> {
+    fn landmarks(&mut self, rgb: &[u8], roi: Rect) -> Res<Option<Look>> {
         if !(roi.w > 0.0 && roi.h > 0.0) {
             return Ok(None); // ValidateRoi would reject it
         }
@@ -845,10 +844,12 @@ impl PoseEstimator {
             roi.rot,
         ];
         let tensor = warp(rgb, px, LM, true, 1.0 / 255.0, 0.0);
-        let out = landmarker.run(ort::inputs![TensorRef::from_array_view((
-            [1usize, 3, LM, LM],
-            &*tensor
-        ))?])?;
+        let out = self
+            .landmarker
+            .run(ort::inputs![TensorRef::from_array_view((
+                [1usize, 3, LM, LM],
+                &*tensor
+            ))?])?;
         let (_, presence) = out["Identity_1"].try_extract_tensor::<f32>()?;
         if !(presence[0] > MIN_PRESENCE) {
             return Ok(None);
@@ -894,19 +895,10 @@ impl PoseEstimator {
         }))
     }
 
-    /// From now on, looks closer at the arms while a wrist is not clear. That runs the landmark
-    /// model from `models` once more for each person, on two CPU threads.
-    pub fn look_closer(&mut self, models: &Path) -> Res<()> {
-        let model = models.join("pose_landmarks_detector.onnx");
-        self.closer = (0..self.num_poses)
-            .map(|_| open_cpu(&model, 2, false))
-            .collect::<Res<_>>()?;
-        Ok(())
-    }
-
     /// PoseLandmarkerGraph in stream mode for one 640x480 RGB frame at `ts_ms`
     /// (strictly increasing, like `detect_for_video`).
     pub fn process(&mut self, rgb: &[u8], ts_ms: i64) -> Res<Vec<Pose>> {
+        let start = Instant::now();
         // The detector runs while nobody is tracked, and every DETECT_EVERY frames to find
         // people who step in (even with every slot taken).
         self.frame += 1;
@@ -937,45 +929,22 @@ impl PoseEstimator {
             self.num_poses,
             take_over,
         );
-        // The closer looks go where the arms were in the last picture, so they run at the same time
-        // as the look at the whole person: after it, a game that keeps the GPU busy would make
-        // them late. One that fails changes nothing.
-        let (landmarker, closer) = (&mut self.landmarker, &mut self.closer);
-        let (far, near) = std::thread::scope(|s| {
-            let near: Vec<_> = rois
-                .iter()
-                .zip(closer)
-                .map(|((_, sm), session)| {
-                    let roi = sm.arms?;
-                    Some(s.spawn(move || Self::landmarks(session, rgb, roi).ok().flatten()))
-                })
-                .collect();
-            let far: Vec<_> = rois
-                .iter()
-                .map(|&(roi, _)| Self::landmarks(landmarker, rgb, roi))
-                .collect();
-            let near: Vec<Option<Look>> = near
-                .into_iter()
-                .map(|look| look?.join().ok().flatten())
-                .collect();
-            (far, near)
-        });
-        let mut near = near.into_iter();
         let mut poses = Vec::new();
-        for ((_, mut sm), far) in rois.into_iter().zip(far) {
-            let near = near.next().flatten();
+        for (roi, mut sm) in rois {
+            let before = start.elapsed();
             // A person the landmarker loses drops their smoothing with their ROI.
-            if let Some(mut look) = far? {
-                match near {
+            if let Some(mut look) = self.landmarks(rgb, roi)? {
+                let spent = start.elapsed();
+                let closer = self.look_closer
+                    && look.clear[15].min(look.clear[16]) < CLEAR
+                    && in_time(spent, spent - before);
+                let arms = closer.then(|| upper_body(&look.pose, look.next.rot));
+                // One that fails changes nothing.
+                match arms.and_then(|arms| self.landmarks(rgb, arms).ok().flatten()) {
                     Some(near) => take_arms(&mut look, &near, &mut sm.from_closer),
                     None => sm.from_closer = [false; 2],
                 }
-                let Look {
-                    mut pose,
-                    next,
-                    clear,
-                } = look;
-                sm.arms = (clear[15].min(clear[16]) < CLEAR).then(|| upper_body(&pose, next.rot));
+                let Look { mut pose, next, .. } = look;
                 if self.smooth {
                     sm.apply(&mut pose, next, ts_ms);
                 }
@@ -1126,6 +1095,19 @@ mod tests {
                 "{far} in the look at the whole person"
             );
         }
+    }
+
+    #[test]
+    fn a_closer_look_that_would_be_late_is_left_out() {
+        let ms = Duration::from_millis;
+        // On the graphics card, also with the detector before it.
+        assert!(in_time(ms(9), ms(9)));
+        assert!(in_time(ms(15), ms(10)));
+        // The models on the processor, or a game that keeps the graphics card busy.
+        assert!(!in_time(ms(24), ms(24)));
+        assert!(!in_time(ms(20), ms(12)));
+        // Quick, but this picture has already taken too long.
+        assert!(!in_time(ms(31), ms(1)));
     }
 
     #[test]
@@ -1302,7 +1284,7 @@ mod tests {
             };
             // Warm up both sessions.
             let _ = est.detect(&rgb);
-            let _ = PoseEstimator::landmarks(&mut est.landmarker, &rgb, roi);
+            let _ = est.landmarks(&rgb, roi);
             let n = 30usize;
             let t0 = std::time::Instant::now();
             for _ in 0..n {
@@ -1311,7 +1293,7 @@ mod tests {
             let det_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let t1 = std::time::Instant::now();
             for _ in 0..n {
-                let _ = PoseEstimator::landmarks(&mut est.landmarker, &rgb, roi);
+                let _ = est.landmarks(&rgb, roi);
             }
             let lm_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let steady_10 = lm_ms + det_ms / 10.0;
