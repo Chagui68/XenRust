@@ -339,6 +339,7 @@ impl CommandProcessor {
         if self.ring_size_dwords == 0 {
             return;
         }
+        self.game_may_have_written();
         let mask = self.ring_size_dwords - 1;
         let mut guard = 0usize;
         let mut prev_frames = self.frame_counter;
@@ -475,6 +476,13 @@ impl CommandProcessor {
         true
     }
 
+    /// The game has handed over commands, or run while these waited for it.
+    fn game_may_have_written(&mut self) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.look_again();
+        }
+    }
+
     /// Reads a register, or with `wait_info & 0x10` guest memory at `addr` (endian in bits 0-1).
     fn poll_value(&self, wait_info: u32, addr: u32, mem: &GuestMemory) -> u32 {
         if wait_info & 0x10 != 0 {
@@ -515,11 +523,16 @@ impl CommandProcessor {
                         None => self.pending_interrupts.push(irq),
                     }
                 }
+                self.game_may_have_written();
             }
             pm4_op::WAIT_REG_MEM if payload.len() >= 5 => {
                 let (info, addr, reference, mask) =
                     (payload[0], payload[1], payload[2], payload[3]);
                 let value = self.poll_value(info, addr, mem);
+                if info & 0x10 != 0 {
+                    // The game writes this value once what comes next is ready to be drawn.
+                    self.game_may_have_written();
+                }
                 if !compare(value & mask, reference, info) {
                     // shortcut: a wait inside an indirect buffer is not resumable here, so it
                     // runs past; resume IBs mid-way if a game turns out to wait inside one.
