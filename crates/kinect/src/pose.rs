@@ -50,9 +50,14 @@ const CLEAR: f32 = 0.8;
 /// An arm taken from the closer look stays there until the other look marks its wrist this much
 /// more clearly, so that it doesn't go back and forth.
 const KEEP_CLOSER: f32 = 0.1;
-/// The looks at a picture have to be done by then. The camera's next one comes after 33 ms, and
-/// the skeleton is still to be made from this one.
-const LOOKS_DONE: Duration = Duration::from_millis(30);
+/// Closer looks stop when a picture would take this many milliseconds with them, on average over the
+/// last pictures: the camera's next one comes after 33, and the skeleton is still to be made.
+const TOO_LATE: f32 = 30.0;
+/// They start again when it would take less than this. The arms are not in quite the same place in
+/// the two looks, so going back and forth between them would make the arms shake.
+const IN_TIME: f32 = 25.0;
+/// The most milliseconds one picture counts for, so that a second of loading doesn't stop them.
+const ONE_PICTURE: f32 = 100.0;
 /// The closer look found someone else if a shoulder is further than this from where the look at
 /// the whole person has it, in torso lengths. For the same person it is mostly 0.05.
 const SAME_SHOULDER: f32 = 0.5;
@@ -456,10 +461,25 @@ fn take_arms(far: &mut Look, near: &Look, from_closer: &mut [bool; 2]) {
     }
 }
 
-/// Whether a closer look can still be done in time, `spent` into the picture, if it takes as long
-/// as the `look` at the whole person did. Better no closer look than a picture of the camera missed.
-fn in_time(spent: Duration, look: Duration) -> bool {
-    spent + look < LOOKS_DONE
+/// Whether the closer looks keep up with the camera. Better none than pictures missed. It is about
+/// the computer and not the people, so it goes on from where it was when someone new comes.
+#[derive(Default)]
+struct Pace {
+    /// What a picture takes with closer looks, in milliseconds, over about the last ten pictures.
+    mean: Option<f32>,
+    keeps_up: bool,
+}
+
+impl Pace {
+    /// After the looks at the whole people, which took `looks` and ended `spent` into the picture:
+    /// whether to look closer too. That takes about as long again. One slow picture changes little.
+    fn keeps_up(&mut self, spent: Duration, looks: Duration) -> bool {
+        let ms = ((spent + looks).as_secs_f32() * 1000.0).min(ONE_PICTURE);
+        let mean = self.mean.map_or(ms, |mean| mean + 0.1 * (ms - mean));
+        self.mean = Some(mean);
+        self.keeps_up = mean < if self.keeps_up { TOO_LATE } else { IN_TIME };
+        self.keeps_up
+    }
 }
 
 struct Detection {
@@ -473,6 +493,7 @@ pub struct PoseEstimator {
     landmarker: Session,
     /// Look closer at the arms while a wrist is not clear, which MediaPipe doesn't do.
     pub look_closer: bool,
+    pace: Pace,
     anchors: Vec<[f32; 2]>,
     num_poses: usize,
     /// Next frame's ROI of each tracked person, with that person's smoothing.
@@ -711,6 +732,7 @@ impl PoseEstimator {
             detector,
             landmarker,
             look_closer: false,
+            pace: Pace::default(),
             anchors,
             num_poses,
             prev: Vec::new(),
@@ -929,31 +951,35 @@ impl PoseEstimator {
             self.num_poses,
             take_over,
         );
-        let mut poses = Vec::new();
-        for (roi, mut sm) in rois {
-            let before = start.elapsed();
+        let before = start.elapsed();
+        let mut looks = Vec::new();
+        for (roi, sm) in rois {
             // A person the landmarker loses drops their smoothing with their ROI.
-            if let Some(mut look) = self.landmarks(rgb, roi)? {
-                let spent = start.elapsed();
-                let closer = self.look_closer
-                    && look.clear[15].min(look.clear[16]) < CLEAR
-                    && in_time(spent, spent - before);
-                let arms = closer.then(|| upper_body(&look.pose, look.next.rot));
-                // One that fails changes nothing.
-                match arms.and_then(|arms| self.landmarks(rgb, arms).ok().flatten()) {
-                    Some(near) => take_arms(&mut look, &near, &mut sm.from_closer),
-                    None => sm.from_closer = [false; 2],
-                }
-                let Look { mut pose, next, .. } = look;
-                if self.smooth {
-                    sm.apply(&mut pose, next, ts_ms);
-                }
-                poses.push(pose);
-                if poses.len() == 1 {
-                    self.last = Some((next, frame));
-                }
-                self.prev.push((next, sm));
+            if let Some(look) = self.landmarks(rgb, roi)? {
+                looks.push((look, sm));
             }
+        }
+        let spent = start.elapsed();
+        let closer =
+            self.look_closer && !looks.is_empty() && self.pace.keeps_up(spent, spent - before);
+        let mut poses = Vec::new();
+        for (mut look, mut sm) in looks {
+            let unclear = look.clear[15].min(look.clear[16]) < CLEAR;
+            let arms = (closer && unclear).then(|| upper_body(&look.pose, look.next.rot));
+            // One that fails changes nothing.
+            match arms.and_then(|arms| self.landmarks(rgb, arms).ok().flatten()) {
+                Some(near) => take_arms(&mut look, &near, &mut sm.from_closer),
+                None => sm.from_closer = [false; 2],
+            }
+            let Look { mut pose, next, .. } = look;
+            if self.smooth {
+                sm.apply(&mut pose, next, ts_ms);
+            }
+            poses.push(pose);
+            if poses.len() == 1 {
+                self.last = Some((next, frame));
+            }
+            self.prev.push((next, sm));
         }
         Ok(poses)
     }
@@ -1098,16 +1124,31 @@ mod tests {
     }
 
     #[test]
-    fn a_closer_look_that_would_be_late_is_left_out() {
+    fn closer_looks_stop_while_they_would_be_late() {
         let ms = Duration::from_millis;
-        // On the graphics card, also with the detector before it.
-        assert!(in_time(ms(9), ms(9)));
-        assert!(in_time(ms(15), ms(10)));
-        // The models on the processor, or a game that keeps the graphics card busy.
-        assert!(!in_time(ms(24), ms(24)));
-        assert!(!in_time(ms(20), ms(12)));
-        // Quick, but this picture has already taken too long.
-        assert!(!in_time(ms(31), ms(1)));
+        let mut pace = Pace::default();
+        // A graphics card with time to spare; one slow picture, also with the detector in it.
+        assert!((0..30).all(|_| pace.keeps_up(ms(9), ms(9))));
+        assert!(pace.keeps_up(ms(60), ms(40)));
+        assert!((0..30).all(|_| pace.keeps_up(ms(9), ms(9))));
+        // A game that keeps the graphics card busy: they stop soon, and not before the limit.
+        assert!((0..60).all(|_| pace.keeps_up(ms(15), ms(14))));
+        assert!((0..30).any(|_| !pace.keeps_up(ms(20), ms(20))));
+        // Close to the limit they stay away, and come back when there is time again.
+        assert!((0..60).all(|_| !pace.keeps_up(ms(14), ms(13))));
+        assert!((0..30).any(|_| pace.keeps_up(ms(9), ms(9))));
+        // A second of loading changes nothing. If it is the first picture, or there are several, they
+        // start again by themselves within a second.
+        assert!((0..60).any(|_| pace.keeps_up(ms(9), ms(9)) && pace.mean < Some(18.5)));
+        assert!(pace.keeps_up(ms(1000), ms(990)));
+        assert!((0..30).all(|_| pace.keeps_up(ms(9), ms(9))));
+        for mut pace in [Pace::default(), pace] {
+            assert!((0..5).any(|_| !pace.keeps_up(ms(1000), ms(990))));
+            assert!((0..30).any(|_| pace.keeps_up(ms(9), ms(9))));
+        }
+        // The models on a slow processor: never.
+        let mut slow = Pace::default();
+        assert!((0..60).all(|_| !slow.keeps_up(ms(24), ms(24))));
     }
 
     #[test]
