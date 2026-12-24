@@ -53,7 +53,7 @@ cargo test --release --workspace
 
 - A bug fix or new logic comes with a test that fails without the change.
 - Two tests, `matches_mediapipe_on_recorded_frames` and `find_models_dir_locates_pose_models`, need the pose models `pose_detector.onnx` and `pose_landmarks_detector.onnx` in `models/`, which is not in git. Without them, only those two may fail.
-- GitHub runs the same three checks on every pull request, without those two tests and one of `crates/gpu` that needs `dxcompiler.dll`. It has no Kinect and no games, so it does not replace your own testing.
+- GitHub runs the same three checks on every pull request, without those two tests. It has no Kinect and no games, so it does not replace your own testing.
 - Changes to graphics, audio, input or tracking also need a real game run. Test the exact branch you send, not another build that contains the same fix.
 - Say plainly what you did not test. Never report a test you did not run.
 
