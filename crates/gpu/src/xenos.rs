@@ -7086,6 +7086,38 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_resolve_dropped_for_one_texture_is_gone_for_the_others() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x4000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        let part = [0.0, 0.0, 32.0, 32.0];
+        let to = (dest + 0x2000, 6 << 7);
+        resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), part, to);
+        let itself = fetch_8888(dest + 0x2000, 32, 32, 64, 0, IDENTITY);
+        let before = gpu.texels(&mem, itself).expect("sampled");
+        assert!(before[..4] == [255, 0, 0, 255], "the resolve");
+        assert!(
+            gpu.resolved[&(dest + 0x2000)].pending,
+            "still only on the GPU"
+        );
+        // The game writes over it, which the texture around it is the first to find.
+        mem.write_bytes(va, &[0x33; 0x4000]).expect("write");
+        let around = fetch_8888(dest, 64, 64, 64, 0, IDENTITY);
+        for f in [around, itself] {
+            let after = gpu.texels(&mem, f).expect("sampled");
+            assert!(after.iter().all(|b| *b == 0x33), "what the game wrote");
+        }
+    }
+
+    #[test]
     fn memory_below_a_kept_resolve_is_not_taken_for_a_copy_of_another() {
         let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
             return;
@@ -9543,8 +9575,9 @@ mod tests {
             ("a draw from there", draw(&ps, there, None), 2),
             ("indices from elsewhere", draw(&ps, free, Some(free)), 1),
             ("indices from there", draw(&ps, free, Some(there)), 2),
-            ("a draw with a texture", draw(&sampling, free, None), 2),
+            // Before the shader with a texture is loaded: that one is reason enough.
             ("a resolve", resolve.concat(), 2),
+            ("a draw with a texture", draw(&sampling, free, None), 2),
         ] {
             mem.write_be_u32(buf + 0x100, 5.0f32.to_bits());
             mem.write_be_u32(buf + 0x200, 5.0f32.to_bits());
