@@ -797,6 +797,10 @@ pub struct XenosRenderer {
     placeholders: [(wgpu::TextureView, u64); 3],
     /// Bumped once per swap and whenever a resolve writes back to guest memory.
     cpu_epoch: u64,
+    /// What [`Self::texture_view`] gave for a fetch and dimension, as long as `views_at` holds:
+    /// `cpu_epoch`, `looks` and `resolve_gen`. Most draws use the textures of the one before.
+    views: HashMap<([u32; 6], u32), (wgpu::TextureView, u64)>,
+    views_at: (u64, u64, u64),
     /// The last whole-surface 1x resolve as opaque RGBA8: `(RB_COPY_DEST_BASE, width, height, rgba)`.
     last_frame: Option<(u32, u32, u32, Vec<u8>)>,
     /// Resolves kept on the GPU, by physical destination (ADR-018).
@@ -1010,6 +1014,8 @@ impl XenosRenderer {
             samplers: HashMap::new(),
             placeholders,
             cpu_epoch: 1,
+            views: HashMap::new(),
+            views_at: (0, 0, 0),
             last_frame: None,
             resolved: HashMap::new(),
             under: Vec::new(),
@@ -2908,6 +2914,28 @@ impl XenosRenderer {
         f: [u32; 6],
         dim: u32,
     ) -> (wgpu::TextureView, u64) {
+        if self.views_at == (self.cpu_epoch, self.looks, self.resolve_gen)
+            && let Some(view) = self.views.get(&(f, dim))
+        {
+            return view.clone();
+        }
+        let view = self.find_texture(mem, f, dim);
+        // Finding it may have written a resolve to guest memory.
+        let now = (self.cpu_epoch, self.looks, self.resolve_gen);
+        if self.views_at != now {
+            self.views.clear();
+            self.views_at = now;
+        }
+        self.views.insert((f, dim), view.clone());
+        view
+    }
+
+    fn find_texture(
+        &mut self,
+        mem: &GuestMemory,
+        f: [u32; 6],
+        dim: u32,
+    ) -> (wgpu::TextureView, u64) {
         let base = f[1] & 0xFFFF_F000;
         let t = TextureFetch::decode(f);
         let end = base + t.guest_extent().unwrap_or(0) as u32;
@@ -3181,8 +3209,12 @@ impl XenosRenderer {
         let hit = |r: &Resolved| meet(r.range(), (lo, hi));
         // The game has written over these since.
         let live = |r: &Resolved| !(r.pending && hit(r)) || r.mark(mem) == r.mark;
+        let kept = self.resolved.len() + self.under.len();
         self.resolved.retain(|_, r| live(r));
         self.under.retain(live);
+        if self.resolved.len() + self.under.len() < kept {
+            self.views.clear();
+        }
         let mut parts = Vec::new();
         for r in (self.resolved.values().chain(&self.under)).filter(|r| r.pending && hit(r)) {
             let words = matches!(r.format(), 6 | 22 | 23);
@@ -6849,6 +6881,38 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_is_looked_up_again_after_a_resolve_or_a_hand_over() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x4000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        let part = [0.0, 0.0, 32.0, 32.0];
+        let to = (dest + 0x2000, 6 << 7);
+        resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), part, to);
+        // A texture with a kept resolve in it: every look-up has much to compare.
+        let f = fetch_8888(dest, 64, 64, 64, 0, IDENTITY);
+        let before = gpu.texels(&mem, f).expect("sampled");
+        assert_eq!(gpu.views.len(), 1);
+        assert!(gpu.texels(&mem, f).expect("sampled") == before);
+        // One more resolve into it, in the same hand-over.
+        let looks = gpu.looks;
+        resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), part, (dest, 6 << 7));
+        gpu.looks = looks;
+        assert!(gpu.texels(&mem, f).expect("sampled") != before);
+        mem.write_bytes(va, &[0x33; 0x4000]).expect("write");
+        gpu.look_again();
+        let after = gpu.texels(&mem, f).expect("sampled");
+        assert!(after.iter().all(|b| *b == 0x33), "what the game wrote");
+    }
+
+    #[test]
     fn a_kept_resolve_the_game_has_written_over_is_not_drawn_over_the_texture() {
         let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
             return;
@@ -6914,6 +6978,7 @@ mod tests {
                 );
                 let o = gpu.overlaid.get_mut(&f).expect("drawn over");
                 (o.target, o.hash, o.epoch) = (old.clone(), 0, 0);
+                gpu.look_again();
                 assert!(seen[1] == gpu.texels(&mem, f).expect("sampled"));
                 assert!(gpu.stale_textures.contains(&old.id));
             }
