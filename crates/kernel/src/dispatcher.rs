@@ -3,7 +3,7 @@
 //! those headers, and every signal and wait happens under one lock. `Ke*` calls on pointers and
 //! `Nt*` calls on handles therefore see the same objects.
 
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use xenrust_cpu::GuestMemory;
@@ -21,11 +21,8 @@ pub mod kind {
     pub const SYNCHRONIZATION_TIMER: u8 = 9;
 }
 
-const WAIT_BUCKETS: usize = 64;
-
-struct WaitCounts {
-    buckets: [u32; WAIT_BUCKETS],
-    multi: u32,
+#[derive(Default)]
+struct Waiters {
     /// Blocked threads, longest wait first.
     waiters: Vec<Waiter>,
     next_waiter: u64,
@@ -39,41 +36,14 @@ struct Waiter {
     /// What a signal gave it: the wait is over even if the object is cleared before the thread
     /// wakes, as in the NT kernel. XAudio's shutdown sets an event and clears it at once.
     taken: Option<u32>,
+    /// Its own, so that a signal wakes only the threads it gives something: games signal tens of
+    /// thousands of times a second while some 30 threads sleep.
+    wake: Arc<Condvar>,
 }
 
-impl Default for WaitCounts {
-    fn default() -> Self {
-        Self {
-            buckets: [0; WAIT_BUCKETS],
-            multi: 0,
-            waiters: Vec::new(),
-            next_waiter: 0,
-        }
-    }
-}
-
-#[inline]
-fn wait_bucket(obj: u32) -> usize {
-    ((obj >> 4).wrapping_mul(0x9E37_79B1) as usize) & (WAIT_BUCKETS - 1)
-}
-
+#[derive(Default)]
 pub struct Dispatcher {
-    lock: Mutex<WaitCounts>,
-    /// Per-object-bucket condvars for single-object waits (`objs.len() == 1`), preventing
-    /// every `set()` / `release_semaphore()` from waking all ~35 idle guest threads at once.
-    buckets: [Condvar; WAIT_BUCKETS],
-    /// Condvar for multi-object waits (`WaitForMultipleObjects`).
-    multi_cv: Condvar,
-}
-
-impl Default for Dispatcher {
-    fn default() -> Self {
-        Self {
-            lock: Mutex::new(WaitCounts::default()),
-            buckets: std::array::from_fn(|_| Condvar::new()),
-            multi_cv: Condvar::new(),
-        }
-    }
+    lock: Mutex<Waiters>,
 }
 
 /// Whether `XENRUST_WAIT_REPORT` asks for endless waits to be reported.
@@ -107,19 +77,14 @@ impl Dispatcher {
         Self::default()
     }
 
-    #[inline]
-    fn notify_obj(&self, counts: &mut WaitCounts, mem: &GuestMemory, obj: u32) {
-        for w in &mut counts.waiters {
+    fn notify_obj(&self, blocked: &mut Waiters, mem: &GuestMemory, obj: u32) {
+        for w in &mut blocked.waiters {
             if w.taken.is_none() && w.objs.contains(&obj) {
                 w.taken = take(mem, &w.objs, w.wait_all, w.thread);
+                if w.taken.is_some() {
+                    w.wake.notify_one();
+                }
             }
-        }
-        let b = wait_bucket(obj);
-        if counts.buckets[b] > 0 {
-            self.buckets[b].notify_all();
-        }
-        if counts.multi > 0 {
-            self.multi_cv.notify_all();
         }
     }
 
@@ -248,10 +213,10 @@ impl Dispatcher {
         }
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let single_bucket = (objs.len() == 1).then(|| wait_bucket(objs[0]));
-        let mut me = None;
+        let mut me: Option<(u64, Arc<Condvar>)> = None;
         loop {
-            let place = me.and_then(|id| g.waiters.iter().position(|w| w.id == id));
+            let place =
+                (me.as_ref()).and_then(|(id, _)| g.waiters.iter().position(|w| w.id == *id));
             // Guest code may also flip a header in memory without calling us, so look again and
             // never sleep long.
             let over = (place.and_then(|i| g.waiters[i].taken))
@@ -267,8 +232,8 @@ impl Dispatcher {
                 }
                 return result;
             }
-            if me.is_none() {
-                let id = g.next_waiter;
+            let (_, wake) = me.get_or_insert_with(|| {
+                let (id, wake) = (g.next_waiter, Arc::new(Condvar::new()));
                 g.next_waiter += 1;
                 g.waiters.push(Waiter {
                     id,
@@ -276,28 +241,17 @@ impl Dispatcher {
                     wait_all,
                     thread,
                     taken: None,
+                    wake: wake.clone(),
                 });
-                me = Some(id);
-            }
+                (id, wake)
+            });
             let slice = deadline.map_or(POLL, |d| {
                 d.saturating_duration_since(Instant::now()).min(POLL)
             });
-            if let Some(b) = single_bucket {
-                g.buckets[b] += 1;
-                g = self.buckets[b]
-                    .wait_timeout(g, slice)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                g.buckets[b] -= 1;
-            } else {
-                g.multi += 1;
-                g = self
-                    .multi_cv
-                    .wait_timeout(g, slice)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                g.multi -= 1;
-            }
+            g = wake
+                .wait_timeout(g, slice)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -487,7 +441,33 @@ mod tests {
     }
 
     #[test]
-    fn bucketed_dispatcher_wakes_distinct_single_and_multi_waiters() {
+    fn a_signal_wakes_its_waiter_at_once() {
+        // Not at its next look 10 ms later: two threads that take turns 200 times.
+        let (mem, o) = objects(2);
+        let d = Arc::new(Dispatcher::new());
+        for &obj in &o {
+            d.init(&mem, obj, kind::SYNCHRONIZATION_EVENT, 0);
+        }
+        let start = Instant::now();
+        let other = std::thread::spawn({
+            let (mem, d, o) = (mem.clone(), d.clone(), o.clone());
+            move || {
+                for _ in 0..200 {
+                    d.wait(&mem, &o[..1], false, 1, None);
+                    d.set(&mem, o[1]);
+                }
+            }
+        });
+        for _ in 0..200 {
+            d.set(&mem, o[0]);
+            d.wait(&mem, &o[1..], false, 2, None);
+        }
+        other.join().expect("the other thread");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn single_and_multi_waiters_wake_on_their_own_objects() {
         let (mem, o) = objects(4);
         let d = Arc::new(Dispatcher::new());
         for &obj in &o {
