@@ -377,6 +377,19 @@ struct Program {
     vfetch_slices: HashMap<u32, VertexFetchSlice>,
 }
 
+/// A whole vertex buffer staged in a batch.
+struct WholeBuffer {
+    phys: u32,
+    endian: u32,
+    words: usize,
+    /// Byte offset in `vdata_stage`.
+    at: usize,
+    /// From this byte of it on, guest memory was the same when last looked at, and when that was:
+    /// `looks` and `cpu_epoch`.
+    same_from: usize,
+    looked: (u64, u64),
+}
+
 /// Guest bytes the host GPU has a copy of, and whether they are still the same.
 #[derive(Clone, Copy, Default)]
 struct Watched {
@@ -744,9 +757,10 @@ pub struct XenosRenderer {
     vdata_stage: Vec<u8>,
     /// Slices this batch already has in `vdata_buf` -> their byte offset.
     vdata_reuse: HashMap<VertexSlice, usize>,
-    /// Whole vertex buffers staged in this batch, whose ends other draws read: `(phys, endian,
-    /// words, byte offset in vdata_stage)`.
-    vdata_whole: Vec<(u32, u32, usize, usize)>,
+    /// Whole vertex buffers staged in this batch, whose ends other draws read.
+    vdata_whole: Vec<WholeBuffer>,
+    /// Counts the calls of [`Self::look_again`].
+    looks: u64,
     /// What each slice held when last drawn and, once seen twice alike, its offset in the
     /// static part of `vdata_buf`. Then the batch that checked it.
     vdata_static: HashMap<VertexSlice, (Watched, Option<usize>, u64)>,
@@ -967,6 +981,7 @@ impl XenosRenderer {
             shaders: HashMap::new(),
             vdata_reuse: HashMap::new(),
             vdata_whole: Vec::new(),
+            looks: 0,
             vdata_static: HashMap::new(),
             static_len: 0,
             d24s8_clear_ps: (
@@ -1029,7 +1044,14 @@ impl XenosRenderer {
     ) {
         let vh = if vs.is_empty() { 0 } else { hash_words(vs) };
         let ph = if ps.is_empty() { 0 } else { hash_words(ps) };
+        self.look_again();
         self.draw_with_hints(regs, mem, call, vs, ps, vh, ph, 0);
+    }
+
+    /// The game may have written new vertices over those looked at before: it handed over commands,
+    /// or the commands waited for it. What the next ones draw is in guest memory by now.
+    pub fn look_again(&mut self) {
+        self.looks += 1;
     }
 
     /// One `DRAW_INDX` with precomputed shader hashes and an ALU-constants generation tag from
@@ -1390,17 +1412,35 @@ impl XenosRenderer {
 
     /// Where the end of a buffer from `phys` on already lies in this batch: a game that keeps the
     /// vertices of many small draws in one buffer gives each draw all the rest of it. Not where the
-    /// game has written there since.
-    fn staged_end(&self, mem: &GuestMemory, phys: u32, endian: u32, words: usize) -> Option<usize> {
+    /// game has written there since. Each part is compared once until [`Self::look_again`]:
+    /// hundreds of draws that each compare the rest of 2 MiB take most of a second.
+    fn staged_end(
+        &mut self,
+        mem: &GuestMemory,
+        phys: u32,
+        endian: u32,
+        words: usize,
+    ) -> Option<usize> {
         let end = phys as usize + words * 4;
-        let &(from, _, _, at) = self.vdata_whole.iter().rev().find(|&&(from, e, n, _)| {
-            e == endian
-                && from <= phys
-                && (phys - from).is_multiple_of(4)
-                && from as usize + n * 4 >= end
+        let whole = self.vdata_whole.iter_mut().rev().find(|b| {
+            b.endian == endian
+                && b.phys <= phys
+                && (phys - b.phys).is_multiple_of(4)
+                && b.phys as usize + b.words * 4 >= end
         })?;
-        let at = at + (phys - from) as usize;
-        let staged = self.vdata_stage.get(at..at + words * 4)?;
+        let skip = (phys - whole.phys) as usize;
+        let at = whole.at + skip;
+        let looked = (self.looks, self.cpu_epoch);
+        let same_from = if whole.looked == looked {
+            whole.same_from
+        } else {
+            usize::MAX
+        };
+        let to = same_from.min(skip + words * 4);
+        if to <= skip {
+            return Some(at);
+        }
+        let staged = self.vdata_stage.get(at..whole.at + to)?;
         let mut now = [0u8; 16 * 1024];
         let same = staged.chunks(now.len()).enumerate().all(|(i, was)| {
             let now = &mut now[..was.len()];
@@ -1408,6 +1448,10 @@ impl XenosRenderer {
             texture::swap_endian(now, endian);
             *now == *was
         });
+        // Only what reaches the end, or what was the same already, is the same from here on.
+        if same && (to == same_from || to == whole.words * 4) {
+            (whole.same_from, whole.looked) = (skip, looked);
+        }
         same.then_some(at)
     }
 
@@ -1902,7 +1946,14 @@ impl XenosRenderer {
                 texture::swap_endian(dst, p.endian);
                 if p.word_count >= least {
                     if p.start_word == 0 {
-                        (self.vdata_whole).push((p.phys, p.endian, p.word_count, start));
+                        self.vdata_whole.push(WholeBuffer {
+                            phys: p.phys,
+                            endian: p.endian,
+                            words: p.word_count,
+                            at: start,
+                            same_from: 0,
+                            looked: (self.looks, self.cpu_epoch),
+                        });
                     }
                     self.vdata_reuse.insert(key, start);
                 }
@@ -7098,6 +7149,148 @@ mod tests {
             (4000 + 3994) * 8 * 4,
             "a changed end goes up again"
         );
+
+        // Draws the game handed over together compare each part once, wherever they start.
+        let hashes = (hash_words(&vs), hash_words(&ps));
+        let mut sent = gpu.stats.vertex_bytes;
+        gpu.look_again();
+        for (skip, changed, name) in [
+            (3000, None, "the last quarter is the same"),
+            (3500, Some(3999), "looked at already"),
+            (2000, None, "only what is before it is looked at"),
+            (2500, None, "all of it was looked at"),
+            (1000, Some(1500), "a change before it is seen"),
+        ] {
+            if let Some(v) = changed {
+                mem.write_be_u32(vb + v * 32, 2.0f32.to_bits());
+            }
+            rest(&mut r, skip);
+            gpu.draw_with_hints(&r, &mem, &call, &vs, &ps, hashes.0, hashes.1, 0);
+            if skip == 1000 {
+                sent += (4000 - 1000) * 8 * 4;
+            }
+            assert_eq!(gpu.stats.vertex_bytes, sent, "{name}");
+        }
+        // The next commands may draw what was written since.
+        mem.write_be_u32(vb + 3999 * 32, 3.0f32.to_bits());
+        gpu.look_again();
+        rest(&mut r, 3700);
+        gpu.draw_with_hints(&r, &mem, &call, &vs, &ps, hashes.0, hashes.1, 0);
+        assert_eq!(
+            gpu.stats.vertex_bytes,
+            sent + 300 * 8 * 4,
+            "new commands look again"
+        );
+        // A draw that ends before a change says nothing about what comes after it.
+        sent = gpu.stats.vertex_bytes;
+        gpu.look_again();
+        mem.write_be_u32(vb + 3900 * 32, 4.0f32.to_bits());
+        rest(&mut r, 3720);
+        r[0x4801] = 2 | (140 * 8) << 2;
+        gpu.draw_with_hints(&r, &mem, &call, &vs, &ps, hashes.0, hashes.1, 0);
+        assert_eq!(gpu.stats.vertex_bytes, sent, "the same up to its end");
+        rest(&mut r, 3705);
+        gpu.draw_with_hints(&r, &mem, &call, &vs, &ps, hashes.0, hashes.1, 0);
+        assert_eq!(
+            gpu.stats.vertex_bytes,
+            sent + 295 * 8 * 4,
+            "a change after a shorter draw"
+        );
+    }
+
+    #[test]
+    fn vertices_are_looked_at_again_after_a_hand_over_or_a_wait_for_the_game() {
+        use crate::pm4::{CommandProcessor, make_packet_type0, make_packet_type3, pm4_op, reg};
+        let Ok(gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let mut cp = CommandProcessor::new();
+        cp.renderer = Some(Box::new(gpu));
+        let vb = mem.alloc_physical(0x2_0000, 0x1000).expect("vb");
+        let phys = GuestMemory::virtual_to_physical(vb);
+        let ready = mem.alloc_physical(0x1000, 0x1000).expect("ready");
+        mem.write_be_u32(ready, 1);
+        // As above, the first write of r0 makes the draws read the whole buffer.
+        let mut r0_write = mov(0, 0);
+        r0_write[0] &= !(1 << 15);
+        let code = [r0_write, vfetch(1, 8, 0), mov(62, 1), mov(0, 1)];
+        let vs = shader(4, 0b0100, &code);
+        let ps = shader(1, 0, &[mov(0, 0)]);
+        let set = |reg: usize, value: u32| [make_packet_type0(reg as u16, 1, false), value];
+        let mut start = Vec::new();
+        for (stage, code) in [(0, &vs), (1, &ps)] {
+            let n = code.len() as u32;
+            start.push(make_packet_type3(pm4_op::IM_LOAD_IMMEDIATE, n as u16 + 2));
+            start.extend([stage, n]);
+            start.extend(code);
+        }
+        for (reg, value) in [
+            (RB_SURFACE_INFO, 64),
+            (RB_COLOR_MASK, 0xF),
+            (RB_BLENDCONTROL0, 1 | 1 << 16),
+            (PA_SC_WINDOW_SCISSOR_BR, 64 | 64 << 16),
+            (PA_SC_SCREEN_SCISSOR_BR, 8192 | 8192 << 16),
+            (PA_SU_VTX_CNTL, 1),
+            (RB_COLORCONTROL, 7),
+            (RB_MODECONTROL, 4),
+        ] {
+            start.extend(set(reg, value));
+        }
+        cp.execute_slice(&start, &mem);
+        let ring = mem.alloc_physical(0x1000, 0x1000).expect("ring");
+        cp.initialize_ring_buffer(GuestMemory::virtual_to_physical(ring), 9);
+        // Each time the last vertex changes first, then `between` runs and the rest is drawn,
+        // from the ring if the game is to hand it over.
+        let mut skip = 0;
+        let mut sent = |value: u32, between: &[u32], hand_over: bool| {
+            mem.write_be_u32(vb + 3999 * 32, value);
+            let mut words = between.to_vec();
+            words.extend(set(FETCH_CONSTS, (phys + skip * 32) | 3));
+            words.extend(set(FETCH_CONSTS + 1, 2 | ((4000 - skip) * 8) << 2));
+            words.push(make_packet_type3(pm4_op::DRAW_INDX, 2));
+            words.extend([0, 4 | 2 << 6 | 3 << 16]);
+            if hand_over {
+                for (i, &w) in words.iter().enumerate() {
+                    mem.write_be_u32(ring + i as u32 * 4, w);
+                }
+                let wptr = 0x7FC8_0000 + reg::CP_RB_WPTR as u32 * 4;
+                cp.mmio_write32(wptr, words.len() as u32, &mem);
+            } else {
+                cp.execute_slice(&words, &mem);
+            }
+            skip += 100;
+            let stats = &mut cp.renderer.as_mut().expect("renderer").stats;
+            std::mem::take(&mut stats.vertex_bytes) / 32
+        };
+        // wait_info: function 3 = equal, 0x10 = memory; endian 2 = 8in32.
+        let wait = |info: u32, addr: u32, value: u32| {
+            let op = make_packet_type3(pm4_op::WAIT_REG_MEM, 5);
+            [op, info, addr, value, !0, 0]
+        };
+        let memory = wait(0x13, GuestMemory::virtual_to_physical(ready) | 2, 1);
+        let register = wait(3, RB_MODECONTROL as u32, 4);
+        let interrupt = [make_packet_type3(pm4_op::INTERRUPT, 1), 1];
+        assert_eq!(sent(1, &[], false), 4000);
+        assert_eq!(sent(2, &[], false), 0, "looked at already");
+        assert_eq!(
+            sent(3, &register, false),
+            0,
+            "registers do not change while the commands run"
+        );
+        assert_eq!(
+            sent(4, &memory, false),
+            3700,
+            "a wait for the game, met at once"
+        );
+        assert_eq!(
+            sent(5, &interrupt, false),
+            3600,
+            "the game's interrupt handler"
+        );
+        assert_eq!(sent(6, &[], true), 3500, "new commands");
+        assert_eq!(cp.renderer.as_ref().expect("renderer").stats.draws, 6);
     }
 
     #[test]
