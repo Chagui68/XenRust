@@ -320,6 +320,29 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
         }
         return Some(out);
     }
+    if t.format == 6 && !t.tiled && t.dimension <= 1 {
+        // Rows of whole texels, like the camera's colour picture: only the order of the bytes
+        // differs, so it is looked up once. That is quicker than starting threads.
+        let mut order = [0u8, 1, 2, 3];
+        swap_endian(&mut order, t.endian);
+        // For each channel: the bit its byte starts at, and whether it is a byte at all.
+        let order = swizzle(order, t.swizzle, 4, 5).map(|from| (u32::from(from & 3) * 8, from < 4));
+        let ones = u32::from_le_bytes(swizzle([0; 4], t.swizzle, 0, 255));
+        let [r, g, b, a] = order.map(|(at, byte)| (at, if byte { 0xFF } else { 0 }));
+        let row_bytes = (t.pitch.max(t.width) as usize * 4).next_multiple_of(256);
+        let (ox, oy) = t.base_offset(1);
+        for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
+            let at = (y + oy as usize) * row_bytes + ox as usize * 4;
+            let src = data.get(at..).unwrap_or_default();
+            let texels = src.as_chunks::<4>().0.iter();
+            for (px, texel) in row.as_chunks_mut::<4>().0.iter_mut().zip(texels) {
+                let v = u32::from_le_bytes(*texel);
+                let of = |(at, byte): (u32, u32)| v >> at & byte;
+                *px = (of(r) | of(g) << 8 | of(b) << 16 | of(a) << 24 | ones).to_le_bytes();
+            }
+        }
+        return Some(out);
+    }
     let (bw, bpb_log2) = t.block()?;
     // Large 2D textures (e.g. 512x512..2048x2048 DXT1/DXT5/RGBA8 loaded at song scene changes):
     // decode horizontal block strips in parallel across CPU cores to eliminate scene-cut hitches.
@@ -1491,6 +1514,55 @@ mod tests {
                 par, scalar,
                 "parallel decode mismatch for fmt={format} tiled={tiled} {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn linear_8888_fast_path_matches_for_each_block() {
+        let bgr1 = 2 | (1 << 3) | (5 << 9);
+        for &(packed, w, h) in &[
+            (false, 640u32, 480u32),
+            (false, 37, 5),
+            (true, 16, 16),
+            (true, 32, 16),
+        ] {
+            for (endian, swz) in (0..4).flat_map(|e| [0x688, bgr1, 4 << 3].map(|s| (e, s))) {
+                let t = TextureFetch {
+                    format: 6,
+                    endian,
+                    tiled: false,
+                    pitch: w.next_multiple_of(32),
+                    width: w,
+                    height: h,
+                    depth: 1,
+                    dimension: 1,
+                    swizzle: swz,
+                    packed_mips: packed,
+                    ..TextureFetch::default()
+                };
+                let ext = t.guest_extent().expect("8888 extent");
+                let all: Vec<u8> = (0..ext)
+                    .map(|i| ((i * 53 + i / 251) & 0xFF) as u8)
+                    .collect();
+                // Also with the end missing, in the middle of a row.
+                for data in [&all[..], &all[..ext * 2 / 3 + 2]] {
+                    let fast = to_rgba8(data, &t).expect("fast 8888");
+                    let mut slow = vec![0u8; (w * h * 4) as usize];
+                    for_each_block(data, &t, |(x, _), y, _z, b| {
+                        slow[(y * w as usize + x) * 4..][..4].copy_from_slice(&swizzle(
+                            super::texel(t.format, b),
+                            t.swizzle,
+                            0,
+                            255,
+                        ));
+                    })
+                    .unwrap();
+                    assert!(
+                        fast == slow,
+                        "mismatch endian={endian} swizzle={swz:#x} packed={packed} {w}x{h}"
+                    );
+                }
+            }
         }
     }
 
