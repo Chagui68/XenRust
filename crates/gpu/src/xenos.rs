@@ -609,6 +609,14 @@ type Part = (u64, [u32; 4]);
 /// the format of the texture it is drawn on.
 type OverlayKey = (u32, u32, u32, bool, wgpu::TextureFormat);
 
+/// Where a resolve stays on the GPU: in a texture of its own, or in the one kept for a base
+/// address, from a texel of it on.
+#[derive(Clone, Copy)]
+enum Place {
+    Own,
+    Part(u32, (u32, u32)),
+}
+
 /// A resolve kept on the GPU (ADR-018): the render target rectangle, not yet in guest memory
 /// while `pending`.
 #[derive(Clone)]
@@ -3848,21 +3856,27 @@ impl XenosRenderer {
             );
             self.snapshot(name, target, hr[2], hr[3]);
         }
-        match &color {
-            Some(target)
-                if (cc >> 20) & 3 <= 1
-                    && !self.readback_resolves
-                    && (target.tex.format() == wgpu::TextureFormat::Rgba8Unorm
-                        && self.keeps_on_gpu(regs, &[2, 3, 6], rect)
-                        || self
-                            .device
-                            .features()
-                            .contains(wgpu::Features::FLOAT32_FILTERABLE)
-                            && self.keeps_on_gpu(regs, &[7, 24, 26, 36], rect)) =>
-            {
-                self.resolve_on_gpu(mem, regs, target, rect, (sx, sy));
+        let formats: &[u32] = match &color {
+            _ if (cc >> 20) & 3 > 1 || self.readback_resolves => &[],
+            None if src == 4 && sx * sy == 1 => &[6, 22, 23],
+            None => &[],
+            Some(target) => match (
+                target.tex.format() == wgpu::TextureFormat::Rgba8Unorm,
+                (self.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE),
+            ) {
+                (true, true) => &[2, 3, 6, 7, 24, 26, 36],
+                (true, false) => &[2, 3, 6],
+                (false, true) => &[7, 24, 26, 36],
+                (false, false) => &[],
+            },
+        };
+        let depth_info = color.is_none().then_some(regs[RB_DEPTH_INFO]);
+        let place = self.keeps_on_gpu(mem, regs, formats, rect, depth_info);
+        match (&color, place) {
+            (Some(target), Some(place)) => {
+                self.resolve_on_gpu(mem, regs, target, rect, (sx, sy), place);
             }
-            Some(target) if (cc >> 20) & 3 <= 1 => {
+            (Some(target), None) if (cc >> 20) & 3 <= 1 => {
                 self.make_way(mem, regs, rect);
                 let (bytes, format) = self.read_back_raw(target, hr);
                 let write = Instant::now();
@@ -3887,19 +3901,14 @@ impl XenosRenderer {
                 }
                 self.cpu_epoch += 1;
             }
-            Some(_) => {}
-            None if src == 4
-                && (cc >> 20) & 3 <= 1
-                && !self.readback_resolves
-                && sx * sy == 1
-                && self.keeps_on_gpu(regs, &[6, 22, 23], rect) =>
-            {
+            (Some(_), None) => {}
+            (None, Some(place)) => {
                 let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
-                let reuse = self.resolved_target(regs, rect, wgpu::TextureFormat::Rg32Uint);
+                let reuse = self.resolved_target(regs, rect, wgpu::TextureFormat::Rg32Uint, place);
                 let copy = self.extract_depth(&depth, rect, reuse);
-                self.keep_resolve(mem, regs, copy, rect, Some(regs[RB_DEPTH_INFO]));
+                self.keep_resolve(mem, regs, copy, rect, depth_info, place);
             }
-            None if src == 4 && (cc >> 20) & 3 <= 1 => {
+            (None, None) if src == 4 && (cc >> 20) & 3 <= 1 => {
                 self.make_way(mem, regs, rect);
                 let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
                 let raw = self.read_back_depth(&depth, hr);
@@ -3912,8 +3921,8 @@ impl XenosRenderer {
                 }
                 self.cpu_epoch += 1;
             }
-            None if src == 4 => {}
-            None => self.skip("resolve source"),
+            (None, None) if src == 4 => {}
+            (None, None) => self.skip("resolve source"),
         }
         if cc & 1 << 8 != 0
             && let Some(target) = &color
@@ -3986,22 +3995,80 @@ impl XenosRenderer {
         self.stats.resolves += 1;
     }
 
-    /// Whether a resolve can stay on the GPU (ADR-018): a copy of a whole texture to one of
-    /// `formats`.
-    fn keeps_on_gpu(&self, regs: &[u32], formats: &[u32], rect: [u32; 4]) -> bool {
+    /// Where on the GPU a resolve to one of `formats` can stay (ADR-018): it is a whole texture, or
+    /// a part of one kept there.
+    fn keeps_on_gpu(
+        &self,
+        mem: &GuestMemory,
+        regs: &[u32],
+        formats: &[u32],
+        rect: [u32; 4],
+        depth: Option<u32>,
+    ) -> Option<Place> {
         let info = regs[RB_COPY_DEST_INFO];
         let exp_bias = ((info >> 16) as i32) << 26 >> 26;
+        if !formats.contains(&((info >> 7) & 0x3F))
+            || exp_bias != 0 && wide_format((info >> 7) & 0x3F).is_none()
+            || info & 7 > 3
+        {
+            None
+        } else if self.is_whole(regs, rect) {
+            Some(Place::Own)
+        } else {
+            self.kept_around(mem, regs, rect, depth)
+        }
+    }
+
+    /// Whether a resolve is a texture of its own, as far as one can tell.
+    fn is_whole(&self, regs: &[u32], rect: [u32; 4]) -> bool {
         let base = resolve_dest(regs, rect);
         // Away from the render target's origin it may be a part of a texture already kept.
         let part_of_another = |r: &Resolved| r.range().0 < base && base < r.range().1;
-        formats.contains(&((info >> 7) & 0x3F))
-            && (exp_bias == 0 || wide_format((info >> 7) & 0x3F).is_some())
-            && info & 7 <= 3
-            && rect[0].is_multiple_of(32)
+        rect[0].is_multiple_of(32)
             && rect[1].is_multiple_of(32)
             && base & 0xFFF == 0
             && rect[2] - rect[0] <= (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32)
             && ((rect[0], rect[1]) == (0, 0) || !self.resolved.values().any(part_of_another))
+    }
+
+    /// The kept resolve that a resolve writes a part of, if the two have the same layout and
+    /// nothing has been written there in between.
+    fn kept_around(
+        &self,
+        mem: &GuestMemory,
+        regs: &[u32],
+        rect: [u32; 4],
+        depth: Option<u32>,
+    ) -> Option<Place> {
+        let (base, info) = (resolve_dest(regs, rect), kept_info(regs));
+        let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32);
+        let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+        if dest_bpp_log2((info >> 7) & 0x3F) != Some(2) {
+            return None;
+        }
+        // The depth's own format, or nothing for a colour.
+        let kind = |depth: Option<u32>| depth.map(|info| (info >> 16) & 3);
+        let place = |r: &Resolved| {
+            let offset = base.checked_sub(r.dest[0])?;
+            if !r.pending
+                || !offset.is_multiple_of(4096)
+                || (r.pitch, r.dest[2], kind(r.depth)) != (pitch, info, kind(depth))
+            {
+                return None;
+            }
+            let (tile, across) = (offset / 4096, pitch / 32);
+            let x = tile % across * 32 + rect[0] % 32;
+            let y = tile / across * 32 + rect[1] % 32;
+            (x + w <= r.w && y + h <= r.h).then_some((x, y))
+        };
+        let (r, at) = (self.resolved.values())
+            .filter_map(|r| Some((r, place(r)?)))
+            .max_by_key(|(r, _)| r.generation)?;
+        let newer = |o: &Resolved| {
+            o.generation > r.generation && meet(o.range(), r.range()) && share(o.shape(), r.shape())
+        };
+        let in_between = self.resolved.values().chain(&self.under).any(newer);
+        (!in_between && r.mark(mem) == r.mark).then_some(Place::Part(r.dest[0], at))
     }
 
     /// The texture already kept for this resolve's destination, if it fits again.
@@ -4010,9 +4077,11 @@ impl XenosRenderer {
         regs: &[u32],
         rect: [u32; 4],
         format: wgpu::TextureFormat,
+        place: Place,
     ) -> Option<Target> {
         self.resolved
             .get(&resolve_dest(regs, rect))
+            .filter(|_| matches!(place, Place::Own))
             .filter(|r| {
                 let size = (rect[2] - rect[0], rect[3] - rect[1]);
                 let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32);
@@ -4045,7 +4114,7 @@ impl XenosRenderer {
         self.resolved.retain(|_, r| !meet(r.range(), written));
     }
 
-    /// Records `target` as what the resolve's destination holds.
+    /// Records `target` as what the resolve's destination holds, or as a part of what it holds.
     fn keep_resolve(
         &mut self,
         mem: &GuestMemory,
@@ -4053,14 +4122,24 @@ impl XenosRenderer {
         target: Target,
         rect: [u32; 4],
         depth: Option<u32>,
+        place: Place,
     ) {
         self.resolve_gen += 1;
-        let base = resolve_dest(regs, rect);
-        let mut info = regs[RB_COPY_DEST_INFO];
-        if wide_format((info >> 7) & 0x3F).is_some() {
-            // `convert` has swapped red and blue and applied the exponent bias.
-            info &= !(1 << 24 | 0x3F << 16);
+        if let Place::Part(base, (x, y)) = place
+            && let Some(kept) = self.resolved.get_mut(&base)
+        {
+            let device = &self.device;
+            let encoder = self
+                .encoder
+                .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+            let mut to = kept.target.tex.as_image_copy();
+            (to.origin.x, to.origin.y) = (x, y);
+            encoder.copy_texture_to_texture(target.tex.as_image_copy(), to, target.tex.size());
+            kept.generation = self.resolve_gen;
+            return;
         }
+        let base = resolve_dest(regs, rect);
+        let info = kept_info(regs);
         let mut r = Resolved {
             target,
             depth,
@@ -4095,6 +4174,7 @@ impl XenosRenderer {
         target: &Target,
         rect: [u32; 4],
         samples: (u32, u32),
+        place: Place,
     ) {
         self.encode_pending_draws();
         let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
@@ -4107,7 +4187,7 @@ impl XenosRenderer {
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST;
         let copy = self
-            .resolved_target(regs, rect, format)
+            .resolved_target(regs, rect, format, place)
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
         if samples != (1, 1) || wide.is_some() {
             let exp_bias = ((info >> 16) as i32) << 26 >> 26;
@@ -4118,7 +4198,7 @@ impl XenosRenderer {
                 (rect[0], rect[1]),
                 (samples.0, samples.1, to),
             );
-            return self.keep_resolve(mem, regs, copy, rect, None);
+            return self.keep_resolve(mem, regs, copy, rect, None, place);
         }
         let device = &self.device;
         let encoder = self
@@ -4135,7 +4215,7 @@ impl XenosRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.keep_resolve(mem, regs, copy, rect, None);
+        self.keep_resolve(mem, regs, copy, rect, None, place);
     }
 
     /// Fills `dst` with the pixels of `src` from `origin` on, each the average of its samples,
@@ -4349,7 +4429,8 @@ struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat)
                 wgpu::TextureFormat::Rg32Uint,
                 wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
             )
         });
         let encoder = self
@@ -4543,6 +4624,17 @@ fn resolve_dest(regs: &[u32], rect: [u32; 4]) -> u32 {
         pitch,
         bpp_log2,
     ))
+}
+
+/// `RB_COPY_DEST_INFO` as [`Resolved::dest`] has it.
+fn kept_info(regs: &[u32]) -> u32 {
+    let info = regs[RB_COPY_DEST_INFO];
+    if wide_format((info >> 7) & 0x3F).is_some() {
+        // `convert` has swapped red and blue and applied the exponent bias.
+        info & !(1 << 24 | 0x3F << 16)
+    } else {
+        info
+    }
 }
 
 /// The `(depth, stencil)` texels of an `Rg32Uint` depth extraction.
@@ -6805,6 +6897,107 @@ mod tests {
         let f = fetch_8888(dest, 32, 64, 64, 0, IDENTITY);
         assert!(gpu.texels(&mem, f).is_some());
         assert!(gpu.resolved[&dest].pending, "not read back");
+    }
+
+    #[test]
+    fn a_part_of_a_kept_resolve_is_copied_into_it_on_the_gpu() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        for i in 0..3 {
+            mem.write_be_u32(vb + i * 32 + 8, 0.25f32.to_bits());
+        }
+        r[RB_DEPTH_INFO] = 0x100;
+        r[RB_DEPTHCONTROL] = 2 | 4 | 7 << 4;
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        const SWAP: u32 = 1 << 24;
+        let whole = ([0, 0, 64, 64], 0, 6 << 7);
+        // Kinect Sports: all of a surface, then its lower rows once more. They begin inside a
+        // tile, and come from higher up here so that they differ.
+        let lower = ([0, 8, 64, 32], 0x2000, 6 << 7);
+        // What is resolved (render target rectangle, where to, format), whether the game writes
+        // there before the last one, and whether all of it stays on the GPU.
+        let cases = [
+            ("the lower rows", vec![whole, lower], false, true),
+            ("twice", vec![whole, lower, lower], false, true),
+            (
+                "the middle of one tile",
+                vec![whole, ([8, 8, 24, 24], 0x3000, 6 << 7)],
+                false,
+                true,
+            ),
+            (
+                "whole tiles from elsewhere",
+                vec![whole, ([32, 0, 64, 32], 0x1000, 6 << 7)],
+                false,
+                true,
+            ),
+            (
+                "red and blue the other way",
+                vec![whole, ([0, 8, 64, 32], 0x2000, 6 << 7 | SWAP)],
+                false,
+                false,
+            ),
+            (
+                "over a newer one",
+                vec![whole, ([0, 0, 64, 32], 0x2000, 6 << 7 | SWAP), lower],
+                false,
+                false,
+            ),
+            (
+                "past its end",
+                vec![([0, 0, 64, 48], 0, 6 << 7), lower],
+                false,
+                false,
+            ),
+            ("the game wrote there", vec![whole, lower], true, false),
+        ];
+        for source in [0, 4] {
+            for (what, steps, written, kept) in &cases {
+                let what = format!("{what}, source {source}");
+                let mut seen = Vec::new();
+                for readback in [true, false] {
+                    gpu.sync_resolves(&mem);
+                    gpu.resolved.clear();
+                    gpu.readback_resolves = readback;
+                    mem.write_bytes(va, &[0x5A; 0x8000]).expect("write");
+                    gpu.cpu_epoch += 1;
+                    let f = fetch_8888(dest, 64, 64, 64, 0, IDENTITY);
+                    for (k, &(rect, to, info)) in steps.iter().enumerate() {
+                        if *written && k + 1 == steps.len() {
+                            mem.write_bytes(va, &[0x77; 0x8000]).expect("write");
+                            gpu.cpu_epoch += 1;
+                        }
+                        // The texture as it was must not be taken for the new one.
+                        let _ = gpu.texels(&mem, f);
+                        let to = dest + to - texture::tiled_2d(rect[0] & !31, 0, 64, 2);
+                        let rect = rect.map(|v| v as f32);
+                        let shaders = (&vs[..], &ps[..]);
+                        resolve_rect_from(&mut gpu, &mem, &r, shaders, source, rect, (to, info));
+                    }
+                    let bytes = || {
+                        let mut bytes = vec![0; 0x4000];
+                        mem.read_bytes_into(va, &mut bytes);
+                        bytes
+                    };
+                    if !readback && *kept {
+                        assert!(bytes().iter().all(|&b| b == 0x5A), "{what}: not read back");
+                    }
+                    let shown = gpu.texels(&mem, f).expect("sampled");
+                    gpu.sync_resolves(&mem);
+                    seen.push((shown, bytes()));
+                }
+                assert!(seen[0].0 == seen[1].0, "{what}: shown");
+                assert!(seen[0].1 == seen[1].1, "{what}: in memory");
+            }
+        }
     }
 
     #[test]
