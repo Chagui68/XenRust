@@ -3,12 +3,15 @@
 
 use std::sync::mpsc::{Receiver, Sender as Channel, SyncSender, channel, sync_channel};
 
+/// Gets the submission of the batch's commands, if it had any.
+pub type Then = Box<dyn FnOnce(Option<wgpu::SubmissionIndex>) + Send>;
+
 /// What a batch needs written to its arenas, its commands, and what to do once they are sent.
 pub struct Batch {
     /// Arena number, buffer and bytes.
     pub writes: Vec<(usize, wgpu::Buffer, Vec<u8>)>,
     pub commands: Option<wgpu::CommandEncoder>,
-    pub then: Option<Box<dyn FnOnce() + Send>>,
+    pub then: Option<Then>,
 }
 
 /// Batches may wait in line, so that a slow one does not hold the guest, but not pile up.
@@ -31,11 +34,10 @@ impl Sender {
                     queue.write_buffer(&buffer, 0, &bytes);
                     let _ = used.send((arena, bytes));
                 }
-                if let Some(commands) = batch.commands {
-                    queue.submit(Some(commands.finish()));
-                }
+                let sent =
+                    (batch.commands).and_then(|commands| queue.submit(Some(commands.finish())));
                 if let Some(then) = batch.then {
-                    then();
+                    then(sent);
                 }
             }
         };
@@ -62,7 +64,7 @@ impl Sender {
         self.send(Batch {
             writes: Vec::new(),
             commands: None,
-            then: Some(Box::new(move || {
+            then: Some(Box::new(move |_| {
                 let _ = done.send(());
             })),
         });

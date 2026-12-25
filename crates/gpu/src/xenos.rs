@@ -519,6 +519,8 @@ struct SwapSlot {
     h: u32,
     row: u32,
     rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    /// The submission that fills `buf`, once it is with the host GPU.
+    sent: Option<std::sync::mpsc::Receiver<Option<wgpu::SubmissionIndex>>>,
 }
 
 type BindGroupKey = (u64, u64, Vec<(u32, u64, u32)>);
@@ -1243,6 +1245,7 @@ impl XenosRenderer {
                 h,
                 row,
                 rx: None,
+                sent: None,
             });
         }
         self.encode_pending_draws();
@@ -1275,11 +1278,14 @@ impl XenosRenderer {
         let (tx, rx) = std::sync::mpsc::channel();
         let slot = self.swap_slots[idx].as_mut().unwrap();
         slot.rx = Some(rx);
+        let (at, sent) = std::sync::mpsc::channel();
+        slot.sent = Some(sent);
         let buf = slot.buf.clone();
-        self.submit_then(Some(Box::new(move || {
+        self.submit_then(Some(Box::new(move |submission| {
             buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
+            let _ = at.send(submission);
         })));
     }
 
@@ -1291,8 +1297,12 @@ impl XenosRenderer {
             Ok(res) => res,
             Err(_) => {
                 let wait = Instant::now();
-                self.sender.wait();
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                // Its own submission, not the newest: that one has the picture after this.
+                let submission_index = slot.sent.take().and_then(|s| s.recv().ok()).flatten();
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index,
+                    timeout: None,
+                });
                 *self.stats.time.entry("gpu wait").or_default() += wait.elapsed();
                 rx.recv().unwrap_or(Ok(()))
             }
@@ -1391,7 +1401,7 @@ impl XenosRenderer {
     }
 
     /// The same, and runs `then` once they are with the host GPU.
-    fn submit_then(&mut self, then: Option<Box<dyn FnOnce() + Send>>) {
+    fn submit_then(&mut self, then: Option<crate::sender::Then>) {
         self.encode_pending_draws();
         self.last_consts_gen = None;
         self.vdata_reuse.clear();
@@ -5950,6 +5960,35 @@ mod tests {
         let _ = gpu.texels(&mem, fetch_8888(dest, 16, 16, 64, 0, IDENTITY));
         gpu.sync_resolves(&mem);
         assert_eq!(mem.read_bytes(va, 0x1000), picture);
+    }
+
+    #[test]
+    fn swaps_show_every_picture_in_order() {
+        let Some((mut gpu, mem, vb, r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(dest);
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        let mut shown = Vec::new();
+        for red in 1..=6u8 {
+            for i in 0..3 {
+                let value = f32::from(red * 40) / 255.0;
+                mem.write_be_u32(vb + (i * 8 + 4) * 4, value.to_bits());
+            }
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+            // The first comes at once, the others a swap later.
+            if let Some((w, _, rgba)) = gpu.take_frame(dest) {
+                shown.push(rgba[(4 * w as usize + 4) * 4] / 40);
+            }
+        }
+        assert_eq!(shown, [1, 2, 3, 4, 5]);
     }
 
     #[test]
