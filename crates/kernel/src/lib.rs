@@ -295,6 +295,38 @@ mod tests {
         p
     }
 
+    #[test]
+    fn a_page_or_more_from_the_pool_starts_on_a_page() {
+        let root = test_save_root("pool");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let out = guest_bytes(&rt, &[0; 4]);
+        // ExAllocatePool, ExAllocatePoolWithTag, ExAllocatePoolTypeWithTag; XamAlloc.
+        for (module, ordinal) in [(0, 0x0009), (0, 0x000A), (0, 0x000B), (1, 0x01EA)] {
+            let mut alloc = |size: u64| {
+                let args = if module == 0 {
+                    [size, 0, 0]
+                } else {
+                    [0, size, out.into()]
+                };
+                ctx.r[3..6].copy_from_slice(&args);
+                rt.handle_import(&mut ctx, module, ordinal);
+                if module == 0 {
+                    ctx.r[3] as u32
+                } else {
+                    rt.memory.read_be_u32(out)
+                }
+            };
+            let small = alloc(0x20);
+            for size in [0x1000, 0x1234] {
+                let page = alloc(size);
+                assert!(
+                    page > small && page % 0x1000 == 0,
+                    "{ordinal:#X}: {page:08X}"
+                );
+            }
+        }
+    }
+
     /// A guest `OBJECT_ATTRIBUTES` naming `path`.
     fn guest_object_attributes(rt: &XenRuntime, path: &str) -> u32 {
         let text = guest_bytes(rt, path.as_bytes());

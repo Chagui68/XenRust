@@ -217,6 +217,7 @@ impl GuestMemory {
     }
 
     /// Allocates zeroed memory from the system/4 KiB virtual heap (`0x0002_0000..0x3FFF_FFFF`).
+    /// Small blocks share a page: a game makes thousands of 32-byte events, and none is freed.
     pub fn alloc_system(&self, size: u32, align: u32) -> Result<u32, MemoryError> {
         let align = align.max(0x10).next_power_of_two();
         let size = size.max(1);
@@ -224,7 +225,7 @@ impl GuestMemory {
             let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             let aligned = align_up(book.next_virt_4k, align);
             let next = aligned
-                .checked_add(align_up(size, 0x1000))
+                .checked_add(align_up(size, 0x10))
                 .ok_or(MemoryError::OutOfMemory)?;
             if next >= 0x3FFF_0000 {
                 return Err(MemoryError::OutOfMemory);
@@ -235,6 +236,11 @@ impl GuestMemory {
         };
         self.commit(addr, size)?;
         Ok(addr)
+    }
+
+    /// A block of the kernel's or XAM's pool: from 4 KiB up it starts on a page.
+    pub fn alloc_pool(&self, size: u32) -> Result<u32, MemoryError> {
+        self.alloc_system(size.max(16), if size < 0x1000 { 16 } else { 0x1000 })
     }
 
     /// Allocates zeroed memory from the user virtual heap (`0x4000_0000..0x6FFF_FFFF` for 64 KiB,
@@ -867,6 +873,22 @@ mod tests {
         let v = mem.alloc_virtual(0, 0x1_0000, true).unwrap();
         mem.write_be_u32(v, 7);
         assert_eq!(mem.read_be_u32(v), 7);
+    }
+
+    #[test]
+    fn small_system_blocks_share_a_page() {
+        let mem = GuestMemory::new().expect("reserve");
+        let blocks: Vec<u32> = (0..1000)
+            .map(|_| mem.alloc_system(0x20, 16).expect("block"))
+            .collect();
+        for pair in blocks.windows(2) {
+            assert!(pair[1] - pair[0] >= 0x20, "{pair:08X?} overlap");
+        }
+        assert!(blocks[999] - blocks[0] <= 1000 * 0x20);
+        // Pages still start on a page, and nothing small lands in them.
+        let pages = mem.alloc_virtual(0, 0x1800, false).expect("pages");
+        assert_eq!(pages % 0x1000, 0);
+        assert!(mem.alloc_system(4, 4).expect("block") >= pages + 0x2000);
     }
 
     #[test]

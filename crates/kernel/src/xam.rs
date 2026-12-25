@@ -107,7 +107,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         // =========================================================================
         0x01EA => {
             // XamAlloc(flags, size, out_ptr)
-            match mem.alloc_system(a1.max(16), 16) {
+            match mem.alloc_pool(a1) {
                 Ok(addr) => {
                     if a2 != 0 {
                         mem.write_be_u32(a2, addr);
