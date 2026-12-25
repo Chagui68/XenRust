@@ -8292,6 +8292,74 @@ mod tests {
     }
 
     #[test]
+    fn get_weights_tells_how_far_a_point_lies_between_texels() {
+        // Kinect Party's soft shadows blend four point samples by it. With 0 they show one.
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+        let tex = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+        let vs = shader(
+            4,
+            0b0101,
+            &[vfetch(1, 8, 0), vfetch(2, 8, 4), mov(62, 1), mov(0, 2)],
+        );
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        r[RB_SURFACE_INFO] = 64;
+        r[RB_COLOR_MASK] = 0xFFFF;
+        r[RB_BLENDCONTROL0] = 1 | (1 << 16);
+        r[PA_SC_WINDOW_SCISSOR_BR] = 64 | (64 << 16);
+        r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | (8192 << 16);
+        r[PA_SU_VTX_CNTL] = 1;
+        r[RB_COLORCONTROL] = 7;
+        r[RB_MODECONTROL] = 4;
+        let tf1 = fetch_8888(phys(tex), 32, 32, 32, 0, IDENTITY);
+        r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+        // Texel centers are at .5: 16.75 is a quarter of the way from the 17th to the 18th, and
+        // 8.25 three quarters from the 8th to the 9th.
+        let (at, near, far) = ([16.75f32, 8.25], 64u8, 191u8);
+        let half = 1 << 16 | 1 << 21; // both offsets, in half texels
+        // getWeights2D r0, r0.xy, tf1, then the same with an offset, in texels, and as a 3D fetch
+        // of this 2D texture, as Kinect Sports does. oC0 = r0.
+        for (name, dw0, dw2, size, want) in [
+            ("2D", 0, 1 << 14, 32.0, [near, far]),
+            ("offset", 0, 1 << 14 | half, 32.0, [far, near]),
+            ("in texels", 1 << 25, 1 << 14, 1.0, [near, far]),
+            ("3D fetch", 0b10_00_00 << 26, 2 << 14, 32.0, [near, far]),
+        ] {
+            let vb = mem.alloc_physical(0x1000, 0x1000).expect("vb");
+            for (i, p) in [[0.0f32, 0.0], [32.0, 0.0], [32.0, 32.0]]
+                .iter()
+                .enumerate()
+            {
+                let v = [p[0], p[1], 0.0, 1.0, at[0] / size, at[1] / size, 0.0, 0.0];
+                for (j, f) in v.iter().enumerate() {
+                    mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
+                }
+            }
+            r[FETCH_CONSTS] = phys(vb) | 3;
+            r[FETCH_CONSTS + 1] = 2 | (24 << 2);
+            let weights = [19 | 1 << 20 | 0b01_00 << 26 | dw0, 0b011_010_001_000, dw2];
+            let ps = shader(2, 0b0001, &[weights, mov(0, 0)]);
+            let call = DrawCall {
+                prim: 8,
+                count: 3,
+                index: IndexSource::Auto,
+            };
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let target = gpu.target(0, 64, 0);
+            let (px, _) = gpu.read_back_raw(&target, [8, 8, 9, 9]);
+            let close = |got: u8, want: u8| got.abs_diff(want) <= 1;
+            assert!(
+                close(px[0], want[0]) && close(px[1], want[1]) && px[2..] == [0, 0],
+                "{name}: {px:?}, not {want:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cube_texture_uploads_and_samples_all_six_faces() {
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");

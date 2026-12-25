@@ -379,14 +379,14 @@ impl Gen<'_> {
             self.r0x_is_vid = false;
         }
         self.predicate_open(t.predicate);
+        let k = t.const_index;
+        let dim = match t.dimension {
+            0 | 1 => 1,
+            2 if self.flat >> k & 1 != 0 => 1,
+            d => d,
+        };
         match t.opcode {
             1 => {
-                let k = t.const_index;
-                let dim = match t.dimension {
-                    0 | 1 => 1,
-                    2 if self.flat >> k & 1 != 0 => 1,
-                    d => d,
-                };
                 self.textures.insert(TextureUse {
                     fetch_const: k,
                     dimension: dim,
@@ -454,6 +454,37 @@ impl Gen<'_> {
                     "let tf = from_gamma({sample}, draw.gamma[{}] >> {}u);",
                     k / 8,
                     k % 8 * 4
+                ));
+                self.fetch_store(&dest, "tf", t.dest_swizzle);
+                self.line("}");
+            }
+            // getWeights: how far the point lies from the texel before it to the next, along each
+            // axis. Games blend point samples by it: the soft shadows of Kinect Party and Kinect
+            // Sports. No title asks for a cube's.
+            19 if dim < 3 => {
+                self.textures.insert(TextureUse {
+                    fetch_const: k,
+                    dimension: dim,
+                });
+                let src = Self::temp(t.src, t.src_rel);
+                let c = |i: u32| XYZW[((t.src_swizzle >> (2 * i)) & 3) as usize];
+                let (n, rest) = if dim == 1 {
+                    (2, ", 0.0, 0.0")
+                } else {
+                    (3, ", 0.0")
+                };
+                let at: Vec<String> = (0..n).map(|i| format!("{src}.{}", c(i))).collect();
+                let off: Vec<String> = (t.offset.iter().take(n as usize))
+                    .map(|&o| format!("{:.1}", o as f32 * 0.5 - 0.5))
+                    .collect();
+                self.line("{");
+                self.line(&format!("var at = vec{n}<f32>({});", at.join(", ")));
+                if !t.unnormalized {
+                    self.line(&format!("at = at * vec{n}<f32>(textureDimensions(t{k}));"));
+                }
+                self.line(&format!(
+                    "let tf = vec4<f32>(fract(at + vec{n}<f32>({})){rest});",
+                    off.join(", ")
                 ));
                 self.fetch_store(&dest, "tf", t.dest_swizzle);
                 self.line("}");
@@ -1404,6 +1435,23 @@ mod tests {
         let else_at = else_at.unwrap_or_else(|| panic!("no else:\n{first}"));
         assert_eq!(lines[else_at - 1], "pc = 65535u;", "{first}");
         assert_eq!(lines[else_at + 1], "pc = 1u;", "{first}");
+    }
+
+    #[test]
+    fn get_weights_of_a_3d_texture_has_three() {
+        // getWeights3D r0, r0.xyz, tf1; oC0 = r0.
+        let weights = [
+            19 | 1 << 20 | (0b10_01_00 << 26),
+            0b011_010_001_000,
+            2 << 14,
+        ];
+        let t = translate(
+            ShaderStage::Pixel,
+            &shader(2, 0b0001, &[weights, mov(0, 0, true)]),
+        );
+        validate(&t);
+        assert!(t.wgsl.contains("var t1: texture_3d<f32>;"), "{}", t.wgsl);
+        assert!(t.wgsl.contains("fract(at + vec3<f32>("), "{}", t.wgsl);
     }
 
     #[test]
