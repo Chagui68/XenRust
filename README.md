@@ -15,6 +15,7 @@ The goal is any Kinect title, not one game. Where each one is:
 | --- | --- | --- |
 | **Just Dance 2015** | `555308CD` | Playable end to end: **60 Hz** rendering, **25.0 fps** VP8 video, XMA2 music (`0` audio gaps), saves, STFS DLC (verified with *"Happy"* and DLC *"Break Free"*), physical memory quarantine (`0` OOMs), real Kinect 360 or webcam |
 | **Kinect Sports** | `4D5308C9` | Playable end to end from the title screen through the stadium plaza (**59–60 fps**), HD intro video (**35–45 fps**), and matches in **Table Tennis** (**57–60 fps**), **Bowling** (**59.7–60.1 fps**, ~5 s warmed load), and **Boxing** (**30–60 fps**) with animated avatars, points/lines, XMA2 music, and persistent GPU pipeline cache. Soccer, Track & Field, and Beach Volleyball remain to be tested |
+| **Kinect Party** | `5841125C` | Runs from the title screen into its minigames. 39 of them were started for 24 s each, with a recording as the webcam: **39–60 fps** on a GTX 1650, no crash. Some have been played live with a webcam and one player. Two players and a real Kinect remain to be tested |
 
 Any other title can be added to the launcher and recompiled. `recompile` finds its Kinect functions by itself, by comparing the game with stored signatures of the Xbox 360 Kinect library (hashes, no game code), and prints each one with its similarity. If it warns that `NuiInitialize` or `NuiSkeletonGetNextFrame` was not found, the game uses a library version without a signature yet and the Kinect may not work in it.
 
