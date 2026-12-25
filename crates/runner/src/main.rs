@@ -406,6 +406,14 @@ fn find_models_dir() -> PathBuf {
     cwd
 }
 
+/// The folder with the pose models: `--models <folder>`, or [`find_models_dir`].
+fn models_dir_from(args: &[String]) -> PathBuf {
+    args.windows(2)
+        .find(|w| w[0] == "--models")
+        .map(|w| PathBuf::from(&w[1]))
+        .unwrap_or_else(find_models_dir)
+}
+
 /// Executes one manual tilt move (`Some(delta)` degrees, or `None` to level to 0°).
 fn apply_manual_tilt(
     k: &xenrust_kinect::kinect360::Kinect360,
@@ -567,7 +575,7 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
     if !enable_webcam {
         return;
     }
-    let models_dir = find_models_dir();
+    let models_dir = models_dir_from(&std::env::args().collect::<Vec<_>>());
     let rt_cam = Arc::clone(rt);
     let opened = if std::env::args().any(|a| a == "--kinect") {
         xenrust_kinect::Kinect::open_sensor(&models_dir).or_else(|e| {
@@ -2173,11 +2181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .find(|w| w[0] == "--camera" || w[0] == "--camera-index")
                 .and_then(|w| w[1].parse::<u32>().ok())
                 .unwrap_or(0);
-            let models_dir = args
-                .windows(2)
-                .find(|w| w[0] == "--models")
-                .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(find_models_dir);
+            let models_dir = models_dir_from(&args);
             launcher::kinect_preview::run(prefer_kinect, camera_index, models_dir)
         }
         "analyze" => cmd_analyze(&path),
@@ -2577,6 +2581,23 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!without_sdk && with_sdk);
         assert_eq!(copied.unwrap(), "new");
+    }
+
+    #[test]
+    fn a_models_folder_on_the_command_line_goes_first() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let run = args(&[
+            "run",
+            "default.xex",
+            "--webcam",
+            "--models",
+            "D:/pose models",
+        ]);
+        assert_eq!(models_dir_from(&run), Path::new("D:/pose models"));
+        assert_eq!(
+            models_dir_from(&args(&["run", "--models"])),
+            find_models_dir()
+        );
     }
 
     #[test]
