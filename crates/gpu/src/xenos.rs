@@ -3816,7 +3816,7 @@ impl XenosRenderer {
                             .device
                             .features()
                             .contains(wgpu::Features::FLOAT32_FILTERABLE)
-                            && self.keeps_on_gpu(regs, &[7, 24, 26], rect)) =>
+                            && self.keeps_on_gpu(regs, &[7, 24, 26, 36], rect)) =>
             {
                 self.resolve_on_gpu(mem, regs, target, rect, (sx, sy));
             }
@@ -4107,16 +4107,18 @@ impl XenosRenderer {
             .or_insert_with(|| {
                 let pack = to.map_or(String::new(), |(format, exp_bias, swap)| {
                     let c = if swap { "c.bgra" } else { "c" };
-                    let c = format!(
-                        "clamp({c} * {:?}, vec4<f32>(), vec4<f32>(1.0))",
-                        2f32.powi(exp_bias)
-                    );
+                    let c = format!("({c} * {:?})", 2f32.powi(exp_bias));
+                    // A k_32_FLOAT is neither rounded nor kept from 0 to 1. Like k_16 it is one
+                    // channel, which a fetch gives in all four.
+                    if format == 36 {
+                        return format!("c = {c}.rrrr;");
+                    }
+                    let c = format!("clamp({c}, vec4<f32>(), vec4<f32>(1.0))");
                     let max = if format == 7 {
                         "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)"
                     } else {
                         "vec4<f32>(65535.0)"
                     };
-                    // k_16 is one channel, which a fetch gives in all four.
                     let pick = if format == 24 { ".rrrr" } else { "" };
                     format!("c = (floor({c} * {max} + 0.5) / {max}){pick};")
                 });
@@ -5222,7 +5224,7 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
 fn wide_format(format: u32) -> Option<wgpu::TextureFormat> {
     match format {
         7 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
-        24 | 26 => Some(wgpu::TextureFormat::Rgba32Float),
+        24 | 26 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
         _ => None,
     }
 }
@@ -7042,7 +7044,7 @@ mod tests {
             index: IndexSource::Auto,
         };
         gpu.draw(&r, &mem, &call, &vs, &ps);
-        for (format, digits) in [(7, 1023.0), (24, 65535.0), (26, 65535.0)] {
+        for (format, digits) in [(7, 1023.0), (24, 65535.0), (26, 65535.0), (36, f32::MAX)] {
             // As it is, red and blue swapped, halved, whole numbers, and with a zero for y and a one
             // for w.
             let constants = swz(0, 4, 2, 5);
@@ -7100,13 +7102,55 @@ mod tests {
                     }
                 }
                 for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
-                    // From memory, formats 7 and 26 are sampled with 8 bits.
+                    // From memory, formats 7, 26 and 36 are sampled with 8 bits.
                     assert!(
                         (0..4).all(|k| (a[k] - b[k]).abs() <= scale / 255.0),
                         "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_resolve_to_one_float_a_texel_keeps_what_is_below_zero_and_above_one() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        if !(gpu.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            return;
+        }
+        r[RB_COLOR_INFO[0]] |= 14 << 16; // k_32_FLOAT
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        // As it is, and doubled.
+        for (value, exp_bias) in [(-1.5f32, 0), (3.25, 0), (-1.5, 1), (0.001, 0)] {
+            for i in 0..3 {
+                mem.write_be_u32(vb + (i * 8 + 4) * 4, value.to_bits());
+            }
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let dest = mem.alloc_physical(0x2000, 0x1000).expect("dest");
+            let dest = GuestMemory::virtual_to_physical(dest);
+            let info = 36 << 7 | exp_bias << 16 | 2; // 8in32
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, info));
+            let mut fetch = fetch_8888(dest, 32, 32, 64, 2, IDENTITY);
+            fetch[1] = fetch[1] & !0x3F | 36;
+            let texels = gpu.texels(&mem, fetch).expect("sampled");
+            let host = gpu.textures[&fetch].target.tex.format();
+            let inside = 4 * 32 + 4;
+            let want = value * 2f32.powi(exp_bias as i32);
+            let close = |v: f32| (v - want).abs() <= want.abs() / 1024.0;
+            let seen = decode_texels(&texels, host)[inside];
+            assert!(seen.into_iter().all(close), "{seen:?} for {want}");
+            assert!(gpu.resolved[&dest].pending, "not written to memory for it");
+            gpu.sync_resolves(&mem);
+            let at = texture::tiled_2d(4, 4, 64, 2);
+            let written = f32::from_bits(mem.read_be_u32(mem.physical_to_virtual(dest) + at));
+            assert!(close(written), "{written} in memory for {want}");
         }
     }
 
