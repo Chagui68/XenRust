@@ -81,7 +81,11 @@ pub fn install_dlc(root: &Path, package: &Path) -> std::io::Result<bool> {
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?; // an unpack cut short: no header yet
     }
-    pkg.extract_to(&dir)?;
+    if let Err(e) = pkg.extract_to(&dir) {
+        // `list` would take what is there for a package copied in by hand.
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
     let mut d = [0u8; CONTENT_DATA_SIZE];
     d[..4].copy_from_slice(&1u32.to_be_bytes());
     d[4..8].copy_from_slice(&pkg.info.content_type.to_be_bytes());

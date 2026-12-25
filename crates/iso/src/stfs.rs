@@ -137,7 +137,11 @@ impl StfsPackage {
         let mut block = le24(&head, 0x37E);
         let mut raw = Vec::new();
         for _ in 0..table_blocks {
-            raw.extend(pkg.read_block(block)?);
+            let table = pkg.read_block(block)?;
+            if table.len() as u64 != BLOCK {
+                return Err(invalid("STFS package is cut off"));
+            }
+            raw.extend(table);
             block = pkg.next_block(block)?;
         }
         pkg.entries = parse_entries(&raw)?;
@@ -158,6 +162,7 @@ impl StfsPackage {
         u64::from(b)
     }
 
+    /// Data block `n`: fewer bytes than a block where the package ends.
     fn read_block(&mut self, n: u32) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; BLOCK as usize];
         self.file.seek(SeekFrom::Start(
@@ -171,6 +176,7 @@ impl StfsPackage {
                 k => got += k,
             }
         }
+        buf.truncate(got);
         Ok(buf)
     }
 
@@ -215,6 +221,9 @@ impl StfsPackage {
             out.extend_from_slice(&data[..take]);
             if out.len() == entry.size as usize {
                 break;
+            }
+            if data.len() as u64 != BLOCK {
+                return Err(invalid("STFS package is cut off"));
             }
             block = if entry.consecutive {
                 block + 1
@@ -361,6 +370,26 @@ mod tests {
         let b = fs::read(dir.join("b.bin")).unwrap();
         assert_eq!((b.len(), b[0], b[0x1000]), (0x1000 + 10, b'x', b'y'));
         fs::remove_dir_all(&dir).unwrap();
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_cut_off_package_is_an_error_not_zeros() {
+        let dir = std::env::temp_dir().join(format!("xenrust_stfs_c{}", std::process::id()));
+        let path = dir.with_extension("bin");
+        let whole = sample();
+        // `b.bin` starts in the last block and needs all of it.
+        let extract = |len: usize| {
+            fs::write(&path, &whole[..len])?;
+            StfsPackage::open(&path)?.extract_to(&dir)
+        };
+        assert!(extract(whole.len()).is_ok());
+        for blocks in 1..=5 {
+            let len = whole.len() - blocks * 0x1000;
+            assert!(extract(len).is_err(), "{blocks} blocks missing");
+        }
+        assert!(extract(whole.len() - 1).is_err(), "one byte missing");
+        let _ = fs::remove_dir_all(&dir);
         fs::remove_file(&path).unwrap();
     }
 
