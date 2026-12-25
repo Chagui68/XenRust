@@ -25,6 +25,9 @@ pub mod status {
     pub const OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
     pub const OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
     pub const CANCELLED: u32 = 0xC000_0120;
+    pub const NOT_SAME_DEVICE: u32 = 0xC000_00D4;
+    pub const DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101;
+    pub const CANNOT_DELETE: u32 = 0xC000_0121;
 }
 
 /// Recursive mutant (mutex) kernel object.

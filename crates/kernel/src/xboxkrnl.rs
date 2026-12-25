@@ -890,6 +890,26 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             {
                 let mut f = f_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 match (a4, &f.host_path) {
+                    (10, Some(from)) if a3 >= 0x10 => {
+                        // FileRenameInformation: replace if it exists, root folder, ANSI_STRING.
+                        let path = read_ansi_string(mem, a2 + 8);
+                        let Some(to) = rt.vfs.host_path(&path) else {
+                            return finish(ctx, u64::from(status::NOT_SAME_DEVICE));
+                        };
+                        let replace = mem.read_be_u32(a2) != 0;
+                        if let Err(e) = crate::vfs::rename_host(from, &to, replace) {
+                            return finish(ctx, u64::from(e));
+                        }
+                        (f.guest_path, f.host_path) = (path, Some(to));
+                    }
+                    (13, Some(p)) if mem.read_u8(a2) != 0 => {
+                        // FileDispositionInformation: delete it.
+                        // shortcut: at once, not when its last handle closes; wait for that if a
+                        // title still reads a file it has marked.
+                        if let Err(e) = crate::vfs::delete_host(p) {
+                            return finish(ctx, u64::from(e));
+                        }
+                    }
                     (14, _) => f.cursor = mem.read_be_u64(a2), // FilePositionInformation
                     (20, Some(p)) => {
                         // FileEndOfFileInformation: a save file shrinks or grows to this size.

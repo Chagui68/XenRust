@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub const CONTENT_DATA_SIZE: usize = 0x134;
 
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_PARAMETER: u32 = 0x57;
 pub const ERROR_INVALID_NAME: u32 = 0x7B;
 pub const ERROR_ALREADY_EXISTS: u32 = 0xB7;
@@ -22,14 +23,33 @@ pub fn file_name(data: &[u8; CONTENT_DATA_SIZE]) -> Option<String> {
     let raw = &data[0x108..0x132];
     let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
     let name = std::str::from_utf8(name).ok()?;
-    let plain = !name.is_empty() && name != "." && name != "..";
-    (plain && !name.contains(['/', '\\', ':'])).then(|| name.to_owned())
+    is_plain_name(name).then(|| name.to_owned())
+}
+
+/// Whether `name` stays in the folder it is joined to. Windows drops dots and spaces at the end
+/// of a name, so `.. ` and `...` lead out too, and a drive letter starts the path over.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.trim_end_matches(['.', ' ']).is_empty() && !name.contains(['/', '\\', ':'])
 }
 
 /// Whether the package an `XCONTENT_DATA` names is on disk.
 pub fn exists(root: &Path, title_id: u32, data: &[u8; CONTENT_DATA_SIZE]) -> bool {
     let content_type = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     file_name(data).is_some_and(|n| type_dir(root, title_id, content_type).join(n).is_dir())
+}
+
+/// `XamContentDelete` on the host: removes the package folder and its header.
+pub fn delete(root: &Path, title_id: u32, data: &[u8; CONTENT_DATA_SIZE]) -> Result<(), u32> {
+    if !exists(root, title_id, data) {
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
+    let name = file_name(data).ok_or(ERROR_INVALID_NAME)?;
+    let content_type = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    let types = type_dir(root, title_id, content_type);
+    std::fs::remove_dir_all(types.join(&name)).map_err(|_| ERROR_ACCESS_DENIED)?;
+    // A package copied in by hand has none.
+    let _ = std::fs::remove_file(types.join(format!("{name}.header")));
+    Ok(())
 }
 
 /// `XamContentCreateEx` on the host: makes or opens the package folder as `mode`
@@ -70,7 +90,7 @@ pub fn install_dlc(root: &Path, package: &Path) -> std::io::Result<bool> {
     let name = package
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|n| n.len() <= 42 && !n.contains(['/', '\\', ':']))
+        .filter(|n| n.len() <= 42 && is_plain_name(n))
         .ok_or_else(|| std::io::Error::other("DLC file name is not a content name"))?;
     let types = type_dir(root, pkg.info.title_id, pkg.info.content_type);
     let header = types.join(format!("{name}.header"));

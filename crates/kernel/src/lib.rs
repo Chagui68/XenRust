@@ -496,6 +496,17 @@ mod tests {
             Some(dir.join("a").join("b"))
         );
         assert_eq!(vfs.host_path("save:\\..\\..\\outside"), None);
+        // On Windows a drive letter starts the path over, and spaces after the dots don't count.
+        for out in [
+            "C:\\outside",
+            "a\\C:outside",
+            "C:",
+            ".. ",
+            "a\\.. \\..",
+            "...",
+        ] {
+            assert_eq!(vfs.host_path(&format!("save:\\{out}")), None, "{out}");
+        }
         assert_eq!(vfs.host_path("game:\\default.xex"), None);
         vfs.unmount_content("SAVE");
         assert_eq!(vfs.host_path("save:\\savedata"), None);
@@ -572,6 +583,83 @@ mod tests {
             0x7B,
             "ERROR_INVALID_NAME"
         );
+    }
+
+    #[test]
+    fn a_game_renames_and_deletes_its_saves() {
+        let root = test_save_root("delete");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        assert_eq!(content_create(&rt, &mut ctx, save, data, 2), (0, 1));
+        let types = root.join(format!("{:08X}", rt.title_id())).join("00000001");
+        let package = types.join("savegame");
+        std::fs::write(package.join("old"), b"dancer").unwrap();
+        std::fs::write(package.join("other"), b"singer").unwrap();
+        std::fs::create_dir(package.join("songs")).unwrap();
+        std::fs::write(package.join("songs").join("one"), b"").unwrap();
+
+        let (handle, io) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        // NtOpenFile, then NtSetInformationFile(handle, io_status, info, length, class).
+        let set = |ctx: &mut CpuContext, path: &str, class: u32, info: &[u8]| {
+            let attr = guest_object_attributes(&rt, path);
+            ctx.r[3..9].copy_from_slice(&[handle, 0x1_0000, attr, io, 7, 0].map(u64::from));
+            rt.handle_import(ctx, 0, 0x00DF);
+            assert_eq!(ctx.r[3], 0, "open {path}");
+            let at = guest_bytes(&rt, info);
+            let args = [m.read_be_u32(handle), io, at, info.len() as u32, class];
+            ctx.r[3..8].copy_from_slice(&args.map(u64::from));
+            rt.handle_import(ctx, 0, 0x00F7);
+            ctx.r[3] as u32
+        };
+        let rename = |ctx: &mut CpuContext, from: &str, to: &str, replace: u32| {
+            let text = guest_bytes(&rt, to.as_bytes());
+            let len = to.len() as u32;
+            let info = [replace, 0, len << 16 | len, text].map(u32::to_be_bytes);
+            set(ctx, from, 10, info.as_flattened())
+        };
+        let (old, new, other) = ("save:\\old", "save:\\new", "save:\\other");
+        assert_eq!(rename(&mut ctx, old, new, 0), status::SUCCESS);
+        assert!(!package.join("old").exists());
+        assert_eq!(std::fs::read(package.join("new")).unwrap(), b"dancer");
+        // Over another file only when asked to, and never out of the package.
+        let there = status::OBJECT_NAME_COLLISION;
+        assert_eq!(rename(&mut ctx, new, other, 0), there);
+        assert_eq!(std::fs::read(package.join("other")).unwrap(), b"singer");
+        let out = rename(&mut ctx, new, "save:\\..\\out", 1);
+        assert_eq!(out, status::NOT_SAME_DEVICE);
+        assert_eq!(rename(&mut ctx, new, other, 1), status::SUCCESS);
+        assert_eq!(std::fs::read(package.join("other")).unwrap(), b"dancer");
+
+        // FileDispositionInformation: 0 keeps the file, 1 deletes it.
+        assert_eq!(set(&mut ctx, other, 13, &[0]), status::SUCCESS);
+        assert!(package.join("other").exists());
+        assert_eq!(set(&mut ctx, other, 13, &[1]), status::SUCCESS);
+        assert!(!package.join("other").exists());
+        let full = set(&mut ctx, "save:\\songs", 13, &[1]);
+        assert_eq!(full, status::DIRECTORY_NOT_EMPTY);
+        assert!(package.join("songs").join("one").exists());
+
+        // XamContentDelete(user, content_data, overlapped): the whole package.
+        let delete = |ctx: &mut CpuContext, data: u32| {
+            ctx.r[3..6].copy_from_slice(&[0, u64::from(data), 0]);
+            rt.handle_import(ctx, 1, 0x025B);
+            ctx.r[3]
+        };
+        // Windows drops dots and spaces at the end of a name: these are the folders above it.
+        for name in ["..", ".. ", "...", ". "] {
+            let elsewhere = guest_content_data(&rt, name);
+            assert_eq!(
+                delete(&mut ctx, elsewhere),
+                3,
+                "ERROR_PATH_NOT_FOUND {name:?}"
+            );
+            assert!(package.is_dir());
+        }
+        assert_eq!(delete(&mut ctx, data), 0);
+        assert!(!package.exists() && !types.join("savegame.header").exists());
+        assert_eq!(delete(&mut ctx, data), 3, "already gone");
     }
 
     #[test]

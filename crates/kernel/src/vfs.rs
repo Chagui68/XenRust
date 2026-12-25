@@ -170,7 +170,7 @@ impl VirtualFs {
             .split(['\\', '/'])
             .filter(|p| !p.is_empty() && *p != ".")
         {
-            if part == ".." {
+            if !crate::content::is_plain_name(part) {
                 return None;
             }
             host.push(part);
@@ -355,6 +355,33 @@ pub fn write_host_at(path: &Path, offset: u64, data: &[u8]) -> std::io::Result<(
     let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
     f.seek(SeekFrom::Start(offset))?;
     f.write_all(data)
+}
+
+/// Deletes a host save file, or a folder if it is empty.
+pub fn delete_host(path: &Path) -> Result<(), u32> {
+    use crate::objects::status;
+    let removed = if path.is_dir() {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.map_err(|e| match e.kind() {
+        std::io::ErrorKind::DirectoryNotEmpty => status::DIRECTORY_NOT_EMPTY,
+        std::io::ErrorKind::NotFound => status::OBJECT_NAME_NOT_FOUND,
+        _ => status::CANNOT_DELETE,
+    })
+}
+
+/// Renames a host save file or folder; only with `replace` over a file that is there.
+pub fn rename_host(from: &Path, to: &Path, replace: bool) -> Result<(), u32> {
+    use crate::objects::status;
+    if to.exists() && !replace {
+        return Err(status::OBJECT_NAME_COLLISION);
+    }
+    std::fs::rename(from, to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => status::OBJECT_PATH_NOT_FOUND,
+        _ => status::UNSUCCESSFUL,
+    })
 }
 
 /// `NtCreateFile` on a host save file: applies the NT create `disposition` (0 supersede, 1 open,

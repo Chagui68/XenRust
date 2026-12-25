@@ -795,9 +795,25 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0
             }
         }
-        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269 | 0x0270
-        | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA
-        | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        0x025B => {
+            // XamContentDelete(user, content_data, overlapped)
+            let mut data = [0u8; content::CONTENT_DATA_SIZE];
+            mem.read_bytes_into(a1, &mut data);
+            let deleted = match rt.vfs.save_root() {
+                Some(root) => content::delete(root, rt.title_id(), &data),
+                None => Err(content::ERROR_PATH_NOT_FOUND),
+            };
+            let result = deleted.err().unwrap_or(0);
+            if a2 != 0 {
+                let extended = if result == 0 { 0 } else { 0x8007_0000 | result };
+                complete_overlapped_ex(rt, ctx, a2, result, extended, 0)
+            } else {
+                u64::from(result)
+            }
+        }
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x021A | 0x0222 | 0x025F | 0x0269 | 0x0270 | 0x0271
+        | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE
+        | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
