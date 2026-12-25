@@ -518,6 +518,40 @@ mod tests {
     }
 
     #[test]
+    fn a_disc_file_that_cannot_be_read_is_an_error_not_an_empty_read() {
+        let root = test_save_root("unreadable");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("song.bin"), b"dancer").unwrap();
+        let (mut rt, _) = runtime_with_saves(&root);
+        rt.vfs.mount_host_dir(root.clone());
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let m = &rt.memory;
+        ctx.r[1] = u64::from(guest_bytes(&rt, &[0; 0x100]));
+        let (handle, io) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        let attr = guest_object_attributes(&rt, "game:\\song.bin");
+        ctx.r[3..9].copy_from_slice(&[handle, 0x8000_0000, attr, io, 1, 0].map(u64::from));
+        rt.handle_import(&mut ctx, 0, 0x00DF);
+        assert_eq!(ctx.r[3], 0, "NtOpenFile");
+        let (h, out, start) = (
+            m.read_be_u32(handle),
+            guest_bytes(&rt, &[0; 8]),
+            guest_bytes(&rt, &[0; 8]),
+        );
+        let read = |ctx: &mut CpuContext| {
+            ctx.r[3..11].copy_from_slice(&[h, 0, 0, 0, io, out, 6, start].map(u64::from));
+            rt.handle_import(ctx, 0, 0x00F0);
+            (ctx.r[3] as u32, m.read_be_u32(io), m.read_be_u32(io + 4))
+        };
+        assert_eq!(read(&mut ctx), (status::SUCCESS, status::SUCCESS, 6));
+        std::fs::remove_file(root.join("song.bin")).unwrap();
+        let failed = status::UNSUCCESSFUL;
+        assert_eq!(read(&mut ctx), (failed, failed, 0));
+    }
+
+    #[test]
     fn content_paths_stay_inside_their_save_folder() {
         let vfs = vfs::VirtualFs::new();
         let dir = PathBuf::from("saves").join("pkg");
