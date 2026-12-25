@@ -821,6 +821,36 @@ mod tests {
         assert_eq!(query(&mut ctx, none).0, 0xC000_000F, "NO_SUCH_FILE");
     }
 
+    #[test]
+    fn a_cut_off_dlc_leaves_nothing_and_installs_once_whole() {
+        let root = test_save_root("dlc_cut");
+        // One file of 0x1800 bytes, `song`: header, hash table, file table and two blocks.
+        let mut whole = vec![0u8; 0x5000];
+        whole[..4].copy_from_slice(b"LIVE");
+        whole[0x340..0x344].copy_from_slice(&0x1000u32.to_be_bytes());
+        whole[0x344..0x348].copy_from_slice(&2u32.to_be_bytes());
+        whole[0x360..0x364].copy_from_slice(&0x5553_08CDu32.to_be_bytes());
+        (whole[0x37B], whole[0x37C]) = (1, 1);
+        whole[0x395..0x399].copy_from_slice(&3u32.to_be_bytes());
+        let entry = &mut whole[0x2000..0x2040];
+        entry[..4].copy_from_slice(b"song");
+        (entry[0x28], entry[0x29], entry[0x2F]) = (0x44, 2, 1);
+        entry[0x32..0x34].copy_from_slice(&[0xFF; 2]);
+        entry[0x34..0x38].copy_from_slice(&0x1800u32.to_be_bytes());
+        whole[0x3000..].fill(b'x');
+
+        std::fs::create_dir_all(&root).unwrap();
+        let package = root.join("CC5E005D");
+        std::fs::write(&package, &whole[..0x4000]).unwrap();
+        assert!(content::install_dlc(&root, &package).is_err());
+        assert!(content::list(&root, 0x5553_08CD, 2).is_empty());
+        std::fs::write(&package, &whole).unwrap();
+        assert!(content::install_dlc(&root, &package).unwrap());
+        assert_eq!(content::list(&root, 0x5553_08CD, 2).len(), 1);
+        let song = root.join("555308CD/00000002/CC5E005D/song");
+        assert_eq!(std::fs::read(song).unwrap(), [b'x'; 0x1800]);
+    }
+
     /// The Break Free DLC, when the user's copy is unpacked under `generated/dlc_test`.
     #[test]
     #[ignore]
