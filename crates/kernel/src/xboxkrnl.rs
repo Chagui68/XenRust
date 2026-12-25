@@ -697,14 +697,23 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     u64::from(status::END_OF_FILE)
                 } else {
                     let mut tmp = vec![0u8; len];
-                    let read_n = match &f.host_path {
+                    let read = match &f.host_path {
                         Some(p) => crate::vfs::read_host_at(p, offset, &mut tmp),
                         None => f
                             .iso_path
                             .as_deref()
                             .and_then(|p| rt.vfs.read_at(p, offset, &mut tmp)),
-                    }
-                    .unwrap_or(0);
+                    };
+                    let Some(read_n) = read else {
+                        // A damaged image or a disk that is gone: a game told of 0 bytes and no
+                        // error goes on with whatever its buffer held.
+                        eprintln!("[vfs] cannot read {} at 0x{offset:X}", f.guest_path);
+                        if io_status != 0 {
+                            mem.write_be_u32(io_status, status::UNSUCCESSFUL);
+                            mem.write_be_u32(io_status + 4, 0);
+                        }
+                        return finish(ctx, u64::from(status::UNSUCCESSFUL));
+                    };
                     let _ = mem.write_bytes(buf_addr, &tmp[..read_n]);
                     f.cursor = offset + read_n as u64;
                     if io_status != 0 {
