@@ -62,11 +62,11 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         // =========================================================================
         0x0009 | 0x000A => {
             // ExAllocatePool(size) / ExAllocatePoolWithTag(size, tag)
-            u64::from(mem.alloc_system(a0.max(16), 16).unwrap_or(0))
+            u64::from(mem.alloc_pool(a0).unwrap_or(0))
         }
         0x000B => {
             // ExAllocatePoolTypeWithTag(size, tag, type)
-            u64::from(mem.alloc_system(a0.max(16), 16).unwrap_or(0))
+            u64::from(mem.alloc_pool(a0).unwrap_or(0))
         }
         0x000F => 0, // ExFreePool
         0x002C => {
