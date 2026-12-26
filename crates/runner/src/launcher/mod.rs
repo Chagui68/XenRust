@@ -797,7 +797,11 @@ impl Launcher {
                 self.save_settings();
             }
             Err(e) => {
-                self.error = e;
+                let hint = self.settings.ui_lang.t(
+                    "No se pudo cargar el avatar (usa .xavatar, .bin, paquete STFS de perfil Xbox 360 o .xav/.json)",
+                    "Could not load the avatar (use .xavatar, .bin, an Xbox 360 profile's STFS package or .xav/.json)",
+                );
+                self.error = format!("{hint}: {e}");
             }
         }
     }
@@ -860,6 +864,7 @@ impl Launcher {
     }
 
     pub fn extract_zips(&self, ctx: &egui::Context) {
+        let lang = self.settings.ui_lang;
         let (zips, status, failed, logs, ctx) = (
             self.zips.clone(),
             Arc::clone(&self.unzip),
@@ -867,10 +872,17 @@ impl Launcher {
             Arc::clone(&self.logs),
             ctx.clone(),
         );
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = "Extrayendo...".into();
+        *status.lock().unwrap_or_else(|e| e.into_inner()) =
+            lang.t("Extrayendo...", "Extracting...").into();
         std::thread::spawn(move || {
             for (i, zip) in zips.iter().enumerate() {
-                let msg = format!("Extrayendo {} de {}...", i + 1, zips.len());
+                let msg = format!(
+                    "{} {} {} {}...",
+                    lang.t("Extrayendo", "Extracting"),
+                    i + 1,
+                    lang.t("de", "of"),
+                    zips.len()
+                );
                 *status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
                 logs.lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -887,7 +899,8 @@ impl Launcher {
                         .is_ok_and(|s| s.success());
                 if !ok {
                     let _ = std::fs::remove_dir_all(&dir);
-                    let err = format!("No se pudo extraer {}", zip.display());
+                    let failed_to = lang.t("No se pudo extraer", "Could not extract");
+                    let err = format!("{failed_to} {}", zip.display());
                     logs.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(format!("[dlc][ERR] {err}"));
@@ -3204,13 +3217,15 @@ mod tests {
         let file = std::env::temp_dir().join(format!("xenrust_lang_{}", std::process::id()));
         std::fs::write(&file, b"not a folder").unwrap();
         let inside = file.join("inside");
-        for (lang, failed, step, folder, avatar, cache) in [
+        for (lang, failed, step, folder, avatar, load, zip, cache) in [
             (
                 UiLang::Es,
                 "Error al preparar; revisa la pestaña Registro",
                 "Traduciendo el juego",
                 "No se pudo crear carpeta",
                 "Error guardando avatar",
+                "No se pudo cargar el avatar",
+                "No se pudo extraer",
                 "No se pudo eliminar caché",
             ),
             (
@@ -3219,6 +3234,8 @@ mod tests {
                 "Translating the game",
                 "Could not create folder",
                 "Could not save the avatar",
+                "Could not load the avatar",
+                "Could not extract",
                 "Could not delete the cache",
             ),
         ] {
@@ -3242,6 +3259,16 @@ mod tests {
             assert!(launcher.error.starts_with(folder), "{}", launcher.error);
             launcher.export_current_avatar(&inside);
             assert!(launcher.error.starts_with(avatar), "{}", launcher.error);
+            launcher.load_avatar_file(&file);
+            assert!(launcher.error.starts_with(load), "{}", launcher.error);
+            launcher.zips = vec![file.clone()];
+            launcher.extract_zips(&ctx);
+            let start = Instant::now();
+            while !launcher.unzip.lock().unwrap().is_empty() && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = run_frame(&ctx, &mut launcher, Vec::new());
+            assert!(launcher.error.starts_with(zip), "{}", launcher.error);
             launcher.clear_pipeline_cache(0);
             assert!(launcher.error.starts_with(cache), "{}", launcher.error);
         }
