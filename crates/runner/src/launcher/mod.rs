@@ -721,7 +721,7 @@ impl Launcher {
 
     pub fn open_folder(&mut self, path: &Path) {
         self.error.clear();
-        match open_in_explorer(path) {
+        match open_in_explorer(path, self.settings.ui_lang) {
             Ok(opened) => {
                 self.status_msg = format!(
                     "{}: {}",
@@ -827,7 +827,12 @@ impl Launcher {
                 self.save_settings();
             }
             Err(e) => {
-                self.error = format!("Error guardando avatar: {e}");
+                self.error = format!(
+                    "{}: {e}",
+                    self.settings
+                        .ui_lang
+                        .t("Error guardando avatar", "Could not save the avatar")
+                );
             }
         }
     }
@@ -912,6 +917,7 @@ impl Launcher {
         if !self.begin_prepare() {
             return;
         }
+        let lang = self.settings.ui_lang;
         let (status, logs, ctx) = (
             Arc::clone(&self.prepare),
             Arc::clone(&self.logs),
@@ -922,18 +928,27 @@ impl Launcher {
             ctx.request_repaint();
         };
         if !Path::new(SOURCE_DIR).join("Cargo.toml").is_file() {
-            set(Err(
-                "Preparar un juego necesita el código fuente de XenRust".into(),
-            ));
+            set(Err(lang
+                .t(
+                    "Preparar un juego necesita el código fuente de XenRust",
+                    "Preparing a game needs XenRust's source code",
+                )
+                .into()));
             return;
         }
         let steps = [
             (
-                "Traduciendo el juego a código nativo (1 de 2)...",
+                lang.t(
+                    "Traduciendo el juego a código nativo (1 de 2)...",
+                    "Translating the game to native code (1 of 2)...",
+                ),
                 ["recompile".to_string(), game.path.clone()],
             ),
             (
-                "Creando el ejecutable nativo (2 de 2)...",
+                lang.t(
+                    "Creando el ejecutable nativo (2 de 2)...",
+                    "Building the native executable (2 of 2)...",
+                ),
                 [
                     "link".to_string(),
                     format!("generated/{}.obj", stem(game.title_id)),
@@ -961,7 +976,12 @@ impl Launcher {
                         lg.extend(last_lines(&o.stdout).map(|l| format!("  {l}")));
                         lg.extend(last_lines(&o.stderr).map(|l| format!("  [err] {l}")));
                         if !o.status.success() {
-                            set(Err("Error al preparar; revisa la pestaña Registro".into()));
+                            set(Err(lang
+                                .t(
+                                    "Error al preparar; revisa la pestaña Registro",
+                                    "Preparing failed; see the Log Console tab",
+                                )
+                                .into()));
                             return;
                         }
                     }
@@ -969,7 +989,10 @@ impl Launcher {
                         logs.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push(format!("[prepare][ERR] {e}"));
-                        set(Err(format!("No se pudo lanzar proceso: {e}")));
+                        set(Err(format!(
+                            "{}: {e}",
+                            lang.t("No se pudo lanzar proceso", "Could not start the process")
+                        )));
                         return;
                     }
                 }
@@ -1089,7 +1112,11 @@ impl Launcher {
                     {
                         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                         let msg = if stderr.is_empty() {
-                            format!("El visor cerró con código {:?}.", output.status.code())
+                            format!(
+                                "{} {:?}.",
+                                lang.t("El visor cerró con código", "The preview closed with code"),
+                                output.status.code()
+                            )
                         } else {
                             stderr.lines().last().unwrap_or(&stderr).to_string()
                         };
@@ -1104,7 +1131,10 @@ impl Launcher {
                 });
             }
             Err(e) => {
-                let err = format!("No se pudo abrir kinect-view: {e}");
+                let err = format!(
+                    "{}: {e}",
+                    lang.t("No se pudo abrir kinect-view", "Could not open kinect-view")
+                );
                 *self
                     .camera_test_status
                     .lock()
@@ -1128,12 +1158,18 @@ impl Launcher {
                 self.refresh_health();
             }
             Err(e) => {
-                self.error = format!("No se pudo eliminar caché: {e}");
+                self.error = format!(
+                    "{}: {e}",
+                    self.settings
+                        .ui_lang
+                        .t("No se pudo eliminar caché", "Could not delete the cache")
+                );
             }
         }
     }
 
     pub fn backup_saves(&mut self, title_id: u32) {
+        let lang = self.settings.ui_lang;
         let src = self
             .settings
             .effective_saves_dir()
@@ -1159,10 +1195,9 @@ impl Launcher {
         match copy_dir_recursive(&src, &dst) {
             Ok(files) => {
                 self.status_msg = format!(
-                    "{} ({files} archivos)",
-                    self.settings
-                        .ui_lang
-                        .t("Respaldo creado en", "Backup created at")
+                    "{} ({files} {})",
+                    lang.t("Respaldo creado en", "Backup created at"),
+                    lang.t("archivos", "files")
                 );
                 self.log_line(format!(
                     "[saves] respaldo ({files} archivos) -> {}",
@@ -1170,7 +1205,10 @@ impl Launcher {
                 ));
             }
             Err(e) => {
-                self.error = format!("Error creando respaldo: {e}");
+                self.error = format!(
+                    "{}: {e}",
+                    lang.t("Error creando respaldo", "Could not create the backup")
+                );
             }
         }
     }
@@ -1193,7 +1231,11 @@ impl Launcher {
             return;
         };
         if !is_game(Path::new(&game.path)) {
-            self.error = format!("No se encuentra {}", game.path);
+            self.error = format!(
+                "{} {}",
+                self.settings.ui_lang.t("No se encuentra", "Could not find"),
+                game.path
+            );
             return;
         }
         let Some(exe) = native_exe(game.title_id) else {
@@ -1251,7 +1293,14 @@ impl Launcher {
         }
         match cmd.spawn() {
             Ok(game) => self.started = Some((game, log_path, Instant::now())),
-            Err(e) => self.error = format!("No se pudo iniciar el juego: {e}"),
+            Err(e) => {
+                self.error = format!(
+                    "{}: {e}",
+                    self.settings
+                        .ui_lang
+                        .t("No se pudo iniciar el juego", "Could not start the game")
+                );
+            }
         }
     }
 
@@ -2274,9 +2323,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
 
 /// Opens a folder in Windows Explorer with a clean canonical backslash path (`explorer.exe`
 /// silently fails if given `/../..` or extended `\\?\` prefixes).
-pub fn open_in_explorer(path: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(path)
-        .map_err(|e| format!("No se pudo crear carpeta {}: {e}", path.display()))?;
+pub fn open_in_explorer(path: &Path, lang: UiLang) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(path).map_err(|e| {
+        format!(
+            "{} {}: {e}",
+            lang.t("No se pudo crear carpeta", "Could not create folder"),
+            path.display()
+        )
+    })?;
     let clean = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let s = clean.to_string_lossy();
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', r"\");
@@ -2286,7 +2340,11 @@ pub fn open_in_explorer(path: &Path) -> Result<PathBuf, String> {
         .spawn()
         .map_err(|e| {
             format!(
-                "No se pudo abrir el Explorador en {}: {e}",
+                "{} {}: {e}",
+                lang.t(
+                    "No se pudo abrir el Explorador en",
+                    "Could not open Explorer in"
+                ),
                 final_path.display()
             )
         })?;
@@ -3137,5 +3195,56 @@ mod tests {
         let commands = &out.viewport_commands[&egui::ViewportId::ROOT];
         assert!(commands.contains(&egui::ViewportCommand::Close));
         std::fs::remove_file(log).unwrap();
+    }
+
+    #[test]
+    fn messages_follow_the_language_of_the_launcher() {
+        let ctx = egui::Context::default();
+        let (mut launcher, _) = build_launcher(&ctx, None, 20.0).expect("build launcher");
+        let file = std::env::temp_dir().join(format!("xenrust_lang_{}", std::process::id()));
+        std::fs::write(&file, b"not a folder").unwrap();
+        let inside = file.join("inside");
+        for (lang, failed, step, folder, avatar, cache) in [
+            (
+                UiLang::Es,
+                "Error al preparar; revisa la pestaña Registro",
+                "Traduciendo el juego",
+                "No se pudo crear carpeta",
+                "Error guardando avatar",
+                "No se pudo eliminar caché",
+            ),
+            (
+                UiLang::En,
+                "Preparing failed; see the Log Console tab",
+                "Translating the game",
+                "Could not create folder",
+                "Could not save the avatar",
+                "Could not delete the cache",
+            ),
+        ] {
+            launcher.settings.ui_lang = lang;
+            // This test program takes the path for an option it doesn't know, and ends with an error.
+            let game = Game {
+                title_id: 0,
+                path: "--no-such-option".into(),
+            };
+            launcher.prepare(&game, &ctx);
+            let start = Instant::now();
+            while launcher.prepare.lock().unwrap().is_ok() && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = run_frame(&ctx, &mut launcher, Vec::new());
+            assert_eq!(launcher.error, failed);
+            let logs = launcher.logs.lock().unwrap().join("\n");
+            assert!(logs.contains(step));
+
+            launcher.open_folder(&inside);
+            assert!(launcher.error.starts_with(folder), "{}", launcher.error);
+            launcher.export_current_avatar(&inside);
+            assert!(launcher.error.starts_with(avatar), "{}", launcher.error);
+            launcher.clear_pipeline_cache(0);
+            assert!(launcher.error.starts_with(cache), "{}", launcher.error);
+        }
+        std::fs::remove_file(file).unwrap();
     }
 }
