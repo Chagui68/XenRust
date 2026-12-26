@@ -8542,11 +8542,13 @@ mod tests {
         );
         let (point, linear) = (0u32, 1 << 19 | 1 << 21);
         // The same point for every pixel: 0.3 of the way from the ninth column (red) to the tenth.
-        // With `far` four columns a pixel instead (a red one at the pixel read), and all levels.
-        let mut color = |constant: u32, instruction: u32, far: bool| {
+        // With `step` that many columns and rows a pixel instead, and all levels: with four
+        // columns the pixel read is at a red one.
+        let mut color = |constant: u32, instruction: u32, step: [f32; 2]| {
+            let far = step != [0.0; 2];
             for (i, v) in [[0.0f32, 0.0], [8.0, 0.0], [8.0, 8.0]].iter().enumerate() {
-                let x = 8.8 / 32.0 + if far { v[0] / 8.0 } else { 0.0 };
-                let words = [v[0], v[1], 0.0, 1.0, x, 0.5, 0.0, 0.0];
+                let (x, y) = (8.8 + v[0] * step[0], 16.0 + v[1] * step[1]);
+                let words = [v[0], v[1], 0.0, 1.0, x / 32.0, y / 32.0, 0.0, 0.0];
                 for (j, f) in words.iter().enumerate() {
                     mem.write_be_u32(vb + ((i * 8 + j) * 4) as u32, f.to_bits());
                 }
@@ -8593,16 +8595,27 @@ mod tests {
         };
         let red = [255, 0, 0, 255];
         let own = crate::ucode::FILTER_CONST;
-        assert_eq!(color(point, own, false), red);
-        let mixed = color(linear, own, false);
+        let (near, columns, rows) = ([0.0; 2], [4.0, 0.0], [0.0, 4.0]);
+        assert_eq!(color(point, own, near), red);
+        let mixed = color(linear, own, near);
         assert!((60..90).contains(&mixed[1]), "{mixed:?}");
-        assert_eq!(color(linear, own & !0xF, false), red, "point asked for");
-        let mixed = color(point, own & !0xF | 1 | 1 << 2, false);
+        assert_eq!(color(linear, own & !0xF, near), red, "point asked for");
+        let mixed = color(point, own & !0xF | 1 | 1 << 2, near);
         assert!((60..90).contains(&mixed[1]), "linear asked for: {mixed:?}");
-        let mixed = color(point, own, true);
+        let mixed = color(point, own, columns);
         assert!((120..136).contains(&mixed[1]), "a smaller level: {mixed:?}");
         let base = own & !(3 << 4) | 2 << 4;
-        assert_eq!(color(point, base, true), red, "the largest level asked for");
+        assert_eq!(
+            color(point, base, columns),
+            red,
+            "the largest level asked for"
+        );
+        // Four rows a pixel but no columns: only an anisotropic filter still tells those apart.
+        let linear = linear | 1 << 23;
+        let mixed = color(linear, own, rows);
+        assert!((120..136).contains(&mixed[1]), "a smaller level: {mixed:?}");
+        let mixed = color(linear, own & !(7 << 6) | 5 << 6, rows);
+        assert!((60..90).contains(&mixed[1]), "16:1 asked for: {mixed:?}");
     }
 
     #[test]
@@ -9680,6 +9693,69 @@ mod tests {
             "unwritten w must stay untouched"
         );
         assert!(!gpu.stats.skipped.contains_key("edram mode"));
+    }
+
+    #[test]
+    fn a_memexport_that_asks_for_its_own_filter_gets_it() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+        // Columns of red and green by turns.
+        let tex = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+        let columns = [[255, 0, 0, 255], [0, 255, 0, 255]].concat();
+        mem.write_bytes(tex, &columns.repeat(16 * 32)).unwrap();
+        let out = mem.alloc_physical(0x1000, 0x1000).expect("buffer");
+        let constant = |dest: u32, c: u32| {
+            [
+                dest | 0xF << 16 | 50 << 26,
+                0,
+                (c << 16) | (c << 8) | (2 << 24),
+            ]
+        };
+        let mut green = |instruction: u32| {
+            // r1 = c1; tfetch2D r1, r1.xy, tf1; eA = c0; eM0 = r1.
+            let tfetch = [
+                1 | 1 << 5 | 1 << 12 | 1 << 20 | 0b01_00 << 26,
+                0b011_010_001_000 | instruction << 12,
+                1 << 14,
+            ];
+            // ALLOC of a memory export, then EXEC_END of the four.
+            let exec = 1 | 4 << 12 | 0b01_00 << 16;
+            let mut vs = vec![1, (12 << 12 | 3 << 9) | exec << 16, exec >> 16 | 2 << 28];
+            let body = [
+                constant(1, 1),
+                tfetch,
+                constant(32 | 1 << 15, 0),
+                mov(33, 1),
+            ];
+            vs.extend(body.as_flattened());
+            let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+            // 8in32, k_32_32_32_32_FLOAT, one element.
+            let format = 2 | (38 << 8) | (7 << 16) | (0x4B0 << 20);
+            let to = [1 << 30 | phys(out) >> 2, 0x4B00_0000, format, 0x4B00_0001];
+            r[ALU_CONSTS..ALU_CONSTS + 4].copy_from_slice(&to);
+            // 0.3 of the way from the ninth column (red) to the tenth.
+            r[ALU_CONSTS + 4] = (8.8f32 / 32.0).to_bits();
+            r[ALU_CONSTS + 5] = 0.5f32.to_bits();
+            let mut tf1 = fetch_8888(phys(tex), 32, 32, 32, 0, IDENTITY);
+            tf1[3] |= 1 << 19 | 1 << 21;
+            r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+            let call = DrawCall {
+                prim: 1,
+                count: 1,
+                index: IndexSource::Auto,
+            };
+            gpu.draw(&r, &mem, &call, &vs, &[]);
+            gpu.finish_memexports(&mem);
+            f32::from_bits(mem.read_be_u32(out + 4))
+        };
+        let own = crate::ucode::FILTER_CONST;
+        let mixed = green(own);
+        assert!((0.25..0.35).contains(&mixed), "{mixed}");
+        assert_eq!(green(own & !0xF), 0.0, "point asked for");
     }
 
     /// Command processor with a shader that copies one vertex of 16 bytes with a memory export: its

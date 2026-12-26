@@ -1471,6 +1471,14 @@ mod tests {
         let samplers: Vec<_> = t.samplers.iter().map(|s| (s.binding, s.filter)).collect();
         assert_eq!(samplers, [(17 + 2 * 3, FILTER_CONST), (513, point)]);
         assert_eq!(t.textures.len(), 1);
+        // The vertex shader of the same draw must not have its own sampler there too.
+        let t = translate(
+            ShaderStage::Vertex,
+            &shader(2, 0b00_01, &[tfetch(point), mov(62, 0, true)]),
+        );
+        validate(&t);
+        let samplers: Vec<_> = t.samplers.iter().map(|s| (s.binding, s.filter)).collect();
+        assert_eq!(samplers, [(80, point)]);
     }
 
     #[test]
