@@ -265,7 +265,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The settings in the file `path`, or the default ones if there is none. A name from another
+    /// code page, as an editor may save it, only spoils its own line.
+    pub fn read(path: &Path) -> Self {
+        Self::parse(&String::from_utf8_lossy(
+            &std::fs::read(path).unwrap_or_default(),
+        ))
+    }
+
     pub fn parse(text: &str) -> Self {
+        // Notepad can put a byte order mark before the first line.
+        let text = text.trim_start_matches('\u{FEFF}');
         let mut s = Self::default();
         let parse_hex = |v: &str| u32::from_str_radix(v.trim().trim_start_matches('#'), 16).ok();
         let parse_bool = |v: &str| {

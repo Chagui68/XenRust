@@ -1168,7 +1168,7 @@ pub fn draw_camera(app: &mut Launcher, ui: &mut Ui, ctx: &egui::Context) {
                             .color(WARN_AMBER),
                         );
                     } else {
-                        for w in &app.hardware.webcams {
+                        for w in app.hardware.webcams.clone() {
                             if ui
                                 .radio(
                                     app.settings.camera_index == w.index,
