@@ -269,7 +269,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         0x0881 => {
             // XamNuiCameraElevationGetAngle(out_angle_ptr) -> live sensor tilt in degrees
             if a0 != 0 {
-                let deg = rt.kinect_preview().tilt_deg.map_or(0, |d| d.round() as i32);
+                let deg = rt.kinect_tilt().map_or(0, |d| d.round() as i32);
                 mem.write_be_u32(a0, deg as u32);
             }
             0
