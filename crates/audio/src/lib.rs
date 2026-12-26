@@ -631,8 +631,10 @@ mod tests {
         let mut q = ramp(9_600);
         let mut out = [0.0f32; 2 * 480];
         let mut last = -1.0;
-        for _ in 0..3_200 {
+        // It takes 30 s. The other 18 s would empty the queue if it never stopped catching up.
+        for round in 0..4_800 {
             reader.fill(&mut q, &mut out, 2);
+            assert_eq!(reader.underruns, 0, "a gap in round {round}");
             for f in out.chunks(2) {
                 let step = f[0] - last;
                 // `f32` counts in eighths up here; a lost frame is a step of 2.
@@ -641,8 +643,14 @@ mod tests {
             }
             let end = q[q.len() - 2];
             q.extend((1..=480).flat_map(|i| [end + i as f32, 0.0]));
+            if round == 1_000 {
+                let left = q.len() / 2;
+                assert!(
+                    left > 6_000,
+                    "{left} left after 10 s: so fast that one hears it"
+                );
+            }
         }
-        assert_eq!(reader.underruns, 0);
         let left = q.len() / 2;
         assert!(left < HOST_CUSHION_FRAMES + 1_000, "{left} frames behind");
         assert!(left > HOST_CUSHION_FRAMES - 500, "{left} frames left");
