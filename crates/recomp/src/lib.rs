@@ -49,6 +49,24 @@ mod tests {
         0x0000_0001_0000_0042
     }
 
+    /// A module that runs code in place, compiled for the processor and with the settings of a
+    /// game, so that the tests see the code that players get.
+    fn jit_module() -> JITModule {
+        let opts = RecompileOptions::default();
+        // `JITBuilder::new` sets these two as well.
+        let jit = [("use_colocated_libcalls", "false"), ("is_pic", "true")];
+        let isa = compiler::target_isa(opts.opt_level, &jit).unwrap();
+        let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
+        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
+        jb.symbol("xenrust_call_import", test_call_import as *const u8);
+        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
+        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
+        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
+        jb.symbol("xenrust_timebase", test_timebase as *const u8);
+        JITModule::new(jb)
+    }
+
     /// Runs a PowerPC function BOTH through `xenrust-cpu`'s reference interpreter AND through
     /// Cranelift native x86-64 machine code, asserting bit-identical CPU and memory results.
     fn assert_matches_interpreter(
@@ -85,15 +103,7 @@ mod tests {
         );
 
         // 2. Cranelift native x86-64 run (in-memory test harness using identical IR emitter)
-        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
-        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
-        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
-        jb.symbol("xenrust_call_import", test_call_import as *const u8);
-        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
-        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
-        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
-        jb.symbol("xenrust_timebase", test_timebase as *const u8);
-        let mut module = JITModule::new(jb);
+        let mut module = jit_module();
         let call_conv = module.isa().default_call_conv();
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
 
@@ -384,15 +394,7 @@ mod tests {
         let insn_b0 = 0x3863_0014_u32; // addi r3, r3, 20
         let insn_b1 = 0x4E80_0020_u32; // blr
 
-        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
-        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
-        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
-        jb.symbol("xenrust_call_import", test_call_import as *const u8);
-        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
-        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
-        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
-        jb.symbol("xenrust_timebase", test_timebase as *const u8);
-        let mut module = JITModule::new(jb);
+        let mut module = jit_module();
         let call_conv = module.isa().default_call_conv();
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
 
@@ -483,19 +485,7 @@ mod tests {
         // A: addi r3,r3,-1; cmpwi r3,0; beqlr; b B.   B: b A.
         let code_a = [0x3863_FFFF_u32, 0x2C03_0000, 0x4D82_0020, 0x4800_0004];
         let code_b = [0x4BFF_FFF0_u32];
-        let mut jb = JITBuilder::with_flags(
-            &[("preserve_frame_pointers", "true")],
-            cranelift_module::default_libcall_names(),
-        )
-        .unwrap();
-        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
-        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
-        jb.symbol("xenrust_call_import", test_call_import as *const u8);
-        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
-        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
-        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
-        jb.symbol("xenrust_timebase", test_timebase as *const u8);
-        let mut module = JITModule::new(jb);
+        let mut module = jit_module();
         let call_conv = module.isa().default_call_conv();
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
         let mut tail_sig = Signature::new(CallConv::Tail);
@@ -574,15 +564,7 @@ mod tests {
     fn probed_function_reports_its_address_to_the_hook_on_entry() {
         let addr = 0x8200_2000u32;
         let words = [0x3863_0001_u32, 0x4E80_0020]; // addi r3, r3, 1; blr
-        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
-        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
-        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
-        jb.symbol("xenrust_call_import", test_call_import as *const u8);
-        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
-        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
-        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
-        jb.symbol("xenrust_timebase", test_timebase as *const u8);
-        let mut module = JITModule::new(jb);
+        let mut module = jit_module();
         let call_conv = module.isa().default_call_conv();
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
         let mut sig = Signature::new(call_conv);
@@ -1585,15 +1567,7 @@ mod tests {
         for &w in words {
             code_bytes.extend_from_slice(&w.to_be_bytes());
         }
-        let mut jb = JITBuilder::new(cranelift_module::default_libcall_names()).unwrap();
-        jb.symbol("xenrust_exec_fallback", xenrust_exec_fallback as *const u8);
-        jb.symbol("xenrust_call_indirect", test_call_indirect as *const u8);
-        jb.symbol("xenrust_call_import", test_call_import as *const u8);
-        jb.symbol("xenrust_call_hook", test_call_hook as *const u8);
-        jb.symbol("xenrust_mmio_read32", test_mmio_read32 as *const u8);
-        jb.symbol("xenrust_mmio_write32", test_mmio_write32 as *const u8);
-        jb.symbol("xenrust_timebase", test_timebase as *const u8);
-        let mut module = JITModule::new(jb);
+        let mut module = jit_module();
         let call_conv = module.isa().default_call_conv();
         let helpers = declare_runtime_helpers(&mut module, call_conv).unwrap();
         let mut sig = Signature::new(call_conv);
