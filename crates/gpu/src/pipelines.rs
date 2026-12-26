@@ -115,12 +115,13 @@ pub enum Record {
 const HEADER: [u32; 2] = [0x5852_504C, 2];
 const SHADER: u32 = 1;
 const PIPELINE: u32 = 2;
-/// The colour formats by their number in the file.
-const COLORS: [wgpu::TextureFormat; 4] = [
+/// The colour formats by their number in the file: all that `host_format` gives, new ones last.
+const COLORS: [wgpu::TextureFormat; 5] = [
     wgpu::TextureFormat::Rgba8Unorm,
     wgpu::TextureFormat::Rgb10a2Unorm,
     wgpu::TextureFormat::Rgba16Float,
     wgpu::TextureFormat::Rgba8UnormSrgb,
+    wgpu::TextureFormat::Rgba32Float,
 ];
 
 impl Record {
@@ -298,10 +299,15 @@ mod tests {
             color: wgpu::TextureFormat::Rgba8UnormSrgb,
             ..key(8)
         });
+        let float = Record::Pipeline(PipelineKey {
+            color: wgpu::TextureFormat::Rgba32Float,
+            ..key(9)
+        });
         store.add(&gamma);
+        store.add(&float);
         drop(store);
         let (_, records) = Store::open(&path).expect("opened");
-        assert_eq!(records.get(2), Some(&gamma), "added after the good part");
+        assert_eq!(records[2..], [gamma, float], "added after the good part");
         let _ = std::fs::remove_file(&path);
     }
 
