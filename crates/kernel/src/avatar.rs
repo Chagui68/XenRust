@@ -201,7 +201,7 @@ impl AvatarProfile {
 
     pub fn parse_bytes(bytes: &[u8], fallback_name: String) -> Result<Self, String> {
         if bytes.len() < 16 {
-            return Err("archivo de avatar demasiado pequeño o vacío".into());
+            return Err("the file is too small for an avatar".into());
         }
         // 1. Xbox 360 STFS profile / avatar package (`CON `, `LIVE`, `PIRS`).
         if matches!(&bytes[..4], b"CON " | b"LIVE" | b"PIRS") {
@@ -339,7 +339,7 @@ impl AvatarProfile {
                 metadata,
             });
         }
-        Err("formato de avatar no reconocido (usa .xavatar, .bin, paquete STFS de perfil Xbox 360 o .xav/.json)".into())
+        Err("not a known avatar format".into())
     }
 
     /// Exports this profile as a raw 1000-byte Xbox 360 `.xavatar` binary or `.xav` text preset.
