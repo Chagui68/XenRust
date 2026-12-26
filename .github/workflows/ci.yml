@@ -28,6 +28,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+      # The part that is only used with a game linked in. Clippy links nothing, so any file will do.
+      - run: cargo clippy --locked --release -p xenrust-runner --all-targets -- -D warnings
+        env:
+          XENRUST_LINK_OBJ: Cargo.toml
 
   test:
     name: Tests
