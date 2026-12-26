@@ -909,6 +909,14 @@ impl XenRuntime {
             .clone()
     }
 
+    /// The camera's tilt in degrees, without a copy of the preview's pictures.
+    pub fn kinect_tilt(&self) -> Option<f32> {
+        self.kinect_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tilt_deg
+    }
+
     pub fn push_kinect_motor_cmd(&self, cmd: KinectMotorCmd) {
         self.kinect_motor_cmds
             .lock()
