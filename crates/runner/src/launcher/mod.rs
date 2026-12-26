@@ -1270,14 +1270,16 @@ impl Launcher {
             Ok(Some(status)) if !status.success() => {
                 let log = std::fs::read(log).unwrap_or_default();
                 let lines: Vec<String> = last_lines(&log).collect();
-                let why = lines.iter().rfind(|l| !l.trim().is_empty());
+                // After a panic, Rust ends with a note on how to get a backtrace.
+                let why = (lines.iter().map(|l| l.trim()))
+                    .rfind(|l| !l.is_empty() && !l.starts_with("note: "));
                 self.error = format!(
                     "{}: {}",
                     self.settings.ui_lang.t(
                         "El juego se cerró al iniciar",
                         "The game closed while starting",
                     ),
-                    why.map_or_else(|| status.to_string(), |l| l.trim().to_string())
+                    why.map_or_else(|| status.to_string(), str::to_string)
                 );
                 for line in lines {
                     self.log_line(format!("  [err] {line}"));
@@ -1941,6 +1943,11 @@ fn shorten(s: &str, max_chars: usize) -> String {
 }
 
 impl eframe::App for Launcher {
+    /// Unlike `ui`, this also runs while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.watch_game(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_ui(ui);
     }
@@ -1949,7 +1956,6 @@ impl eframe::App for Launcher {
 impl Launcher {
     pub fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.watch_game(&ctx);
 
         // Handle dropped files.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2901,8 +2907,9 @@ mod tests {
             events,
             ..Default::default()
         };
-        // Exact same path as `eframe::App::ui`: runs directly on `root_ui`.
+        // Exact same path as `eframe::App`: `logic`, then `ui` directly on `root_ui`.
         let mut out = ctx.run_ui(raw, |ui| {
+            eframe::App::logic(launcher, ui.ctx(), &mut eframe::Frame::_new_kittest());
             launcher.draw_ui(ui);
         });
         out.textures_delta.clear();
@@ -3058,7 +3065,8 @@ mod tests {
         // This test program doesn't know the option either, and ends with an error.
         let log = std::env::temp_dir().join(format!("xenrust_start_{}.log", std::process::id()));
         let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
-        std::fs::write(&log, text + "Error: no such disc\n\n").unwrap();
+        let end = "Error: no such disc\nnote: run with `RUST_BACKTRACE=1`\n\n";
+        std::fs::write(&log, text + end).unwrap();
         let mut game = Command::new(std::env::current_exe().unwrap())
             .arg("--no-such-option")
             .stderr(Stdio::null())
@@ -3066,12 +3074,31 @@ mod tests {
             .unwrap();
         game.wait().unwrap();
         launcher.started = Some((game, log.clone(), Instant::now()));
+        // A minimized launcher sees it too: eframe calls only `logic` then.
+        let hidden = |launcher: &mut Launcher| {
+            ctx.run_logic(&egui::RawInput::default(), |ctx| {
+                eframe::App::logic(launcher, ctx, &mut eframe::Frame::_new_kittest());
+            })
+        };
+        let _ = hidden(&mut launcher);
+        assert!(launcher.started.is_none());
         let _ = run_frame(&ctx, &mut launcher, Vec::new());
         let out = run_frame(&ctx, &mut launcher, Vec::new());
         assert!(find_text_center(&out.shapes, "Error: no such disc").is_some());
-        assert!(launcher.started.is_none());
         let logs = launcher.logs.lock().unwrap().join("\n");
         assert!(logs.contains("line 59") && !logs.contains("line 9\n"));
+
+        // And it closes when the game did start.
+        let mut game = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(game.wait().unwrap().success());
+        launcher.started = Some((game, log.clone(), Instant::now()));
+        let out = hidden(&mut launcher);
+        let commands = &out.viewport_commands[&egui::ViewportId::ROOT];
+        assert!(commands.contains(&egui::ViewportCommand::Close));
         std::fs::remove_file(log).unwrap();
     }
 }
