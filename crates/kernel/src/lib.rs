@@ -1419,6 +1419,36 @@ mod tests {
     }
 
     #[test]
+    fn a_game_can_reserve_and_release_memory_without_end() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let m = &rt.memory;
+        let base = m.alloc_system(8, 8).unwrap();
+        let size = base + 4;
+        let mut call = |ordinal: u16, at: u32, len: u32, kind: u32| {
+            m.write_be_u32(base, at);
+            m.write_be_u32(size, len);
+            ctx.r[3..6].copy_from_slice(&[u64::from(base), u64::from(size), u64::from(kind)]);
+            rt.handle_import(&mut ctx, 0, ordinal);
+            (ctx.r[3] as u32, m.read_be_u32(base))
+        };
+        // 100 regions of 16 MiB, two at a time, in 64 KiB pages. The heap has 768 MiB.
+        let mut before = None;
+        for _ in 0..100 {
+            let (status, at) = call(0x00CC, 0, 0x100_0000, 0x2000_2000); // NtAllocateVirtualMemory
+            assert_eq!(status, 0);
+            assert_eq!(call(0x00CC, at, 0x1_0000, 0x2000_1000), (0, at), "commit");
+            if let Some(before) = before.replace(at) {
+                assert_ne!(before, at, "still in use");
+                assert_eq!(call(0x00DC, before, 0, 0x8000).0, 0); // NtFreeVirtualMemory
+            }
+        }
+    }
+
+    #[test]
     fn kernel_memory_events_tls_and_nui_kinect_injection() {
         let rt = XenRuntime::new().expect("create runtime");
         let thread = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_0000, 0, false)

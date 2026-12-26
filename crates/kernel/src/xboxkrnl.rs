@@ -155,7 +155,8 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     ctx.lr as u32
                 );
             }
-            if base != 0 && size > 0 && size <= 0x1000_0000 && mem.is_committed(base) {
+            let released = a2 & 0x8000 != 0 && mem.free_virtual(base); // MEM_RELEASE
+            if !released && base != 0 && size > 0 && size <= 0x1000_0000 && mem.is_committed(base) {
                 // Zero freed/decommitted pages so subsequent MEM_COMMIT without MEM_NOZERO sees clean zeros.
                 let chunk = [0u8; 4096];
                 let mut rem = size;

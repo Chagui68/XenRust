@@ -63,6 +63,10 @@ struct MemoryBookkeeping {
     next_phys: u32,
     /// Allocation sizes by guest virtual base address (for `MmQueryAllocationSize` / `NtFreeVirtualMemory`).
     allocations: BTreeMap<u32, u32>,
+    /// Live regions of the 64 KiB heap (`address -> size`): what a game gives back is a whole one.
+    regions: BTreeMap<u32, u32>,
+    /// Released regions of the 64 KiB heap (`address -> size`, merged with their neighbours).
+    virt_free: BTreeMap<u32, u32>,
     /// Freed physical ranges below `next_phys` (`offset -> size`, merged with their neighbours).
     phys_free: BTreeMap<u32, u32>,
     /// Freed physical ranges not yet reusable (`freed at, offset, size`), oldest first.
@@ -74,21 +78,52 @@ impl MemoryBookkeeping {
     /// Moves quarantined physical ranges that `ready` accepts (by free time, oldest first) to
     /// `phys_free`, merged with their free neighbours.
     fn release_quarantined(&mut self, ready: impl Fn(Instant) -> bool) {
-        while let Some(&(freed, mut start, mut len)) = self.phys_quarantine.front() {
+        while let Some(&(freed, start, len)) = self.phys_quarantine.front() {
             if !ready(freed) {
                 break;
             }
             self.phys_quarantine.pop_front();
-            if let Some((&prev, &plen)) = self.phys_free.range(..start).next_back()
-                && prev + plen == start
-            {
-                self.phys_free.remove(&prev);
-                (start, len) = (prev, plen + len);
-            }
-            if let Some(nlen) = self.phys_free.remove(&(start + len)) {
-                len += nlen;
-            }
-            self.phys_free.insert(start, len);
+            give_back(&mut self.phys_free, start, len);
+        }
+    }
+}
+
+/// Adds a range to `free`, merged with its free neighbours.
+fn give_back(free: &mut BTreeMap<u32, u32>, mut start: u32, mut len: u32) {
+    if let Some((&prev, &plen)) = free.range(..start).next_back()
+        && prev + plen == start
+    {
+        free.remove(&prev);
+        (start, len) = (prev, plen + len);
+    }
+    if let Some(nlen) = free.remove(&(start + len)) {
+        len += nlen;
+    }
+    free.insert(start, len);
+}
+
+/// Takes `size` bytes out of the first range of `free` they fit in.
+fn take_first_fit(free: &mut BTreeMap<u32, u32>, size: u32, align: u32) -> Option<u32> {
+    let at = free.iter().find_map(|(&start, &len)| {
+        let at = align_up(start, align);
+        (at.checked_add(size)? <= start + len).then_some(at)
+    })?;
+    take(free, at, size);
+    Some(at)
+}
+
+/// Takes `at..at + size` out of `free`, as far as it is in there.
+fn take(free: &mut BTreeMap<u32, u32>, at: u32, size: u32) {
+    let end = at.saturating_add(size);
+    while let Some((&start, &len)) = free.range(..end).next_back()
+        && start + len > at
+    {
+        free.remove(&start);
+        if start < at {
+            free.insert(start, at - start);
+        }
+        if start + len > end {
+            free.insert(end, start + len - end);
         }
     }
 }
@@ -131,6 +166,8 @@ impl GuestMemory {
                 next_stack_top: 0x7EF0_0000,
                 next_phys: 0x0100_0000,
                 allocations: BTreeMap::new(),
+                regions: BTreeMap::new(),
+                virt_free: BTreeMap::new(),
                 phys_free: BTreeMap::new(),
                 phys_quarantine: VecDeque::new(),
                 phys_reuse_delay: PHYS_REUSE_DELAY,
@@ -152,6 +189,8 @@ impl GuestMemory {
                 next_stack_top: 0,
                 next_phys: 0,
                 allocations: BTreeMap::new(),
+                regions: BTreeMap::new(),
+                virt_free: BTreeMap::new(),
                 phys_free: BTreeMap::new(),
                 phys_quarantine: VecDeque::new(),
                 phys_reuse_delay: PHYS_REUSE_DELAY,
@@ -259,24 +298,49 @@ impl GuestMemory {
             self.commit(requested, size)?;
             let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             book.allocations.insert(requested, size);
+            take(&mut book.virt_free, requested, size);
             return Ok(requested);
         }
         if !large_pages {
             return self.alloc_system(size, 0x1000);
         }
-        let addr = {
+        let (addr, reused) = {
             let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
-            let aligned = align_up(book.next_virt_64k, 0x1_0000);
-            let next = aligned.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
-            if next >= 0x6FFF_0000 {
-                return Err(MemoryError::OutOfMemory);
-            }
-            book.next_virt_64k = next;
-            book.allocations.insert(aligned, size);
-            aligned
+            let reuse = take_first_fit(&mut book.virt_free, size, 0x1_0000);
+            let addr = if let Some(addr) = reuse {
+                addr
+            } else {
+                let aligned = align_up(book.next_virt_64k, 0x1_0000);
+                let next = aligned.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
+                if next >= 0x6FFF_0000 {
+                    return Err(MemoryError::OutOfMemory);
+                }
+                book.next_virt_64k = next;
+                aligned
+            };
+            book.allocations.insert(addr, size);
+            book.regions.insert(addr, size);
+            (addr, reuse.is_some())
         };
         self.commit(addr, size)?;
+        if reused {
+            // As fresh pages.
+            let _ = self.write_bytes(addr, &vec![0u8; size as usize]);
+        }
         Ok(addr)
+    }
+
+    /// Gives a region of the 64 KiB heap back for reuse, with all that was committed in it (it
+    /// stays committed on the PC). False if `addr` is not the start of a live one.
+    pub fn free_virtual(&self, addr: u32) -> bool {
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(size) = book.regions.remove(&addr) else {
+            return false;
+        };
+        let region = addr..addr + size;
+        book.allocations.retain(|at, _| !region.contains(at));
+        give_back(&mut book.virt_free, addr, size);
+        true
     }
 
     /// Allocates a thread stack in `0x7000_0000..0x7EF0_0000`, returning `(stack_limit, stack_base)`.
@@ -310,32 +374,16 @@ impl GuestMemory {
             book.release_quarantined(|freed| now.duration_since(freed) >= delay);
             // First fit in a freed range, else past everything handed out so far; when that runs
             // out, ranges still in quarantine beat failing the allocation.
-            let fits = |book: &MemoryBookkeeping| {
-                book.phys_free.iter().find_map(|(&start, &len)| {
-                    let phys = align_up(start, align);
-                    (phys.checked_add(size)? <= start + len).then_some((start, len, phys))
-                })
-            };
-            let mut reuse = fits(&book);
+            let mut reuse = take_first_fit(&mut book.phys_free, size, align);
             if reuse.is_none()
                 && align_up(book.next_phys, align).saturating_add(size) >= 0x1FE0_0000
             {
                 book.release_quarantined(|_| true);
-                reuse = fits(&book);
+                reuse = take_first_fit(&mut book.phys_free, size, align);
             }
             let reused = reuse.is_some();
             let phys = match reuse {
-                Some((start, len, phys)) => {
-                    book.phys_free.remove(&start);
-                    if phys > start {
-                        book.phys_free.insert(start, phys - start);
-                    }
-                    if phys + size < start + len {
-                        book.phys_free
-                            .insert(phys + size, start + len - phys - size);
-                    }
-                    phys
-                }
+                Some(phys) => phys,
                 None => {
                     let phys = align_up(book.next_phys, align);
                     let next = phys.checked_add(size).ok_or(MemoryError::OutOfMemory)?;
@@ -889,6 +937,30 @@ mod tests {
         let pages = mem.alloc_virtual(0, 0x1800, false).expect("pages");
         assert_eq!(pages % 0x1000, 0);
         assert!(mem.alloc_system(4, 4).expect("block") >= pages + 0x2000);
+    }
+
+    #[test]
+    fn released_virtual_memory_is_reused() {
+        let mem = GuestMemory::new().expect("reserve");
+        let a = mem.alloc_virtual(0, 0x3_0000, true).unwrap();
+        let b = mem.alloc_virtual(0, 0x1_0000, true).unwrap();
+        // A game reserves a region, then commits parts of it.
+        assert_eq!(mem.alloc_virtual(a, 0x1000, true).unwrap(), a);
+        mem.write_be_u32(a + 0x2_0000, 7);
+        assert!(!mem.free_virtual(a + 0x1_0000), "not the start of one");
+        assert!(mem.free_virtual(a));
+        assert!(!mem.free_virtual(a), "already free");
+        assert_eq!(mem.query_allocation_size(a), None);
+        // The middle of it is asked for by its address: that part is not handed out again.
+        mem.alloc_virtual(a + 0x1_0000, 0x1_0000, true).unwrap();
+        assert_eq!(mem.alloc_virtual(0, 0x1_0000, true).unwrap(), a);
+        assert_eq!(mem.alloc_virtual(0, 0x1_0000, true).unwrap(), a + 0x2_0000);
+        assert_eq!(mem.read_be_u32(a + 0x2_0000), 0, "zeroed");
+        // The neighbours are one range again.
+        for region in [a + 0x2_0000, b] {
+            assert!(mem.free_virtual(region));
+        }
+        assert_eq!(mem.alloc_virtual(0, 0x2_0000, true).unwrap(), a + 0x2_0000);
     }
 
     #[test]
