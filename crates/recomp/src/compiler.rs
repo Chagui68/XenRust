@@ -4,7 +4,7 @@ use std::path::Path;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, types};
-use cranelift_codegen::isa::{self, CallConv};
+use cranelift_codegen::isa::{self, CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
@@ -253,6 +253,35 @@ pub fn declare_runtime_helpers<M: Module>(
     })
 }
 
+/// The processor and the settings that games are compiled for, with `more` settings.
+pub(crate) fn target_isa(
+    opt_level: &str,
+    more: &[(&str, &str)],
+) -> Result<OwnedTargetIsa, RecompError> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", opt_level)
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    // Cranelift's x64 `return_call` (guest tail branches, ADR-041) needs frame pointers.
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    for (name, value) in more {
+        flag_builder
+            .set(name, value)
+            .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    }
+    let mut isa_builder =
+        isa::lookup(Triple::host()).map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    // x86-64-v2 (SSE4.2, POPCNT), the floor Windows 11 needs: VMX byte shuffles use SSSE3/SSE4.1.
+    isa_builder
+        .enable("nehalem")
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| RecompError::Cranelift(e.to_string()))
+}
+
 /// Compiles all discovered functions of `xex` into a native x86-64 COFF object byte buffer,
 /// including an embedded sorted `XENRUST_FUNC_TABLE` relocation table for O(log N) indirect calls.
 pub fn compile_to_object_bytes(
@@ -260,23 +289,7 @@ pub fn compile_to_object_bytes(
     analysis: &BinaryAnalysis,
     opts: &RecompileOptions,
 ) -> Result<(Vec<u8>, CompileReport), RecompError> {
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("opt_level", opts.opt_level)
-        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
-    // Cranelift's x64 `return_call` (guest tail branches, ADR-041) needs frame pointers.
-    flag_builder
-        .set("preserve_frame_pointers", "true")
-        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
-    let mut isa_builder =
-        isa::lookup(Triple::host()).map_err(|e| RecompError::Cranelift(e.to_string()))?;
-    // x86-64-v2 (SSE4.2, POPCNT), the floor Windows 11 needs: VMX byte shuffles use SSSE3/SSE4.1.
-    isa_builder
-        .enable("nehalem")
-        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    let isa = target_isa(opts.opt_level, &[])?;
     let call_conv = isa.default_call_conv();
 
     let obj_builder = ObjectBuilder::new(
