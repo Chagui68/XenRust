@@ -2,7 +2,7 @@
 //! delivers them (not mirrored), each with the moment it arrived.
 
 use std::error::Error;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use nokhwa::pixel_format::RgbFormat;
@@ -11,11 +11,108 @@ use nokhwa::{Buffer, Camera};
 
 use crate::pose::{HEIGHT, WIDTH};
 
-/// The newest frame the camera thread took and when it arrived, until read() takes it.
-type Slot = Arc<(Mutex<Option<(Instant, Result<Buffer, String>)>>, Condvar)>;
+/// What the camera threads share with the reader.
+#[derive(Default)]
+struct Shared {
+    /// The newest frame and when it arrived, until read() takes it.
+    newest: Option<(Instant, Result<Buffer, String>)>,
+    /// The camera thread that counts: one that hangs in the driver cannot be stopped, so another
+    /// takes its turn.
+    turn: u32,
+    /// Its camera has sent a picture since it was opened.
+    delivered: bool,
+    /// Its last sign of life.
+    heard: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct Slot(Arc<(Mutex<Shared>, Condvar)>);
+
+impl Slot {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands over what thread `me` got. False when another one has taken over: `me` is to end.
+    fn put(&self, me: u32, frame: Result<Buffer, String>) -> bool {
+        let mut s = self.lock();
+        if frame.is_ok() && !s.delivered {
+            // Also from one given up too early: it may still hold the camera, and then no other
+            // thread can open it.
+            s.turn = me;
+        }
+        if s.turn != me {
+            return false;
+        }
+        s.delivered |= frame.is_ok();
+        let now = Instant::now();
+        s.heard = Some(now);
+        s.newest = Some((now, frame));
+        self.0.1.notify_one();
+        true
+    }
+
+    /// Thread `me` is about to open a camera, which takes longer than a picture.
+    fn opening(&self, me: u32) {
+        let mut s = self.lock();
+        if s.turn == me {
+            s.delivered = false;
+            s.heard = Some(Instant::now());
+        }
+    }
+}
+
+/// How long to wait for a camera.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// For the next picture, and between two looks for a camera that is away.
+    picture: Duration,
+    /// For the first one of a camera that is being opened.
+    opening: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    picture: Duration::from_secs(2),
+    opening: Duration::from_secs(10),
+};
+
+/// The host's cameras, or a test's.
+trait Cameras: Clone + Send + 'static {
+    type Camera;
+    fn list(&self) -> Vec<WebcamInfo>;
+    fn open(&self, index: u32) -> Result<Self::Camera, String>;
+    fn frame(&self, camera: &mut Self::Camera) -> Result<Buffer, String>;
+}
+
+#[derive(Clone)]
+struct Host;
+
+impl Cameras for Host {
+    type Camera = Camera;
+
+    fn list(&self) -> Vec<WebcamInfo> {
+        list_webcams()
+    }
+
+    fn open(&self, index: u32) -> Result<Camera, String> {
+        open_camera(index)
+    }
+
+    fn frame(&self, camera: &mut Camera) -> Result<Buffer, String> {
+        camera.frame().map_err(|e| e.to_string())
+    }
+}
 
 pub struct Webcam {
     slot: Slot,
+    patience: Patience,
+    /// Starts another camera thread, with this number.
+    replace: Box<dyn Fn(u32) + Send>,
+    threads: u32,
+    /// Threads given up since the last picture.
+    given_up: u32,
+    /// The last read() failed: the next ones do not wait as long.
+    lost: bool,
 }
 
 /// One camera frame: 640x480 RGB, and when the camera thread received it (for latency).
@@ -29,6 +126,8 @@ pub struct CameraFrame {
 pub struct WebcamInfo {
     pub index: u32,
     pub name: String,
+    /// What the host tells it apart by (its symbolic link on Windows), empty if nothing.
+    pub link: String,
 }
 
 /// Enumerates connected webcams without starting any capture stream.
@@ -50,6 +149,7 @@ pub fn list_webcams() -> Vec<WebcamInfo> {
             } else {
                 name
             },
+            link: dev.misc(),
         });
     }
     out
@@ -83,49 +183,177 @@ fn open_camera(index: u32) -> Result<Camera, String> {
     ))
 }
 
+/// The camera to look for when it is gone.
+#[derive(Clone)]
+struct Wanted {
+    camera: WebcamInfo,
+    /// The links of the others that were there with it.
+    others: Vec<String>,
+}
+
+impl Wanted {
+    fn new(index: u32, list: Vec<WebcamInfo>) -> Self {
+        let (mut own, others): (Vec<_>, Vec<_>) = list.into_iter().partition(|c| c.index == index);
+        let others = others.into_iter().map(|c| c.link);
+        Wanted {
+            camera: own.pop().unwrap_or(WebcamInfo {
+                index,
+                name: format!("Webcam #{index}"),
+                link: String::new(),
+            }),
+            others: others.filter(|l| !l.is_empty()).collect(),
+        }
+    }
+
+    /// Its index now: while it is away, its old one may be another camera. In another USB port it
+    /// has another link, so then by its name, but not one of the others of the same model.
+    fn find(&self, list: &[WebcamInfo]) -> Option<u32> {
+        let mine = &self.camera;
+        list.iter()
+            .find(|c| !c.link.is_empty() && c.link == mine.link)
+            .or_else(|| {
+                list.iter()
+                    .find(|c| c.name == mine.name && !self.others.contains(&c.link))
+            })
+            .map(|c| c.index)
+    }
+}
+
+/// The camera thread `me`: takes every frame as it comes in and looks for the camera when it is
+/// gone. Ends only when another thread has taken over.
+// shortcut: no camera is ever dropped. nokhwa 0.10.11's MediaFoundationDevice::drop shuts Media
+// Foundation and COM down before its source reader is released, which crashes at exit when a
+// window (--preview) pumps messages. Drop them if nokhwa fixes the order.
+fn take_frames<C: Cameras>(
+    cameras: &C,
+    slot: &Slot,
+    me: u32,
+    mut camera: Option<C::Camera>,
+    wanted: &Wanted,
+    patience: Patience,
+) {
+    let mut failing: Option<Instant> = None;
+    loop {
+        if camera.is_none() || failing.is_some_and(|t| t.elapsed() >= patience.picture) {
+            failing = None; // the next try after as long again
+            slot.opening(me);
+            if let Some(index) = wanted.find(&cameras.list())
+                && let Ok(back) = cameras.open(index)
+            {
+                std::mem::forget(camera.replace(back));
+            }
+        }
+        let Some(open) = &mut camera else {
+            if !slot.put(me, Err("the camera is away".into())) {
+                return;
+            }
+            std::thread::sleep(patience.picture);
+            continue;
+        };
+        let frame = cameras.frame(open);
+        let failed = frame.is_err();
+        if !slot.put(me, frame) {
+            std::mem::forget(camera);
+            return;
+        }
+        if failed {
+            failing.get_or_insert_with(Instant::now);
+            std::thread::sleep(Duration::from_millis(30)); // a dead camera must not spin
+        } else {
+            failing = None;
+        }
+    }
+}
+
 impl Webcam {
     /// Opens camera `index` on a thread of its own, which takes every frame as it comes in
     /// and keeps only the newest. When pose estimation is slower than the camera (Xenia
     /// busy), the driver otherwise queues ~4 frames and the game gets the motion ~130 ms late.
     pub fn open(index: u32) -> Result<Self, Box<dyn Error>> {
+        Self::open_with(Host, index, PATIENCE)
+    }
+
+    fn open_with<C: Cameras>(
+        cameras: C,
+        index: u32,
+        patience: Patience,
+    ) -> Result<Self, Box<dyn Error>> {
         let slot = Slot::default();
         let (opened, result) = mpsc::channel();
-        let s = slot.clone();
-        // shortcut: the camera is never dropped. nokhwa 0.10.11's MediaFoundationDevice::drop
-        // shuts Media Foundation and COM down before its source reader is released, which
-        // crashes at exit when a window (--preview) pumps messages. The thread never ends,
-        // so the camera lives until the process ends; end it if nokhwa fixes the order.
+        let (s, c) = (slot.clone(), cameras.clone());
         std::thread::spawn(move || {
-            let mut cam = match open_camera(index) {
-                Ok(cam) => cam,
+            let wanted = Wanted::new(index, c.list());
+            let camera = match c.open(index) {
+                Ok(camera) => camera,
                 Err(e) => return opened.send(Err(e)).unwrap_or(()),
             };
-            opened.send(Ok(())).unwrap_or(());
-            loop {
-                let frame = cam.frame().map_err(|e| e.to_string());
-                let arrived = Instant::now();
-                let failed = frame.is_err();
-                let (m, cv) = &*s;
-                *m.lock().unwrap() = Some((arrived, frame));
-                cv.notify_one();
-                if failed {
-                    std::thread::sleep(Duration::from_millis(30)); // a dead camera must not spin
-                }
-            }
+            s.opening(0);
+            opened.send(Ok(wanted.clone())).unwrap_or(());
+            take_frames(&c, &s, 0, Some(camera), &wanted, patience);
         });
-        result.recv().map_err(|_| "camera thread ended")??;
-        Ok(Webcam { slot })
+        let wanted = result.recv().map_err(|_| "camera thread ended")??;
+        let s = slot.clone();
+        let replace = Box::new(move |me| {
+            let (c, s, wanted) = (cameras.clone(), s.clone(), wanted.clone());
+            std::thread::spawn(move || take_frames(&c, &s, me, None, &wanted, patience));
+        });
+        Ok(Webcam {
+            slot,
+            patience,
+            replace,
+            threads: 1,
+            given_up: 0,
+            lost: false,
+        })
+    }
+
+    /// Waits for a frame not read yet. A camera that is lost may give no error: the driver call
+    /// then never returns, so a thread that is silent for too long is replaced by a new one.
+    fn next(&mut self) -> Result<(Instant, Buffer), String> {
+        let slot = self.slot.clone();
+        let mut s = slot.lock();
+        loop {
+            let wait = if self.lost {
+                Duration::from_millis(30)
+            } else {
+                self.patience.picture
+            };
+            let waited = slot.0.1.wait_timeout_while(s, wait, |s| s.newest.is_none());
+            s = waited.unwrap_or_else(|e| e.into_inner()).0;
+            if let Some((arrived, frame)) = s.newest.take() {
+                self.lost = frame.is_err();
+                if !self.lost {
+                    self.given_up = 0;
+                }
+                return frame.map(|f| (arrived, f));
+            }
+            let patience = if s.delivered {
+                self.patience.picture
+            } else {
+                // Longer each time: a camera that opens but never sends must not leave a thread
+                // behind every few seconds.
+                self.patience.opening * (1 << self.given_up.min(3))
+            };
+            let silent = s.heard.map_or(Duration::ZERO, |t| t.elapsed());
+            if silent >= patience {
+                s.turn = self.threads;
+                s.delivered = false;
+                s.heard = Some(Instant::now());
+                (self.replace)(self.threads);
+                self.threads += 1;
+                self.given_up += 1;
+            } else if !self.lost && !s.delivered {
+                continue; // it was just opened, and cameras can be slow to start
+            }
+            self.lost = true;
+            return Err("it sends no pictures".into());
+        }
     }
 
     /// Newest frame as 640x480 RGB (blocks until the camera delivers one not read yet).
     pub fn read(&mut self) -> Result<CameraFrame, Box<dyn Error>> {
-        let (m, cv) = &*self.slot;
-        let (arrived, frame) = cv
-            .wait_while(m.lock().map_err(|_| "camera thread died")?, |f| f.is_none())
-            .map_err(|_| "camera thread died")?
-            .take()
-            .expect("waited for a frame");
-        let img = frame?.decode_image::<RgbFormat>()?;
+        let (arrived, frame) = self.next()?;
+        let img = frame.decode_image::<RgbFormat>()?;
         let (w, h) = (img.width() as usize, img.height() as usize);
         let rgb = if (w, h) == (WIDTH, HEIGHT) {
             img.into_raw()
@@ -178,6 +406,195 @@ mod tests {
             resize(&[0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255], 2, 2)[..3],
             [0, 0, 0]
         );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does {
+        /// Sends pictures of this grey.
+        Send(u8),
+        Fail,
+        /// Gives neither a picture nor an error.
+        Hang,
+    }
+
+    /// Cameras without hardware: those plugged in, and what each opened one does.
+    #[derive(Clone, Default)]
+    struct Pretend(Arc<Mutex<PretendState>>);
+
+    #[derive(Default)]
+    struct PretendState {
+        plugged: Vec<WebcamInfo>,
+        /// By the order they were opened in.
+        opened: Vec<Does>,
+        /// What the next one opened does; None: it cannot be opened.
+        next: Option<Does>,
+        /// The threads that have looked for a camera.
+        looked: std::collections::HashSet<std::thread::ThreadId>,
+    }
+
+    impl Cameras for Pretend {
+        type Camera = usize;
+
+        fn list(&self) -> Vec<WebcamInfo> {
+            let mut s = self.0.lock().unwrap();
+            s.looked.insert(std::thread::current().id());
+            s.plugged.clone()
+        }
+
+        fn open(&self, index: u32) -> Result<usize, String> {
+            let mut s = self.0.lock().unwrap();
+            assert!(s.plugged.iter().any(|c| c.index == index), "not plugged in");
+            let does = s.next.ok_or("busy")?;
+            s.opened.push(does);
+            Ok(s.opened.len() - 1)
+        }
+
+        fn frame(&self, camera: &mut usize) -> Result<Buffer, String> {
+            loop {
+                std::thread::sleep(Duration::from_millis(5));
+                let does = self.0.lock().unwrap().opened[*camera];
+                match does {
+                    Does::Send(grey) => {
+                        let res = nokhwa::utils::Resolution::new(WIDTH as u32, HEIGHT as u32);
+                        let rgb = vec![grey; WIDTH * HEIGHT * 3];
+                        return Ok(Buffer::new(res, &rgb, FrameFormat::RAWRGB));
+                    }
+                    Does::Fail => return Err("lost".into()),
+                    Does::Hang => {}
+                }
+            }
+        }
+    }
+
+    const QUICK: Patience = Patience {
+        picture: Duration::from_millis(300),
+        opening: Duration::from_millis(1000),
+    };
+
+    fn info(index: u32, name: &str, link: &str) -> WebcamInfo {
+        WebcamInfo {
+            index,
+            name: name.into(),
+            link: link.into(),
+        }
+    }
+
+    impl Pretend {
+        fn with_one(does: Does) -> (Self, Webcam) {
+            let cameras = Pretend::default();
+            cameras.plug(Some(does));
+            let cam = Webcam::open_with(cameras.clone(), 0, QUICK).expect("opened");
+            (cameras, cam)
+        }
+
+        /// Plugs the camera in (None: pulls it out), for the next one opened to do `does`.
+        fn plug(&self, does: Option<Does>) {
+            let mut s = self.0.lock().unwrap();
+            s.plugged = does.iter().map(|_| info(0, "Cam", "usb1")).collect();
+            s.next = does;
+        }
+
+        fn set(&self, camera: usize, does: Does) {
+            self.0.lock().unwrap().opened[camera] = does;
+        }
+    }
+
+    /// Reads until it gets pictures of `grey`, or until it gets an error (None).
+    fn read_until(cam: &mut Webcam, grey: Option<u8>) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            match (cam.read(), grey) {
+                (Ok(f), Some(g)) if f.rgb[0] == g => return,
+                (Err(_), None) => return,
+                _ => {}
+            }
+        }
+        panic!("never got {grey:?}");
+    }
+
+    #[test]
+    fn a_camera_that_fails_or_goes_silent_comes_back_each_time() {
+        for lost in [Does::Fail, Does::Hang] {
+            let (cameras, mut cam) = Pretend::with_one(Does::Send(1));
+            read_until(&mut cam, Some(1));
+            for time in 0..2u8 {
+                cameras.plug(None);
+                cameras.set(time.into(), lost);
+                read_until(&mut cam, None);
+                // Away for a while: it is said at once each time, and one thread looks for it.
+                for _ in 0..20 {
+                    assert!(cam.read().is_err());
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let looked = cameras.0.lock().unwrap().looked.len();
+                assert!(looked <= usize::from(time) + 2, "{looked} threads");
+                cameras.plug(Some(Does::Send(time + 2)));
+                read_until(&mut cam, Some(time + 2));
+            }
+            // The first one wakes up at last: its pictures are not shown.
+            cameras.set(0, Does::Send(9));
+            for _ in 0..20 {
+                assert_eq!(cam.read().expect("a picture").rgb[0], 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_camera_that_only_stalled_is_taken_back() {
+        let (cameras, mut cam) = Pretend::with_one(Does::Send(1));
+        read_until(&mut cam, Some(1));
+        // Still open there, so nobody else can open it.
+        cameras.0.lock().unwrap().next = None;
+        cameras.set(0, Does::Hang);
+        read_until(&mut cam, None);
+        std::thread::sleep(QUICK.picture * 2);
+        cameras.set(0, Does::Send(2));
+        read_until(&mut cam, Some(2));
+        for _ in 0..20 {
+            assert_eq!(cam.read().expect("a picture").rgb[0], 2);
+        }
+    }
+
+    #[test]
+    fn a_camera_that_is_slow_to_start_is_not_lost() {
+        let (cameras, mut cam) = Pretend::with_one(Does::Hang);
+        let slow = cameras.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(QUICK.picture * 2);
+            slow.set(0, Does::Send(1));
+        });
+        assert_eq!(cam.read().expect("a picture").rgb[0], 1);
+        assert_eq!(cameras.0.lock().unwrap().opened.len(), 1);
+    }
+
+    #[test]
+    fn a_camera_that_opens_but_never_sends_leaves_few_threads_behind() {
+        let (cameras, mut cam) = Pretend::with_one(Does::Hang);
+        let start = Instant::now();
+        while start.elapsed() < QUICK.opening * 6 {
+            assert!(cam.read().is_err());
+        }
+        // After 1 and 1 + 2 times the patience for opening; the next one after 1 + 2 + 4.
+        let opened = cameras.0.lock().unwrap().opened.len();
+        assert_eq!(opened, 3);
+    }
+
+    #[test]
+    fn the_same_camera_is_found_again_and_not_another() {
+        let mine = || info(0, "Cam", "usb1");
+        let twin = |index| info(index, "Cam", "usb2");
+        let wanted = Wanted::new(0, vec![mine(), twin(1), info(2, "Other", "usb3")]);
+        assert_eq!(wanted.find(&[twin(0), info(1, "Cam", "usb1")]), Some(1));
+        assert_eq!(wanted.find(&[twin(0), info(1, "Other", "usb3")]), None);
+        let elsewhere = info(1, "Cam", "usb4");
+        assert_eq!(wanted.find(&[twin(0), elsewhere]), Some(1), "another port");
+        // Without a name it is called by its index, which can change.
+        let wanted = Wanted::new(1, vec![twin(0), info(1, "Webcam #1", "usb1")]);
+        assert_eq!(wanted.find(&[info(0, "Webcam #0", "usb1")]), Some(0));
+        // A host that has no links.
+        let wanted = Wanted::new(0, vec![info(0, "Cam", ""), info(1, "Other", "")]);
+        let list = [info(0, "Other", ""), info(1, "Cam", "")];
+        assert_eq!(wanted.find(&list), Some(1));
     }
 
     /// Needs a webcam: a reader slower than the camera (Xenia busy) must get the newest
