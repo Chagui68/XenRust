@@ -385,6 +385,10 @@ pub fn native_exe(title_id: u32) -> Option<PathBuf> {
 }
 
 pub fn settings_path() -> PathBuf {
+    // Not the settings of whoever runs the tests.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("xenrust_ini_{}", std::process::id()));
+    }
     let me = std::env::current_exe().unwrap_or_default();
     let beside = me.with_file_name("xenrust_launcher.ini");
     if beside.is_file() {
@@ -552,8 +556,22 @@ impl Launcher {
         }
     }
 
-    pub fn save_settings(&self) {
-        let _ = std::fs::write(settings_path(), self.settings.to_text());
+    pub fn save_settings(&mut self) {
+        self.save_settings_to(&settings_path());
+    }
+
+    fn save_settings_to(&mut self, path: &Path) {
+        if let Err(e) = std::fs::write(path, self.settings.to_text()) {
+            let lang = self.settings.ui_lang;
+            self.error = format!(
+                "{} {}: {e}",
+                lang.t(
+                    "No se pudieron guardar los ajustes en",
+                    "Could not save the settings to"
+                ),
+                path.display()
+            );
+        }
     }
 
     pub fn current_caps(&mut self) -> GameCapabilities {
@@ -1829,7 +1847,7 @@ impl Launcher {
                                             self.save_settings();
                                         }
                                         let mut seen_names: Vec<String> = Vec::new();
-                                        for g in &self.hardware.gpus {
+                                        for g in self.hardware.gpus.clone() {
                                             if seen_names.contains(&g.name) {
                                                 continue;
                                             }
@@ -1945,7 +1963,7 @@ impl Launcher {
                                                 self.save_settings();
                                             }
                                         } else {
-                                            for w in &self.hardware.webcams {
+                                            for w in self.hardware.webcams.clone() {
                                                 let sel = self.settings.camera
                                                     == CameraMode::Webcam
                                                     && self.settings.camera_index == w.index;
@@ -2514,8 +2532,7 @@ fn build_launcher(
     initial_section: Option<&str>,
     avatar_yaw: f32,
 ) -> Result<(Launcher, image::DynamicImage), Box<dyn std::error::Error + Send + Sync>> {
-    let mut settings =
-        Settings::parse(&std::fs::read_to_string(settings_path()).unwrap_or_default());
+    let mut settings = Settings::read(&settings_path());
     if settings.games.is_empty() {
         settings.games = known_games(SOURCE_DIR);
     }
@@ -2864,6 +2881,21 @@ mod tests {
     use xenrust_kernel::XboxLanguage;
 
     #[test]
+    fn a_settings_file_saved_by_an_editor_keeps_the_library() {
+        let path = std::env::temp_dir().join(format!("xenrust_edited_{}", std::process::id()));
+        // With a byte order mark, and with "Sánchez" in Windows' code page instead of UTF-8.
+        let mut text = b"\xEF\xBB\xBFlibrary=555308CD D:\\JD2015.iso\n".to_vec();
+        text.extend(b"avatar_name=S\xE1nchez\ndlc=D:\\DLC\n");
+        std::fs::write(&path, text).unwrap();
+        let s = Settings::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(s.games.len(), 1);
+        assert_eq!(s.games[0].path, r"D:\JD2015.iso");
+        assert_eq!(s.dlc, r"D:\DLC");
+        assert_eq!(Settings::read(&path), Settings::default());
+    }
+
+    #[test]
     fn settings_survive_a_round_trip_and_build_the_run_command() {
         let jd = Game {
             title_id: 0x5553_08CD,
@@ -3061,8 +3093,6 @@ mod tests {
 
     #[test]
     fn all_launcher_buttons_receive_real_egui_clicks() {
-        let ini_path = settings_path();
-        let orig_ini = std::fs::read_to_string(&ini_path).ok();
         let ctx = egui::Context::default();
         let (mut launcher, _) = build_launcher(&ctx, Some("camera"), 20.0).expect("build launcher");
         // Stabilize layout over 2 warmup frames (as eframe does on startup).
@@ -3139,12 +3169,22 @@ mod tests {
             assert_eq!(launcher.settings.game, other.path);
         }
 
-        // Restore user's ini file untouched.
-        if let Some(orig) = orig_ini {
-            let _ = std::fs::write(&ini_path, orig);
-        } else {
-            let _ = std::fs::remove_file(&ini_path);
-        }
+        let _ = std::fs::remove_file(settings_path());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_saved_are_not_lost_in_silence() {
+        let ctx = egui::Context::default();
+        let (mut launcher, _) = build_launcher(&ctx, None, 20.0).expect("build launcher");
+        let dir = std::env::temp_dir().join(format!("xenrust_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A folder where the file should be.
+        launcher.save_settings_to(&dir);
+        assert!(launcher.error.contains(&dir.display().to_string()));
+        let _ = run_frame(&ctx, &mut launcher, Vec::new());
+        let out = run_frame(&ctx, &mut launcher, Vec::new());
+        assert!(find_text_center(&out.shapes, &launcher.error).is_some());
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
