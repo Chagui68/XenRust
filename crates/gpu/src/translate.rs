@@ -465,9 +465,11 @@ impl Gen<'_> {
                     format!("textureSampleLevel({tex}, {smp}, {coord}, 0.0)")
                 };
                 self.line(&format!(
-                    "let tf = as_asked({sample}, draw.gamma[{0}] >> {1}u, draw.biased[{0}] >> {1}u);",
+                    "let tf = as_asked({sample}, draw.gamma[{0}] >> {1}u, draw.biased[{0}] >> {1}u) * draw.scale[{2}].{3};",
                     k / 8,
-                    k % 8 * 4
+                    k % 8 * 4,
+                    k / 4,
+                    XYZW[k as usize % 4]
                 ));
                 self.fetch_store(&dest, "tf", t.dest_swizzle);
                 self.line("}");
@@ -1082,6 +1084,8 @@ struct Draw {
   gamma: vec4<u32>,
   // The same for those it gives as -1 to 1.
   biased: vec4<u32>,
+  // What each multiplies its samples by.
+  scale: array<vec4<f32>, 8>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
