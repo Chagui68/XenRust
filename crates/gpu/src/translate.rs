@@ -465,7 +465,7 @@ impl Gen<'_> {
                     format!("textureSampleLevel({tex}, {smp}, {coord}, 0.0)")
                 };
                 self.line(&format!(
-                    "let tf = from_gamma({sample}, draw.gamma[{}] >> {}u);",
+                    "let tf = as_asked({sample}, draw.gamma[{0}] >> {1}u, draw.biased[{0}] >> {1}u);",
                     k / 8,
                     k % 8 * 4
                 ));
@@ -1080,18 +1080,22 @@ struct Draw {
   pixel: vec4<f32>,
   // The channels each texture fetch constant gives as gamma, four bits each.
   gamma: vec4<u32>,
+  // The same for those it gives as -1 to 1.
+  biased: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
 
-// The channels of `c` whose bit is set in `which`, as light. sRGB, as the host's gamma targets are
-// written: the console's own curve is made of four straight lines.
-fn from_gamma(c: vec4<f32>, which: u32) -> vec4<f32> {
-  if (which & 15u) == 0u { return c; }
+// A sample with the channels set in `gamma` as light and those in `biased` as -1 to 1 (the
+// directions of a normal map). sRGB, as the host's gamma targets are written: the console's own
+// curve is made of four straight lines.
+fn as_asked(c: vec4<f32>, gamma: u32, biased: u32) -> vec4<f32> {
+  if ((gamma | biased) & 15u) == 0u { return c; }
   let g = saturate(c);
   let light = select(pow((g + 0.055) / 1.055, vec4<f32>(2.4)), g / 12.92, g <= vec4<f32>(0.04045));
-  let coded = (vec4<u32>(which) & vec4<u32>(1u, 2u, 4u, 8u)) != vec4<u32>(0u);
-  return select(c, light, coded);
+  let bit = vec4<u32>(1u, 2u, 4u, 8u);
+  let lit = select(c, light, (vec4<u32>(gamma) & bit) != vec4<u32>(0u));
+  return select(lit, c * 2.0 - 1.0, (vec4<u32>(biased) & bit) != vec4<u32>(0u));
 }
 
 // Direct3D 9 multiply: zero times anything (even inf or NaN) is +0.
