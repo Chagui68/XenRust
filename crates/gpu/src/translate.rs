@@ -56,6 +56,8 @@ pub struct Translated {
     pub textures: Vec<TextureUse>,
     pub samplers: Vec<SamplerUse>,
     pub writes_depth: bool,
+    /// The pixel shader writes a second colour, for the second render target.
+    pub writes_second: bool,
     /// True if this vertex shader performs Xenos `MEMEXPORT` (`eA`/`eM0..eM4`).
     pub has_memexport: bool,
     /// Compute-shader WGSL capturing every `MEMEXPORT` write `(eA, eM#, slot, mask)`.
@@ -82,6 +84,7 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
         textures: BTreeSet::new(),
         samplers: Vec::new(),
         writes_depth: false,
+        writes_second: false,
         has_memexport,
         prev_vfetch: VertexFetch::default(),
     };
@@ -127,6 +130,7 @@ struct Gen<'a> {
     textures: BTreeSet<TextureUse>,
     samplers: Vec<SamplerUse>,
     writes_depth: bool,
+    writes_second: bool,
     has_memexport: bool,
     prev_vfetch: VertexFetch,
 }
@@ -799,7 +803,10 @@ impl Gen<'_> {
             (ShaderStage::Vertex, n @ 0..=15) => format!("oi[{n}]"),
             (ShaderStage::Vertex, 62) => "opos".into(),
             (ShaderStage::Vertex, 63) => "osize".into(),
-            (ShaderStage::Pixel, n @ 0..=3) => format!("oc[{n}]"),
+            (ShaderStage::Pixel, n @ 0..=3) => {
+                self.writes_second |= n == 1;
+                format!("oc[{n}]")
+            }
             (ShaderStage::Pixel, 61) => {
                 self.writes_depth = true;
                 "odepth".into()
@@ -948,6 +955,7 @@ impl Gen<'_> {
             textures: self.textures.into_iter().collect(),
             samplers: self.samplers,
             writes_depth: self.writes_depth,
+            writes_second: self.writes_second,
             has_memexport: self.has_memexport,
             memexport_wgsl,
         }

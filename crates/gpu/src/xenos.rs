@@ -33,6 +33,7 @@ const RB_ALPHA_REF: usize = 0x210E;
 const PA_CL_VPORT_XSCALE: usize = 0x210F;
 const RB_DEPTHCONTROL: usize = 0x2200;
 const RB_BLENDCONTROL0: usize = 0x2201;
+const RB_BLENDCONTROL1: usize = 0x2209;
 const RB_COLORCONTROL: usize = 0x2202;
 const PA_SU_SC_MODE_CNTL: usize = 0x2205;
 const PA_CL_VTE_CNTL: usize = 0x2206;
@@ -497,8 +498,10 @@ fn main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 struct PassTargets {
     color_key: (u32, u32, wgpu::TextureFormat),
     depth_key: (u32, u32),
+    second_key: Option<(u32, u32, wgpu::TextureFormat)>,
     color: Target,
     depth: Target,
+    second: Option<Target>,
     width: u32,
 }
 
@@ -700,6 +703,8 @@ pub struct PipelineKey {
     pub mask: u32,
     /// `PA_SU_SC_MODE_CNTL` bits 0-2: cull front, cull back, clockwise front face.
     pub faces: u32,
+    /// The second render target's format, blend and write mask, for a draw that writes it.
+    pub second: Option<(wgpu::TextureFormat, u32, u32)>,
 }
 
 /// Cached compute pipeline for a Xenos `MEMEXPORT` vertex shader (`eA`/`eM0..eM4`).
@@ -1028,6 +1033,7 @@ impl XenosRenderer {
                     vertex_fetch_consts: Vec::new(),
                     vertex_fetch_slices: Vec::new(),
                     writes_depth: false,
+                    writes_second: false,
                     has_memexport: false,
                     memexport_wgsl: None,
                 }),
@@ -1368,17 +1374,23 @@ impl XenosRenderer {
             .encoder
             .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
         {
+            let colors: Vec<_> = std::iter::once(&targets.color)
+                .chain(&targets.second)
+                .map(|t| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })
+                })
+                .collect();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("xenos draw batch"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.color.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &colors,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth.view,
                     depth_ops: Some(wgpu::Operations {
@@ -1745,11 +1757,7 @@ impl XenosRenderer {
             ((depth_base, width, fmt), fmt, m, 1 | (1 << 16))
         } else {
             let color_info = regs[RB_COLOR_INFO[0]];
-            let fmt = match (color_info >> 16) & 0xF {
-                // k_8_8_8_8_GAMMA: the same bytes, blended as light.
-                1 => wgpu::TextureFormat::Rgba8UnormSrgb,
-                format => host_format(&self.device, format),
-            };
+            let fmt = target_format(&self.device, color_info);
             let m = if depth_only {
                 0
             } else {
@@ -1783,11 +1791,30 @@ impl XenosRenderer {
             0
         };
         let faces_norm = if faces & 3 == 0 { 0 } else { faces & 7 };
-        let blend_norm = if mask == 0 || blend_state(blend_raw).is_none() {
-            1 | (1 << 16)
-        } else {
-            blend_raw
+        let normal = |mask: u32, blend: u32| {
+            if mask == 0 || blend_state(blend).is_none() {
+                1 | (1 << 16)
+            } else {
+                blend
+            }
         };
+        let blend_norm = normal(mask, blend_raw);
+        // shortcut: the third and fourth target are not drawn, no game seen uses them.
+        let second_mask = (regs[RB_COLOR_MASK] >> 4) & 0xF;
+        let second_info = regs[RB_COLOR_INFO[1]];
+        let second_key = (
+            second_info & 0xFFF,
+            width,
+            target_format(&self.device, second_info),
+        );
+        let second =
+            (ps_t.writes_second && !depth_only && second_mask != 0 && second_key.0 != color_key.0)
+                .then(|| {
+                    let blend = normal(second_mask, regs[RB_BLENDCONTROL1] & 0x1FFF_1FFF);
+                    (second_key.2, blend, second_mask)
+                });
+        let second_key = second.map(|_| second_key);
+        let second_target = second_key.map(|(base, pitch, fmt)| self.target_fmt(base, pitch, fmt));
         let key = PipelineKey {
             vs: vs_hash,
             ps: ps_hash,
@@ -1797,6 +1824,7 @@ impl XenosRenderer {
             blend: blend_norm,
             mask,
             faces: faces_norm,
+            second,
         };
         let pipeline = self.pipeline(key, &vs_mod, &ps_mod, &program, true);
         if let Some(None) = pipeline.get() {
@@ -2296,17 +2324,18 @@ impl XenosRenderer {
             }
         }
         let blend = |i: usize| f64::from(f32::from_bits(regs[RB_BLEND_RED + i]));
-        let same_target = self
-            .pending_target
-            .as_ref()
-            .is_some_and(|t| t.color_key == color_key && t.depth_key == depth_key);
+        let same_target = self.pending_target.as_ref().is_some_and(|t| {
+            t.color_key == color_key && t.depth_key == depth_key && t.second_key == second_key
+        });
         if !same_target {
             self.encode_pending_draws();
             self.pending_target = Some(PassTargets {
                 color_key,
                 depth_key,
+                second_key,
                 color: target.clone(),
                 depth: depth.clone(),
+                second: second_target,
                 width,
             });
         }
@@ -4758,6 +4787,15 @@ fn downsample(samples: &[[f32; 4]], w: u32, sx: u32, sy: u32) -> Vec<[f32; 4]> {
     out
 }
 
+/// The host format of the render target `RB_COLOR_INFO` describes, for drawing to it.
+fn target_format(device: &wgpu::Device, color_info: u32) -> wgpu::TextureFormat {
+    match (color_info >> 16) & 0xF {
+        // k_8_8_8_8_GAMMA: the same bytes, blended as light.
+        1 => wgpu::TextureFormat::Rgba8UnormSrgb,
+        format => host_format(device, format),
+    }
+}
+
 /// Compiles a pipeline; `None`, and a line about it, when the device rejects it.
 fn make_pipeline(
     device: &wgpu::Device,
@@ -4768,6 +4806,16 @@ fn make_pipeline(
 ) -> Option<wgpu::RenderPipeline> {
     let dc = key.depth_control;
     let z = dc & 2 != 0;
+    let targets: Vec<_> = std::iter::once((key.color, key.blend, key.mask))
+        .chain(key.second)
+        .map(|(format, blend, mask)| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: blend_state(blend),
+                write_mask: wgpu::ColorWrites::from_bits_truncate(mask),
+            })
+        })
+        .collect();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("xenos pipeline"),
@@ -4781,11 +4829,7 @@ fn make_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: ps,
             entry_point: Some("main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: key.color,
-                blend: blend_state(key.blend),
-                write_mask: wgpu::ColorWrites::from_bits_truncate(key.mask),
-            })],
+            targets: &targets,
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -7122,6 +7166,47 @@ mod tests {
             (Some(1), [0x4000, 64, 64, 64]),
             (Some(1), [0x4000, 64, 64, 32])
         ));
+    }
+
+    #[test]
+    fn a_draw_writes_the_second_render_target_too() {
+        let Some((mut gpu, mem, _, mut r, vs, one)) = triangle_rig(0.0, 16.0, 24) else {
+            return;
+        };
+        let two = shader(2, 0, &[mov(0, 0), mov(1, 0)]);
+        r[RB_COLOR_INFO[1]] = 0x100;
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(dest);
+        let copy = |gpu: &mut XenosRenderer, r: &[u32], source| {
+            let all = [0.0, 0.0, 64.0, 32.0];
+            resolve_rect_from(gpu, &mem, r, (&vs, &one), source, all, (dest, 6 << 7));
+            gpu.sync_resolves(&mem);
+            texel_at(&mem, dest, 4, 4)
+        };
+        // Red in both, but only the alpha of the second is written.
+        r[RB_COLOR_MASK] = 0x8F;
+        r[RB_BLENDCONTROL1] = 1 | 1 << 16;
+        gpu.draw(&r, &mem, &call, &vs, &two);
+        assert_eq!(copy(&mut gpu, &r, 0), [255, 0, 0, 255]);
+        assert_eq!(copy(&mut gpu, &r, 1), [0, 0, 0, 255]);
+        // Its own blending: zero of the new, all of the old.
+        r[RB_COLOR_MASK] = 0xFF;
+        r[RB_BLENDCONTROL1] = 1 << 8 | 1 << 24;
+        gpu.draw(&r, &mem, &call, &vs, &two);
+        assert_eq!(copy(&mut gpu, &r, 1), [0, 0, 0, 255]);
+        // A shader without a second colour leaves it alone, in the same batch as one with.
+        r[RB_BLENDCONTROL1] = 1 | 1 << 16;
+        gpu.draw(&r, &mem, &call, &vs, &two);
+        r[RB_COLOR_INFO[1]] = 0x200;
+        gpu.draw(&r, &mem, &call, &vs, &one);
+        assert_eq!(copy(&mut gpu, &r, 1), [0; 4]);
+        r[RB_COLOR_INFO[1]] = 0x100;
+        assert_eq!(copy(&mut gpu, &r, 1), [255, 0, 0, 255]);
     }
 
     #[test]
