@@ -188,7 +188,7 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             } else {
                 (0, 0)
             };
-            let input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+            let mut input = rt.input.lock().unwrap_or_else(|e| e.into_inner());
             u64::from(input.set_vibration(a0, l, r))
         }
         0x0198 => {

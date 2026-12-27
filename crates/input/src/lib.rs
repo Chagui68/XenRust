@@ -1,5 +1,7 @@
 //! Native Windows XInput + keyboard fallback mapped to Xbox 360 `XamInput*` structures.
 
+use std::time::{Duration, Instant};
+
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 #[cfg(windows)]
@@ -85,30 +87,51 @@ pub fn gamepad_capabilities_be() -> [u8; 20] {
     out
 }
 
+/// Asks Windows about the controller in slot `idx`. For an empty one that takes about 0.1 ms.
+#[cfg(windows)]
+fn xinput_state(idx: u32) -> Result<ControllerState, u32> {
+    let mut state = XINPUT_STATE {
+        dwPacketNumber: 0,
+        Gamepad: XINPUT_GAMEPAD {
+            wButtons: 0,
+            bLeftTrigger: 0,
+            bRightTrigger: 0,
+            sThumbLX: 0,
+            sThumbLY: 0,
+            sThumbRX: 0,
+            sThumbRY: 0,
+        },
+    };
+    // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
+    match unsafe { XInputGetState(idx, &mut state) } {
+        ERROR_SUCCESS => Ok(ControllerState {
+            packet_number: state.dwPacketNumber,
+            gamepad: GamepadState {
+                buttons: state.Gamepad.wButtons,
+                left_trigger: state.Gamepad.bLeftTrigger,
+                right_trigger: state.Gamepad.bRightTrigger,
+                thumb_lx: state.Gamepad.sThumbLX,
+                thumb_ly: state.Gamepad.sThumbLY,
+                thumb_rx: state.Gamepad.sThumbRX,
+                thumb_ry: state.Gamepad.sThumbRY,
+            },
+        }),
+        error => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn xinput_state(_idx: u32) -> Result<ControllerState, u32> {
+    Err(ERROR_DEVICE_NOT_CONNECTED)
+}
+
 /// Polls which physical Xbox/XInput controllers (slots 0..=3) are currently connected.
 pub fn connected_controllers() -> [bool; 4] {
-    let mut connected = [false; 4];
-    #[cfg(windows)]
-    {
-        for (idx, slot) in connected.iter_mut().enumerate() {
-            let mut state = XINPUT_STATE {
-                dwPacketNumber: 0,
-                Gamepad: XINPUT_GAMEPAD {
-                    wButtons: 0,
-                    bLeftTrigger: 0,
-                    bRightTrigger: 0,
-                    sThumbLX: 0,
-                    sThumbLY: 0,
-                    sThumbRX: 0,
-                    sThumbRY: 0,
-                },
-            };
-            // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
-            *slot = unsafe { XInputGetState(idx as u32, &mut state) } == ERROR_SUCCESS;
-        }
-    }
-    connected
+    [0, 1, 2, 3].map(|idx| xinput_state(idx).is_ok())
 }
+
+/// How long a slot found empty is left alone. Games ask up to ten times for every picture.
+const EMPTY_SLOT_REST: Duration = Duration::from_secs(1);
 
 /// Native input manager polling Windows XInput (slots 0..3) with keyboard fallback on slot 0.
 pub struct InputSystem {
@@ -116,9 +139,11 @@ pub struct InputSystem {
     keyboard_fallback: bool,
     /// `XENRUST_PRESS` presses on the slot-0 pad, timed from `start`, for unattended runs.
     pub script: Vec<(f32, u16)>,
-    start: std::time::Instant,
+    start: Instant,
     /// Buttons each slot last reported through `get_keystroke`.
     keys_last: [u16; 4],
+    /// When each slot was last found empty.
+    found_empty: [Option<Instant>; 4],
 }
 
 impl Default for InputSystem {
@@ -138,8 +163,9 @@ impl InputSystem {
                 eprintln!("XENRUST_PRESS ignored: {e}");
                 Vec::new()
             }),
-            start: std::time::Instant::now(),
+            start: Instant::now(),
             keys_last: [0; 4],
+            found_empty: [None; 4],
         }
     }
 
@@ -172,41 +198,30 @@ impl InputSystem {
         }
     }
 
+    /// Asks about slot `idx` with `call`, unless it was found empty a moment ago.
+    fn ask<T>(
+        &mut self,
+        idx: u32,
+        now: Instant,
+        call: impl FnOnce() -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let found_empty = &mut self.found_empty[idx as usize];
+        if found_empty.is_some_and(|at| now - at < EMPTY_SLOT_REST) {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
+        let answer = call();
+        let empty = matches!(answer, Err(ERROR_DEVICE_NOT_CONNECTED));
+        *found_empty = empty.then_some(now);
+        answer
+    }
+
     fn poll(&mut self, idx: u32) -> Result<ControllerState, u32> {
         if idx >= 4 {
             return Err(ERROR_DEVICE_NOT_CONNECTED);
         }
 
-        #[cfg(windows)]
-        {
-            let mut state = XINPUT_STATE {
-                dwPacketNumber: 0,
-                Gamepad: XINPUT_GAMEPAD {
-                    wButtons: 0,
-                    bLeftTrigger: 0,
-                    bRightTrigger: 0,
-                    sThumbLX: 0,
-                    sThumbLY: 0,
-                    sThumbRX: 0,
-                    sThumbRY: 0,
-                },
-            };
-            // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
-            let rc = unsafe { XInputGetState(idx, &mut state) };
-            if rc == ERROR_SUCCESS {
-                return Ok(ControllerState {
-                    packet_number: state.dwPacketNumber,
-                    gamepad: GamepadState {
-                        buttons: state.Gamepad.wButtons,
-                        left_trigger: state.Gamepad.bLeftTrigger,
-                        right_trigger: state.Gamepad.bRightTrigger,
-                        thumb_lx: state.Gamepad.sThumbLX,
-                        thumb_ly: state.Gamepad.sThumbLY,
-                        thumb_rx: state.Gamepad.sThumbRX,
-                        thumb_ry: state.Gamepad.sThumbRY,
-                    },
-                });
-            }
+        if let Ok(state) = self.ask(idx, Instant::now(), || xinput_state(idx)) {
+            return Ok(state);
         }
 
         // Virtual player-0 gamepad backed by keyboard so menus work without a physical controller.
@@ -227,7 +242,7 @@ impl InputSystem {
     }
 
     /// Sets rumble motors on controller `user_index` (`0..=3`).
-    pub fn set_vibration(&self, user_index: u32, left_motor: u16, right_motor: u16) -> u32 {
+    pub fn set_vibration(&mut self, user_index: u32, left_motor: u16, right_motor: u16) -> u32 {
         if user_index >= 4 {
             return ERROR_DEVICE_NOT_CONNECTED;
         }
@@ -237,8 +252,16 @@ impl InputSystem {
                 wLeftMotorSpeed: left_motor,
                 wRightMotorSpeed: right_motor,
             };
-            // SAFETY: Valid pointer to `XINPUT_VIBRATION`.
-            unsafe { XInputSetState(user_index, &vib) }
+            let set = || {
+                // SAFETY: Valid pointer to `XINPUT_VIBRATION`.
+                match unsafe { XInputSetState(user_index, &vib) } {
+                    ERROR_SUCCESS => Ok(()),
+                    error => Err(error),
+                }
+            };
+            self.ask(user_index, Instant::now(), set)
+                .err()
+                .unwrap_or(ERROR_SUCCESS)
         }
         #[cfg(not(windows))]
         {
@@ -407,35 +430,8 @@ pub fn game_key_down(_vk: u16) -> bool {
 
 /// Polls the live XInput button bitmask of physical controller `idx` (`0..=3`), bypassing game-side
 /// UI suppression so host overlays (Kinect Guide/Tuner) remain navigable with a gamepad.
-#[cfg(windows)]
 pub fn poll_xinput_buttons(idx: u32) -> u16 {
-    if idx >= 4 {
-        return 0;
-    }
-    let mut state = XINPUT_STATE {
-        dwPacketNumber: 0,
-        Gamepad: XINPUT_GAMEPAD {
-            wButtons: 0,
-            bLeftTrigger: 0,
-            bRightTrigger: 0,
-            sThumbLX: 0,
-            sThumbLY: 0,
-            sThumbRX: 0,
-            sThumbRY: 0,
-        },
-    };
-    // SAFETY: Valid pointer to stack-allocated `XINPUT_STATE`.
-    let rc = unsafe { XInputGetState(idx, &mut state) };
-    if rc == ERROR_SUCCESS {
-        state.Gamepad.wButtons
-    } else {
-        0
-    }
-}
-
-#[cfg(not(windows))]
-pub fn poll_xinput_buttons(_idx: u32) -> u16 {
-    0
+    xinput_state(idx).map_or(0, |state| state.gamepad.buttons)
 }
 
 #[cfg(test)]
@@ -515,6 +511,42 @@ mod tests {
             Ok(Some((0x5803, KEYSTROKE_KEYDOWN, 0)))
         );
         assert_eq!(input.get_keystroke(0), Ok(None));
+    }
+
+    #[test]
+    fn an_empty_slot_is_asked_once_a_second() {
+        let mut input = InputSystem::new(false);
+        let start = Instant::now();
+        let mut asked = Vec::new();
+        let mut ask = |idx, ms, answer: Result<u8, u32>| {
+            input.ask(idx, start + Duration::from_millis(ms), || {
+                asked.push((idx, ms));
+                answer
+            })
+        };
+        const EMPTY: Result<u8, u32> = Err(ERROR_DEVICE_NOT_CONNECTED);
+        assert_eq!(ask(1, 0, EMPTY), EMPTY);
+        assert_eq!(ask(1, 16, Ok(1)), EMPTY);
+        assert_eq!(ask(2, 16, Ok(2)), Ok(2));
+        assert_eq!(ask(1, 999, Ok(1)), EMPTY);
+        // It was connected in the meantime: from now on it is asked every time, until it is gone.
+        assert_eq!(ask(1, 1000, Ok(1)), Ok(1));
+        assert_eq!(ask(1, 1001, Ok(1)), Ok(1));
+        assert_eq!(ask(1, 1002, EMPTY), EMPTY);
+        assert_eq!(ask(1, 1003, Ok(1)), EMPTY);
+        // Another error is not an empty slot.
+        assert_eq!(ask(3, 1003, Err(5)), Err(5));
+        assert_eq!(ask(3, 1004, Ok(3)), Ok(3));
+        let expected = [
+            (1, 0),
+            (2, 16),
+            (1, 1000),
+            (1, 1001),
+            (1, 1002),
+            (3, 1003),
+            (3, 1004),
+        ];
+        assert_eq!(asked, expected);
     }
 
     #[test]
