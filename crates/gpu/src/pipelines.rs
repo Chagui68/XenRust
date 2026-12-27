@@ -142,7 +142,8 @@ impl Record {
                 (SHADER, b)
             }
             Record::Pipeline(k) => {
-                let color = COLORS.iter().position(|c| *c == k.color)? as u32;
+                let number = |f| COLORS.iter().position(|c| *c == f).map(|n| n as u32);
+                let color = number(k.color)?;
                 let mut b = split(k.vs).to_vec();
                 b.extend(split(k.ps));
                 b.extend([
@@ -153,6 +154,9 @@ impl Record {
                     k.mask,
                     k.faces,
                 ]);
+                if let Some((format, blend, mask)) = k.second {
+                    b.extend([number(format)?, blend, mask]);
+                }
                 (PIPELINE, b)
             }
         };
@@ -183,6 +187,7 @@ impl Record {
                     blend,
                     mask,
                     faces,
+                    ref second @ ..,
                 ],
             ) => Some(Record::Pipeline(PipelineKey {
                 vs: join(v0, v1),
@@ -193,6 +198,11 @@ impl Record {
                 blend,
                 mask,
                 faces,
+                second: match *second {
+                    [] => None,
+                    [format, blend, mask] => Some((*COLORS.get(format as usize)?, blend, mask)),
+                    _ => return None,
+                },
             })),
             _ => None,
         }
@@ -269,6 +279,7 @@ mod tests {
             blend: 0x1_0001,
             mask: 0xF,
             faces: 6,
+            second: None,
         }
     }
 
@@ -305,9 +316,18 @@ mod tests {
         });
         store.add(&gamma);
         store.add(&float);
+        let two_targets = Record::Pipeline(PipelineKey {
+            second: Some((wgpu::TextureFormat::Rgba8Unorm, 0x706_0706, 0x7)),
+            ..key(10)
+        });
+        store.add(&two_targets);
         drop(store);
         let (_, records) = Store::open(&path).expect("opened");
-        assert_eq!(records[2..], [gamma, float], "added after the good part");
+        assert_eq!(
+            records[2..],
+            [gamma, float, two_targets],
+            "added after the good part"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
