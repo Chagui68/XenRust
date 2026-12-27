@@ -984,6 +984,21 @@ mod tests {
     }
 
     #[test]
+    fn freed_physical_memory_is_aligned_as_asked() {
+        let mem = GuestMemory::new().expect("reserve");
+        mem.set_phys_reuse_delay(Duration::ZERO);
+        let a = mem.alloc_physical(0x1000, 0x4000).unwrap();
+        let b = mem.alloc_physical(0x7000, 0x1000).unwrap();
+        assert_eq!(b, a + 0x1000);
+        assert!(mem.free_physical(b));
+        // The range starts at `a + 0x1000` and ends at `a + 0x8000`.
+        let past = mem.alloc_physical(0x5000, 0x4000).unwrap();
+        assert!(past >= a + 0x8000, "too big once aligned");
+        assert_eq!(mem.alloc_physical(0x4000, 0x4000).unwrap(), a + 0x4000);
+        assert_eq!(mem.alloc_physical(0x3000, 0x1000).unwrap(), b, "the gap");
+    }
+
+    #[test]
     fn freed_physical_memory_waits_before_reuse() {
         let mem = GuestMemory::new().expect("reserve");
         let a = mem.alloc_physical(0x1000, 0x1000).unwrap();
