@@ -39,6 +39,8 @@ struct Stream {
     pcm: VecDeque<u8>,
     /// The decoder and the sample rate and stereo flag it was made for.
     decoder: Option<(u32, bool, Box<dyn PacketDecoder>)>,
+    /// The output ring and the write offset as the last kick left them.
+    stopped_at: Option<(u32, u32)>,
 }
 
 /// APU register indexes (byte offset / 4).
@@ -254,6 +256,11 @@ fn work(
     }
     let read = c.output_buffer_read_offset % cap;
     let mut write = c.output_buffer_write_offset % cap;
+    // Only the hardware moves these during a sound. A game that did starts another one in this
+    // context, without clearing it first: what is left of the last one is not part of it.
+    if (s.stopped_at).is_some_and(|at| at != (c.output_buffer_ptr, write)) {
+        *s = Stream::default();
+    }
     // The ring is empty when the offsets meet while the buffer is valid.
     let mut free = if write < read {
         read - write
@@ -333,6 +340,7 @@ fn work(
         }
     }
     c.output_buffer_write_offset = write;
+    s.stopped_at = Some((c.output_buffer_ptr, write));
     if free == 0 {
         c.output_buffer_valid = false;
     }
@@ -623,6 +631,44 @@ mod tests {
         let ring = mem.read_bytes(output, 2 * 256);
         assert!(ring.iter().enumerate().all(|(i, &b)| b == (1024 + i) as u8));
         assert_eq!(apu.decoded_bytes(), 3 * 640);
+    }
+
+    /// Emits 640 times the packet's first byte.
+    #[derive(Debug)]
+    struct Echo;
+
+    impl PacketDecoder for Echo {
+        fn decode(&mut self, packet: &[u8], out: &mut Vec<u8>) {
+            out.extend([packet[0]; 640]);
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn a_new_sound_starts_without_the_rest_of_the_last_one() {
+        let mem = GuestMemory::new().unwrap();
+        // It has its own ring, or starts elsewhere in the same one.
+        for (own_ring, start) in [(true, 0), (false, 2)] {
+            let (ctx, input, mut output) = mono_context(&mem, 2, 4);
+            let apu = Apu::with_decoder(|_, _| Some(Box::new(Echo)));
+            mem.write_bytes(input, &[1; 2 * 2048]).unwrap();
+            apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+            assert_eq!(mem.read_bytes(output, 4 * 256), [1; 4 * 256]);
+
+            // The 256 bytes left did not fit.
+            mem.write_bytes(input, &[2; 2 * 2048]).unwrap();
+            if own_ring {
+                output = mem.alloc_physical(4 * 256, 256).unwrap();
+            }
+            let mut c = XmaContextData::load(&mem, ctx);
+            c.output_buffer_ptr = GuestMemory::virtual_to_physical(output);
+            (c.output_buffer_read_offset, c.output_buffer_write_offset) = (start, start);
+            (c.output_buffer_valid, c.input_buffer_0_valid) = (true, true);
+            (c.current_buffer, c.input_buffer_read_offset) = (0, 32);
+            c.store(&mem, ctx);
+            apu.mmio_write32(&mem, 0x7FEA_1940, 1u32.swap_bytes(), ctx);
+            assert_eq!(mem.read_bytes(output, 4 * 256), [2; 4 * 256]);
+        }
     }
 
     #[test]
