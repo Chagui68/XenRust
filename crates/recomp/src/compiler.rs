@@ -283,13 +283,14 @@ pub(crate) fn target_isa(
         .map_err(|e| RecompError::Cranelift(e.to_string()))
 }
 
-/// The pieces of code that are in no function. Jumps go to some; the interpreter runs those.
-fn between_functions(analysis: &BinaryAnalysis) -> Vec<FunctionInfo> {
+/// All code of the game: its functions, except imports, and the pieces between them. Jumps go to
+/// some of those, and the interpreter runs them.
+fn all_code(analysis: &BinaryAnalysis) -> Vec<FunctionInfo> {
     let next = |end| {
         let next = analysis.functions.range(end..).next();
         next.map_or(analysis.text_end, |(&start, _)| start)
     };
-    (analysis.functions.values().map(|f| f.end))
+    let between = (analysis.functions.values().map(|f| f.end))
         .chain([analysis.text_start])
         .filter(|&start| start < next(start))
         .map(|start| FunctionInfo {
@@ -299,7 +300,11 @@ fn between_functions(analysis: &BinaryAnalysis) -> Vec<FunctionInfo> {
             is_import_thunk: false,
             direct_calls: Vec::new(),
             switch_tables: Vec::new(),
-        })
+        });
+    (analysis.functions.values())
+        .filter(|f| !analysis.import_thunks.contains_key(&f.start))
+        .cloned()
+        .chain(between)
         .collect()
 }
 
@@ -377,15 +382,11 @@ pub fn compile_to_object_bytes(
         let byte_len = f.end.saturating_sub(f.start) as usize;
         xex.guest_slice(f.start, byte_len).unwrap_or(&[])
     };
-    let code: BTreeMap<u32, Code<'_>> = (analysis.functions.iter())
-        .filter(|(addr, _)| !analysis.import_thunks.contains_key(addr))
-        .map(|(&addr, f)| (addr, Code::new(f, bytes_of(f))))
+    let all = all_code(analysis);
+    let code: BTreeMap<u32, Code<'_>> = (all.iter())
+        .map(|f| (f.start, Code::new(f, bytes_of(f))))
         .collect();
-    let gaps = between_functions(analysis);
-    let gaps: Vec<_> = gaps.iter().map(|f| Code::new(f, bytes_of(f))).collect();
-    let mut all: Vec<_> = code.values().chain(&gaps).collect();
-    all.sort_by_key(|c| c.func.start);
-    let flags = FlagUse::of_game(all.iter().copied(), analysis.import_thunks.keys().copied());
+    let flags = FlagUse::of_game(code.values(), analysis.import_thunks.keys().copied());
 
     for &addr in &selected_addrs {
         let fid = known_funcs[&addr];
@@ -526,4 +527,51 @@ pub fn compile_to_object_file(
     let (bytes, report) = compile_to_object_bytes(xex, analysis, opts)?;
     std::fs::write(out_obj_path, bytes)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_code_between_functions_is_part_of_the_game() {
+        let function = |(start, end)| FunctionInfo {
+            start,
+            end,
+            from_pdata: true,
+            is_import_thunk: false,
+            direct_calls: Vec::new(),
+            switch_tables: Vec::new(),
+        };
+        let analysis = BinaryAnalysis {
+            text_start: 0x100,
+            text_end: 0x180,
+            pdata_entries: Vec::new(),
+            // The third one is an import.
+            functions: [
+                (0x110, 0x120),
+                (0x120, 0x130),
+                (0x140, 0x150),
+                (0x150, 0x160),
+            ]
+            .map(|f| (f.0, function(f)))
+            .into(),
+            import_thunks: [(0x140, (String::new(), 1))].into(),
+        };
+        let mut all: Vec<_> = (all_code(&analysis).iter())
+            .map(|f| (f.start, f.end, f.from_pdata))
+            .collect();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            [
+                (0x100, 0x110, false),
+                (0x110, 0x120, true),
+                (0x120, 0x130, true),
+                (0x130, 0x140, false),
+                (0x150, 0x160, true),
+                (0x160, 0x180, false),
+            ]
+        );
+    }
 }
