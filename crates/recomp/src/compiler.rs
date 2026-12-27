@@ -11,9 +11,10 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use xenrust_ppc::{BinaryAnalysis, locate_jumps};
+use xenrust_ppc::{BinaryAnalysis, FunctionInfo, locate_jumps};
 use xenrust_xex::XexImage;
 
+use crate::flags::{Code, FlagUse};
 use crate::translate::{
     RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub,
     translate_import_thunk, translate_runtime_stub,
@@ -282,6 +283,26 @@ pub(crate) fn target_isa(
         .map_err(|e| RecompError::Cranelift(e.to_string()))
 }
 
+/// The pieces of code that are in no function. Jumps go to some; the interpreter runs those.
+fn between_functions(analysis: &BinaryAnalysis) -> Vec<FunctionInfo> {
+    let next = |end| {
+        let next = analysis.functions.range(end..).next();
+        next.map_or(analysis.text_end, |(&start, _)| start)
+    };
+    (analysis.functions.values().map(|f| f.end))
+        .chain([analysis.text_start])
+        .filter(|&start| start < next(start))
+        .map(|start| FunctionInfo {
+            start,
+            end: next(start),
+            from_pdata: false,
+            is_import_thunk: false,
+            direct_calls: Vec::new(),
+            switch_tables: Vec::new(),
+        })
+        .collect()
+}
+
 /// Compiles all discovered functions of `xex` into a native x86-64 COFF object byte buffer,
 /// including an embedded sorted `XENRUST_FUNC_TABLE` relocation table for O(log N) indirect calls.
 pub fn compile_to_object_bytes(
@@ -352,9 +373,21 @@ pub fn compile_to_object_bytes(
     let mut import_thunks_compiled = 0usize;
     let mut hooks_installed = 0usize;
     let jumps = locate_jumps(xex, analysis);
+    let bytes_of = |f: &FunctionInfo| {
+        let byte_len = f.end.saturating_sub(f.start) as usize;
+        xex.guest_slice(f.start, byte_len).unwrap_or(&[])
+    };
+    let code: BTreeMap<u32, Code<'_>> = (analysis.functions.iter())
+        .filter(|(addr, _)| !analysis.import_thunks.contains_key(addr))
+        .map(|(&addr, f)| (addr, Code::new(f, bytes_of(f))))
+        .collect();
+    let gaps = between_functions(analysis);
+    let gaps: Vec<_> = gaps.iter().map(|f| Code::new(f, bytes_of(f))).collect();
+    let mut all: Vec<_> = code.values().chain(&gaps).collect();
+    all.sort_by_key(|c| c.func.start);
+    let flags = FlagUse::of_game(all.iter().copied(), analysis.import_thunks.keys().copied());
 
     for &addr in &selected_addrs {
-        let func_info = &analysis.functions[&addr];
         let fid = known_funcs[&addr];
         // The trampoline goes right before its body, so a host address inside the body still
         // maps to this guest function in crash reports and the CPU sampler.
@@ -401,16 +434,14 @@ pub fn compile_to_object_bytes(
                 // `longjmp` returns into the middle of these, where translated code has no entry.
                 translate_runtime_stub(&mut module, &mut builder, helpers.call_interpreted, addr);
             } else {
-                let byte_len = func_info.end.saturating_sub(func_info.start) as usize;
-                let code = xex.guest_slice(func_info.start, byte_len).unwrap_or(&[]);
                 let st = translate_function(
                     &mut module,
                     &mut builder,
-                    func_info,
-                    code,
+                    &code[&addr],
                     &known_funcs,
                     helpers,
                     opts.probes.contains(&addr),
+                    &flags,
                 );
                 total_stats.total_insns += st.total_insns;
                 total_stats.native_insns += st.native_insns;

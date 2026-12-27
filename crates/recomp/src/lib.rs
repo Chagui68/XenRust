@@ -1,12 +1,14 @@
 //! Static PowerPC-to-x86-64 recompiler for XenRust using Cranelift (`cranelift-object`).
 
 pub mod compiler;
+pub mod flags;
 pub mod translate;
 
 pub use compiler::{
     CompileReport, RecompError, RecompileOptions, compile_to_object_bytes, compile_to_object_file,
     declare_runtime_helpers, import_library_id,
 };
+pub use flags::{Code, FlagUse};
 pub use translate::{
     RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub,
     translate_import_thunk, translate_runtime_stub,
@@ -25,7 +27,9 @@ mod tests {
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
 
-    use xenrust_cpu::{CpuContext, GuestMemory, NoopHooks, run_until, xenrust_exec_fallback};
+    use xenrust_cpu::{
+        CpuContext, GuestMemory, NoopHooks, XER_CA, run_until, xenrust_exec_fallback,
+    };
     use xenrust_ppc::{FunctionInfo, analyze_binary};
     use xenrust_xex::XexImage;
 
@@ -71,6 +75,18 @@ mod tests {
     /// Cranelift native x86-64 machine code, asserting bit-identical CPU and memory results.
     fn assert_matches_interpreter(
         words: &[u32],
+        init_ctx: impl Fn(&mut CpuContext, &GuestMemory),
+    ) -> TranslateStats {
+        // On its own, every flag counts as read after it.
+        assert_matches_where_read(words, &FlagUse::default(), u32::MAX, init_ctx)
+    }
+
+    /// The same with what a game reads known: only the bits `cr` of the condition register, and
+    /// with all of them the carry, have to be right in the end.
+    fn assert_matches_where_read(
+        words: &[u32],
+        flags: &FlagUse,
+        cr: u32,
         init_ctx: impl Fn(&mut CpuContext, &GuestMemory),
     ) -> TranslateStats {
         let code_addr = 0x8200_0000u32;
@@ -132,11 +148,11 @@ mod tests {
             let stats = translate_function(
                 &mut module,
                 &mut builder,
-                &func_info,
-                &code_bytes,
+                &Code::new(&func_info, &code_bytes),
                 &known,
                 helpers,
                 false,
+                flags,
             );
             builder.finalize(module.target_config());
             stats
@@ -163,8 +179,9 @@ mod tests {
         }
 
         assert_eq!(ctx_jit.r, ctx_ref.r, "GPR mismatch");
-        assert_eq!(ctx_jit.cr, ctx_ref.cr, "CR mismatch");
-        assert_eq!(ctx_jit.xer, ctx_ref.xer, "XER mismatch");
+        assert_eq!(ctx_jit.cr & cr, ctx_ref.cr & cr, "CR mismatch");
+        let xer = if cr == u32::MAX { cr } else { !XER_CA };
+        assert_eq!(ctx_jit.xer & xer, ctx_ref.xer & xer, "XER mismatch");
         assert_eq!(ctx_jit.ctr, ctx_ref.ctr, "CTR mismatch");
         for i in 0..32 {
             assert_eq!(
@@ -285,6 +302,104 @@ mod tests {
             ctx.set_vr_f32(65, [1.0, 2.0, 3.0, 4.0]);
             ctx.set_vr_f32(34, [5.0, 6.0, 7.0, 8.0]);
         });
+    }
+
+    /// Random programs of compares, carries, moves of fields and branches forward, three times
+    /// round a loop. Whatever they read of the flags ends up in the registers.
+    #[test]
+    fn flags_that_are_read_are_right_and_the_others_change_nothing() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32 % below
+        };
+        // Few fields, so that they meet: 0, 2, 4 and 6, and any bit of those.
+        let bit = |random: u32| random % 4 * 8 + random / 4 % 4;
+        for program in 0..200 {
+            let mut words = vec![0x3800_0003, 0x7C09_03A6]; // li r0, 3; mtctr r0
+            let blocks = 12;
+            for _ in 0..blocks {
+                // A branch over some of the next ones, on any bit of the condition register.
+                let rest = 1 + random(6);
+                let on = [0x4080_0000, 0x4180_0000][random(2) as usize];
+                words.push(on | bit(random(16)) << 16 | (4 * (2 + random(rest))));
+                for _ in 0..rest {
+                    let mut reg = |at: u32| (3 + random(8)) << at;
+                    let (t, a, b) = (reg(21), reg(16), reg(11));
+                    let field = 2 * random(4);
+                    let some = random(1 << 15);
+                    words.push(match random(23) {
+                        0 => 0x7C00_0000 | field << 23 | a | b,        // cmpw
+                        1 => 0x7C20_0000 | field << 23 | a | b,        // cmpd
+                        2 => 0x7C00_0040 | field << 23 | a | b,        // cmplw
+                        3 => 0x2C00_0000 | field << 23 | a | some & 7, // cmpwi
+                        4 | 5 => {
+                            0xFC00_0000 | field << 23 | (some & 7) << 16 | (some >> 3 & 7) << 11
+                        }
+                        6 => 0x7C00_0014 | t | a | b,     // addc
+                        7 | 8 => 0x7C00_0114 | t | a | b, // adde
+                        9 => 0x7C00_0110 | t | a | b,     // subfe
+                        10 => 0x7C00_0195 | t | a,        // addze.
+                        11 => 0x7C00_0670 | t | a | (some & 31) << 11, // srawi
+                        12 => 0x3400_0000 | t | a | some & 0xF, // addic.
+                        13 => 0x7C00_0215 | t | a | b,    // add.
+                        14 => 0x5400_003F | t | a | (some & 31) << 11, // rlwinm.
+                        15 => 0x4C00_0000 | field << 23 | (some & 6) << 18, // mcrf
+                        16 => {
+                            // cror
+                            let (d, a, b) = (bit(some), bit(some >> 5), bit(some >> 10));
+                            0x4C00_0382 | d << 21 | a << 16 | b << 11
+                        }
+                        17 if program % 2 == 0 => 0x7C00_0026 | t, // mfcr: every field
+                        18 => 0x7C00_0120 | t | (some & 0xFF) << 12, // mtcrf
+                        19 => 0x7C00_0400 | field << 23,           // mcrxr
+                        20 => 0x7C01_02A6 | t,                     // mfspr xer
+                        21 => 0x7C01_03A6 | t,                     // mtspr xer
+                        _ => 0x1000_00C6 | 0x400 | (some & 0x3FF) << 11, // vcmpeqfp.
+                    });
+                }
+            }
+            let back = 4 * (words.len() as u32 - 2);
+            // Back while there are turns left, and perhaps while a bit is set, or not.
+            let on = [0x4200_0000, 0x4100_0000, 0x4000_0000][random(3) as usize];
+            words.push(on | bit(random(16)) << 16 | back.wrapping_neg() & 0xFFFC);
+            words.push(0x4E80_0020);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            let info = FunctionInfo {
+                start: 0x8200_0000,
+                end: 0x8200_0000 + bytes.len() as u32,
+                from_pdata: true,
+                is_import_thunk: false,
+                direct_calls: Vec::new(),
+                switch_tables: Vec::new(),
+            };
+            let code = Code::new(&info, &bytes);
+            let flags = FlagUse::of_game(std::iter::once(&code), std::iter::empty());
+            let start = [(); 11].map(|()| random(u32::MAX) >> random(32));
+            let (cr, xer) = (random(u32::MAX), random(8) << 29);
+            let init = |ctx: &mut CpuContext, _: &GuestMemory| {
+                for (r, &v) in ctx.r.iter_mut().zip(&start) {
+                    *r = i64::from(v as i32) as u64;
+                }
+                let floats = [0.0, -0.0, 1.0, -1.0, 1.0, f64::NAN, f64::INFINITY, 0.5];
+                ctx.f[..8].copy_from_slice(&floats);
+                (ctx.cr, ctx.xer) = (cr, xer);
+            };
+            // Alone, and as all there is of a game: only fields 2 to 4 are given back.
+            assert_matches_interpreter(&words, init);
+            assert_matches_where_read(&words, &flags, 0x00FF_F000, init);
+        }
+        // cmpwi r3, 0; cror eq, gt, gt; beq .+8; li r4, 1; blr: the branch is not on the compare.
+        let words = [
+            0x2C03_0000,
+            0x4C41_0B82,
+            0x4182_0008,
+            0x3880_0001,
+            0x4E80_0020,
+        ];
+        assert_matches_interpreter(&words, |ctx, _| ctx.r[3] = 5);
     }
 
     #[test]
@@ -436,11 +551,11 @@ mod tests {
             translate_function(
                 &mut module,
                 &mut b,
-                &info_a,
-                &insn_a.to_be_bytes(),
+                &Code::new(&info_a, &insn_a.to_be_bytes()),
                 &known,
                 helpers,
                 false,
+                &FlagUse::default(),
             );
             b.finalize(module.target_config());
         }
@@ -456,11 +571,11 @@ mod tests {
             translate_function(
                 &mut module,
                 &mut b,
-                &info_b,
-                &code_b,
+                &Code::new(&info_b, &code_b),
                 &known,
                 helpers,
                 false,
+                &FlagUse::default(),
             );
             b.finalize(module.target_config());
         }
@@ -519,7 +634,15 @@ mod tests {
             ctx_ir.func.signature = tail_sig.clone();
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
             let mut b = FunctionBuilder::new(&mut ctx_ir.func, &mut fb_ctx);
-            translate_function(&mut module, &mut b, &f, &bytes, &known, helpers, false);
+            translate_function(
+                &mut module,
+                &mut b,
+                &Code::new(&f, &bytes),
+                &known,
+                helpers,
+                false,
+                &FlagUse::default(),
+            );
             b.finalize(module.target_config());
             module.define_function(fid, &mut ctx_ir).unwrap();
         }
@@ -587,7 +710,15 @@ mod tests {
         cctx.func.signature = sig;
         {
             let mut b = FunctionBuilder::new(&mut cctx.func, &mut fb_ctx);
-            translate_function(&mut module, &mut b, &info, &code, &known, helpers, true);
+            translate_function(
+                &mut module,
+                &mut b,
+                &Code::new(&info, &code),
+                &known,
+                helpers,
+                true,
+                &FlagUse::default(),
+            );
             b.finalize(module.target_config());
         }
         module.define_function(fid, &mut cctx).unwrap();
@@ -1593,11 +1724,11 @@ mod tests {
             translate_function(
                 &mut module,
                 &mut builder,
-                &func_info,
-                &code_bytes,
+                &Code::new(&func_info, &code_bytes),
                 &known,
                 helpers,
                 false,
+                &FlagUse::default(),
             );
             builder.finalize(module.target_config());
         }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::condcodes::{CondCode, FloatCC, IntCC};
 use cranelift_codegen::ir::{
     Block, BlockArg, ConstantData, Endianness, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
     StackSlotKind, Type, Value, types,
@@ -10,7 +10,9 @@ use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use cranelift_module::{FuncId, Module};
 
 use xenrust_cpu::{XER_CA, ctx_offset, ppc_mask32, ppc_mask64};
-use xenrust_ppc::{FunctionInfo, Instruction, Opcode, decode};
+use xenrust_ppc::{FunctionInfo, Instruction, Opcode};
+
+use crate::flags::{ALL, CARRY, Code, FlagUse, Flags};
 
 /// Runtime helper FuncIds declared in the Cranelift module.
 #[derive(Debug, Clone, Copy)]
@@ -113,15 +115,19 @@ pub fn translate_runtime_stub<M: Module>(
 pub fn translate_function<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder<'_>,
-    func: &FunctionInfo,
-    code: &[u8],
+    code: &Code<'_>,
     known_funcs: &BTreeMap<u32, FuncId>,
     helpers: RuntimeHelpers,
     probe: bool,
+    flags: &FlagUse,
 ) -> TranslateStats {
     let mut stats = TranslateStats::default();
-    let word_count = code.len() / 4;
-    if word_count == 0 {
+    let Code {
+        func,
+        insns,
+        switches: switch_by_pc,
+    } = code;
+    if insns.is_empty() {
         let entry = builder.create_block();
         builder.append_block_params_for_function_params(entry);
         builder.switch_to_block(entry);
@@ -130,22 +136,10 @@ pub fn translate_function<M: Module>(
         return stats;
     }
 
-    let mut insns: Vec<(u32, Instruction)> = Vec::with_capacity(word_count);
-    for (i, chunk) in code.as_chunks::<4>().0.iter().enumerate() {
-        let pc = func.start + (i as u32) * 4;
-        insns.push((pc, decode(u32::from_be_bytes(*chunk))));
-    }
-
-    // Collect switch tables indexed by `bctr` address.
-    let mut switch_by_pc: BTreeMap<u32, &[u32]> = BTreeMap::new();
-    for sw in &func.switch_tables {
-        switch_by_pc.insert(sw.bctr_addr, &sw.targets);
-    }
-
     // 1. Identify all block-starting PCs inside [func.start, func.end).
     let mut block_starts: BTreeSet<u32> = BTreeSet::new();
     block_starts.insert(func.start);
-    for &(pc, insn) in &insns {
+    for &(pc, insn) in insns {
         let next = pc + 4;
         match insn.opcode {
             Opcode::B | Opcode::Bc => {
@@ -223,7 +217,7 @@ pub fn translate_function<M: Module>(
         && block_starts.len() <= 1200
         && ((has_loop && insns.len() >= call_sites * 10) || insns.len() >= call_sites * 40)
     {
-        scan_gpr_usage(&insns)
+        scan_gpr_usage(insns)
     } else {
         (0, 0)
     };
@@ -241,7 +235,7 @@ pub fn translate_function<M: Module>(
 
     // Forward constant-splat dataflow: tracks VRs holding known `vspltisb`/`vspltish`/`vspltisw`
     // immediates across blocks so `vslh`/`vsrah`/`vsrh`/`vrlh`/etc. compile to single SSE2 shifts.
-    let block_vr_splats = compute_vr_splats(&insns, &block_starts, &switch_by_pc);
+    let block_vr_splats = compute_vr_splats(insns, &block_starts, switch_by_pc);
 
     let mut pc_to_block: BTreeMap<u32, Block> = BTreeMap::new();
     for &bpc in &block_starts {
@@ -263,7 +257,7 @@ pub fn translate_function<M: Module>(
         known_funcs,
         helpers,
         pc_to_block: &pc_to_block,
-        switch_by_pc: &switch_by_pc,
+        switch_by_pc,
         stats: &mut stats,
         gpr_vars,
         ssa_used_gprs,
@@ -274,9 +268,13 @@ pub fn translate_function<M: Module>(
         vr_splat: [None; 128],
         cr_cache: None,
         xer_cache: None,
+        cr_fields: [None; 8],
+        carry: None,
+        flags_read: ALL,
         mmio_out_slot: None,
     };
 
+    let flags_read = flags.read_after(code);
     let mut terminated = true;
     let mut idx = 0usize;
     while idx < insns.len() {
@@ -298,6 +296,7 @@ pub fn translate_function<M: Module>(
             idx += 1;
             continue;
         }
+        emitter.flags_read = flags_read.after(idx);
         if let Some(&(next_pc, next_insn)) = insns.get(idx + 1)
             && !emitter.pc_to_block.contains_key(&next_pc)
             && emitter.try_emit_stvlx_stvrx_pair(pc, insn, next_pc, next_insn)
@@ -1066,6 +1065,45 @@ fn compute_vr_splats(
     out
 }
 
+/// What sets a condition register field.
+#[derive(Clone, Copy)]
+enum CrField {
+    /// Two integers, with XER at that time: its top bit is the fourth of the field.
+    Ints {
+        signed: bool,
+        a: Value,
+        b: Value,
+        xer: Value,
+    },
+    Floats(Value, Value),
+    /// The four bits themselves.
+    Bits(Value),
+}
+
+/// The compares behind the first three bits of a field.
+fn int_compares(signed: bool) -> [IntCC; 3] {
+    if signed {
+        [
+            IntCC::SignedLessThan,
+            IntCC::SignedGreaterThan,
+            IntCC::Equal,
+        ]
+    } else {
+        [
+            IntCC::UnsignedLessThan,
+            IntCC::UnsignedGreaterThan,
+            IntCC::Equal,
+        ]
+    }
+}
+
+const FLOAT_COMPARES: [FloatCC; 4] = [
+    FloatCC::LessThan,
+    FloatCC::GreaterThan,
+    FloatCC::Equal,
+    FloatCC::Unordered,
+];
+
 struct Emitter<'a, 'b, M: Module> {
     module: &'a mut M,
     builder: &'a mut FunctionBuilder<'b>,
@@ -1094,6 +1132,12 @@ struct Emitter<'a, 'b, M: Module> {
     vr_splat: [Option<VrSplat>; 128],
     cr_cache: Option<(Value, bool)>,
     xer_cache: Option<(Value, bool)>,
+    /// Newer than `cr_cache` and `xer_cache` where the bool is set: a branch looks at the
+    /// compare itself, and only what is read later on is put together.
+    cr_fields: [Option<(CrField, bool)>; 8],
+    carry: Option<(Value, bool)>,
+    /// The flags read after the current instruction.
+    flags_read: Flags,
     /// Shared 4-byte stack slot receiving results from `PreserveAll` cold `mmio_read32` calls.
     mmio_out_slot: Option<StackSlot>,
 }
@@ -1106,6 +1150,8 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         self.vr_splat = [None; 128];
         self.cr_cache = None;
         self.xer_cache = None;
+        self.cr_fields = [None; 8];
+        self.carry = None;
     }
 
     fn flush_ssa_gprs(&mut self) {
@@ -1163,6 +1209,9 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
     }
 
     fn flush_and_clear_regs(&mut self) {
+        self.settle_flags(self.flags_read);
+        self.cr_fields = [None; 8];
+        self.carry = None;
         for (i, slot) in self.gpr_cache.iter_mut().enumerate() {
             if let Some((v, true)) = *slot {
                 self.builder
@@ -1582,6 +1631,11 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn load_cr(&mut self) -> Value {
+        self.settle_flags(ALL & !CARRY);
+        self.load_settled_cr()
+    }
+
+    fn load_settled_cr(&mut self) -> Value {
         if let Some((v, _)) = self.cr_cache {
             return v;
         }
@@ -1595,11 +1649,18 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn store_cr(&mut self, val: Value) {
+        self.cr_fields = [None; 8];
         self.cr_cache = Some((val, true));
     }
 
     #[inline]
     fn load_xer(&mut self) -> Value {
+        self.settle_carry();
+        self.load_settled_xer()
+    }
+
+    /// XER, where the carry may be an old one.
+    fn load_settled_xer(&mut self) -> Value {
         if let Some((v, _)) = self.xer_cache {
             return v;
         }
@@ -1613,36 +1674,117 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
 
     #[inline]
     fn store_xer(&mut self, val: Value) {
+        self.carry = None;
         self.xer_cache = Some((val, true));
     }
 
     fn set_xer_ca(&mut self, carry_i8: Value) {
-        let xer = self.load_xer();
-        let cleared = self
-            .builder
-            .ins()
-            .band_imm_s(xer, i64::from(!XER_CA as i32));
-        let ext = self.builder.ins().uextend(types::I32, carry_i8);
-        let shifted = self.builder.ins().ishl_imm_s(ext, 29);
-        let updated = self.builder.ins().bor(cleared, shifted);
-        self.store_xer(updated);
+        self.carry = Some((carry_i8, true));
     }
 
     fn xer_ca_u64(&mut self) -> Value {
+        if let Some((carry, _)) = self.carry {
+            return self.builder.ins().uextend(types::I64, carry);
+        }
         let xer = self.load_xer();
         let bit = self.builder.ins().ushr_imm_s(xer, 29);
         let masked = self.builder.ins().band_imm_s(bit, 1);
         self.builder.ins().uextend(types::I64, masked)
     }
 
-    fn set_cr_field_bits(&mut self, field: u8, bits4: Value) {
-        let shift = i64::from((7 - (field & 7)) * 4);
-        let mask = !(0xFu32 << (shift as u32));
-        let cr = self.load_cr();
-        let cleared = self.builder.ins().band_imm_s(cr, i64::from(mask as i32));
-        let placed = self.builder.ins().ishl_imm_s(bits4, shift);
-        let updated = self.builder.ins().bor(cleared, placed);
-        self.store_cr(updated);
+    /// Puts the carry into XER.
+    fn settle_carry(&mut self) {
+        let Some((carry, true)) = self.carry else {
+            return;
+        };
+        self.carry = Some((carry, false));
+        let xer = self.load_settled_xer();
+        let cleared = self
+            .builder
+            .ins()
+            .band_imm_s(xer, i64::from(!XER_CA as i32));
+        let ext = self.builder.ins().uextend(types::I32, carry);
+        let shifted = self.builder.ins().ishl_imm_s(ext, 29);
+        let updated = self.builder.ins().bor(cleared, shifted);
+        self.xer_cache = Some((updated, true));
+    }
+
+    /// Puts the fields and the carry that are in `read` into the condition register and XER.
+    /// The others stay as they were there: nothing reads them.
+    fn settle_flags(&mut self, read: Flags) {
+        if read & CARRY != 0 {
+            self.settle_carry();
+        }
+        for field in 0..8 {
+            if read & (1 << field) == 0 {
+                continue;
+            }
+            let Some((set_by, true)) = self.cr_fields[field] else {
+                continue;
+            };
+            self.cr_fields[field] = Some((set_by, false));
+            let bits = self.cr_field_bits(set_by);
+            let shift = 28 - 4 * field as i64;
+            let cr = self.load_settled_cr();
+            let keep = !(0xFu32 << shift) as i32;
+            let cleared = self.builder.ins().band_imm_s(cr, i64::from(keep));
+            let placed = self.builder.ins().ishl_imm_s(bits, shift);
+            let updated = self.builder.ins().bor(cleared, placed);
+            self.cr_cache = Some((updated, true));
+        }
+    }
+
+    /// Less, greater, equal, and overflow or not a number, from the top bit of the four down.
+    fn cr_field_bits(&mut self, set_by: CrField) -> Value {
+        let (lt, gt, eq, so32) = match set_by {
+            CrField::Bits(bits) => return bits,
+            CrField::Ints { signed, a, b, xer } => {
+                let [lt, gt, eq] = int_compares(signed).map(|cc| self.builder.ins().icmp(cc, a, b));
+                (lt, gt, eq, self.builder.ins().ushr_imm_s(xer, 31))
+            }
+            CrField::Floats(a, b) => {
+                let [lt, gt, eq, un] = FLOAT_COMPARES.map(|cc| self.builder.ins().fcmp(cc, a, b));
+                (lt, gt, eq, self.builder.ins().uextend(types::I32, un))
+            }
+        };
+        let lt32 = self.builder.ins().uextend(types::I32, lt);
+        let gt32 = self.builder.ins().uextend(types::I32, gt);
+        let eq32 = self.builder.ins().uextend(types::I32, eq);
+        let b3 = self.builder.ins().ishl_imm_s(lt32, 3);
+        let b2 = self.builder.ins().ishl_imm_s(gt32, 2);
+        let b1 = self.builder.ins().ishl_imm_s(eq32, 1);
+        let t0 = self.builder.ins().bor(b3, b2);
+        let t1 = self.builder.ins().bor(b1, so32);
+        self.builder.ins().bor(t0, t1)
+    }
+
+    /// Whether bit `bi` of the condition register is `set`.
+    fn cr_bit_is(&mut self, bi: u8, set: bool) -> Value {
+        let (field, bit) = (usize::from((bi & 31) >> 2), usize::from(bi & 3));
+        match self.cr_fields[field] {
+            Some((CrField::Ints { signed, a, b, .. }, _)) if bit < 3 => {
+                let cc = int_compares(signed)[bit];
+                let cc = if set { cc } else { cc.complement() };
+                self.builder.ins().icmp(cc, a, b)
+            }
+            Some((CrField::Floats(a, b), _)) => {
+                let cc = FLOAT_COMPARES[bit];
+                let cc = if set { cc } else { cc.complement() };
+                self.builder.ins().fcmp(cc, a, b)
+            }
+            _ => {
+                let cr = self.load_cr();
+                let bit = self.builder.ins().ushr_imm_s(cr, i64::from(31 - (bi & 31)));
+                let bit1 = self.builder.ins().band_imm_s(bit, 1);
+                self.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, bit1, i64::from(set))
+            }
+        }
+    }
+
+    fn set_cr_field(&mut self, field: u8, set_by: CrField) {
+        self.cr_fields[usize::from(field & 7)] = Some((set_by, true));
     }
 
     /// Updates CR0 using Xbox 360 32-bit computation mode (`MSR.SF = 0`):
@@ -1654,32 +1796,16 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
     }
 
     fn emit_cr_compare_signed(&mut self, crfd: u8, a: Value, b: Value) {
-        let lt = self.builder.ins().icmp(IntCC::SignedLessThan, a, b);
-        let gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, a, b);
-        let eq = self.builder.ins().icmp(IntCC::Equal, a, b);
-        self.pack_cr_field(crfd, lt, gt, eq);
+        self.set_cr_by_ints(crfd, true, a, b);
     }
 
     fn emit_cr_compare_unsigned(&mut self, crfd: u8, a: Value, b: Value) {
-        let lt = self.builder.ins().icmp(IntCC::UnsignedLessThan, a, b);
-        let gt = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, a, b);
-        let eq = self.builder.ins().icmp(IntCC::Equal, a, b);
-        self.pack_cr_field(crfd, lt, gt, eq);
+        self.set_cr_by_ints(crfd, false, a, b);
     }
 
-    fn pack_cr_field(&mut self, crfd: u8, lt: Value, gt: Value, eq: Value) {
-        let lt32 = self.builder.ins().uextend(types::I32, lt);
-        let gt32 = self.builder.ins().uextend(types::I32, gt);
-        let eq32 = self.builder.ins().uextend(types::I32, eq);
-        let xer = self.load_xer();
-        let so32 = self.builder.ins().ushr_imm_s(xer, 31);
-        let b3 = self.builder.ins().ishl_imm_s(lt32, 3);
-        let b2 = self.builder.ins().ishl_imm_s(gt32, 2);
-        let b1 = self.builder.ins().ishl_imm_s(eq32, 1);
-        let t0 = self.builder.ins().bor(b3, b2);
-        let t1 = self.builder.ins().bor(b1, so32);
-        let bits = self.builder.ins().bor(t0, t1);
-        self.set_cr_field_bits(crfd, bits);
+    fn set_cr_by_ints(&mut self, crfd: u8, signed: bool, a: Value, b: Value) {
+        let xer = self.load_settled_xer();
+        self.set_cr_field(crfd, CrField::Ints { signed, a, b, xer });
     }
 
     fn guest_ptr(&mut self, ea64: Value) -> Value {
@@ -1805,6 +1931,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
     }
 
     fn emit_fallback(&mut self, pc: u32, raw: u32) {
+        self.flags_read = ALL; // the interpreter may read any of them
         self.flush_and_clear_regs();
         self.flush_ssa_gprs();
         self.stats.fallback_insns += 1;
@@ -1907,15 +2034,13 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
         };
 
         let cond_ok = if (bo & 0x10) == 0 {
-            let cr = self.load_cr();
-            let bit = self.builder.ins().ushr_imm_s(cr, i64::from(31 - (bi & 31)));
-            let bit1 = self.builder.ins().band_imm_s(bit, 1);
-            let expect = i64::from((bo & 0x08) != 0);
-            self.builder.ins().icmp_imm_s(IntCC::Equal, bit1, expect)
+            self.cr_bit_is(bi, (bo & 0x08) != 0)
         } else {
-            self.builder.ins().iconst(types::I8, 1)
+            return ctr_ok;
         };
-
+        if (bo & 0x04) != 0 {
+            return cond_ok;
+        }
         self.builder.ins().band(ctr_ok, cond_ok)
     }
 
@@ -2068,14 +2193,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                         .load(types::I64, self.mf_trusted, self.ctx, ctx_offset::CTR);
                 let target32 = self.builder.ins().ireduce(types::I32, ctr);
                 let cond_ok = if (insn.rt() & 0x10) == 0 {
-                    let cr = self.load_cr();
-                    let bit = self
-                        .builder
-                        .ins()
-                        .ushr_imm_s(cr, i64::from(31 - (insn.ra() & 31)));
-                    let bit1 = self.builder.ins().band_imm_s(bit, 1);
-                    let expect = i64::from((insn.rt() & 0x08) != 0);
-                    self.builder.ins().icmp_imm_s(IntCC::Equal, bit1, expect)
+                    self.cr_bit_is(insn.ra(), (insn.rt() & 0x08) != 0)
                 } else {
                     self.builder.ins().iconst(types::I8, 1)
                 };
@@ -3474,21 +3592,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.stats.native_insns += 1;
                 let a = self.load_fpr(insn.ra());
                 let b = self.load_fpr(insn.rb());
-                let lt = self.builder.ins().fcmp(FloatCC::LessThan, a, b);
-                let gt = self.builder.ins().fcmp(FloatCC::GreaterThan, a, b);
-                let eq = self.builder.ins().fcmp(FloatCC::Equal, a, b);
-                let un = self.builder.ins().fcmp(FloatCC::Unordered, a, b);
-                let lt32 = self.builder.ins().uextend(types::I32, lt);
-                let gt32 = self.builder.ins().uextend(types::I32, gt);
-                let eq32 = self.builder.ins().uextend(types::I32, eq);
-                let un32 = self.builder.ins().uextend(types::I32, un);
-                let b3 = self.builder.ins().ishl_imm_s(lt32, 3);
-                let b2 = self.builder.ins().ishl_imm_s(gt32, 2);
-                let b1 = self.builder.ins().ishl_imm_s(eq32, 1);
-                let t0 = self.builder.ins().bor(b3, b2);
-                let t1 = self.builder.ins().bor(b1, un32);
-                let bits = self.builder.ins().bor(t0, t1);
-                self.set_cr_field_bits(insn.crfd(), bits);
+                self.set_cr_field(insn.crfd(), CrField::Floats(a, b));
                 false
             }
             Opcode::Fcfid => {
@@ -4296,7 +4400,7 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                     let t = self.builder.ins().ishl_imm_s(all, 3);
                     let f = self.builder.ins().ishl_imm_s(none, 1);
                     let bits = self.builder.ins().bor(t, f);
-                    self.set_cr_field_bits(6, bits);
+                    self.set_cr_field(6, CrField::Bits(bits));
                 }
                 false
             }
