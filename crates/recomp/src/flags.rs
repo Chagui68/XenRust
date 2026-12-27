@@ -324,11 +324,13 @@ impl ReadAfter {
 mod tests {
     use super::*;
     use xenrust_cpu::{CpuContext, GuestMemory, NoopHooks, StepOutcome, XER_CA, step_instruction};
+    use xenrust_ppc::SwitchTable;
 
     const CMP_CR0: u32 = 0x2C03_0000; // cmpwi cr0, r3, 0
     const CMP_CR2: u32 = 0x2D03_0000;
     const CMP_CR6: u32 = 0x2F03_0000;
-    const BEQ_CR2: u32 = 0x418A_0008; // beq cr2, .+8
+    const BEQ_CR0: u32 = 0x4182_0008; // beq cr0, .+8
+    const BEQ_CR2: u32 = 0x418A_0008;
     const BEQ_CR6: u32 = 0x419A_0008;
     const NOP: u32 = 0x6000_0000;
     const BLR: u32 = 0x4E80_0020;
@@ -353,6 +355,17 @@ mod tests {
 
     /// The flags read after each instruction of the functions of a small game.
     fn read_after(game: &[&[u32]]) -> Vec<Vec<Flags>> {
+        read_after_switch(game, None)
+    }
+
+    /// The same with a switch in the first function, given as its `bctr` and its cases.
+    fn read_after_switch(game: &[&[u32]], switch: Option<(u32, &[u32])>) -> Vec<Vec<Flags>> {
+        let at = |insn: u32| start(0) + 4 * insn;
+        let table = switch.map(|(bctr, cases)| SwitchTable {
+            bctr_addr: at(bctr),
+            table_addr: 0,
+            targets: cases.iter().map(|&case| at(case)).collect(),
+        });
         let infos: Vec<_> = (game.iter().enumerate())
             .map(|(i, words)| FunctionInfo {
                 start: start(i),
@@ -360,7 +373,7 @@ mod tests {
                 from_pdata: true,
                 is_import_thunk: false,
                 direct_calls: Vec::new(),
-                switch_tables: Vec::new(),
+                switch_tables: table.iter().filter(|_| i == 0).cloned().collect(),
             })
             .collect();
         let code: Vec<_> = (infos.iter().zip(game))
@@ -428,6 +441,31 @@ mod tests {
             [&[CMP_CR6, bl(0, 1, 1), BLR], &[NOP; 0x40], &reader],
         ] {
             assert_eq!(read_after(&game)[0][0] & CR6, CR6);
+        }
+    }
+
+    #[test]
+    fn a_switch_reads_what_its_cases_read() {
+        // The cases are at 3, at 6 and at 9.
+        let reads_cr6 = [BEQ_CR6, NOP, BLR];
+        let switch = [
+            [CMP_CR0, CMP_CR6, BCTR],
+            reads_cr6,
+            [BEQ_CR0, NOP, BLR],
+            [b(0, 9, 1), NOP, NOP],
+        ]
+        .concat();
+        let game = [&switch[..], &reads_cr6];
+        for (cases, wanted) in [
+            (&[3][..], CR6),
+            (&[6], CR0),
+            (&[9], CR6),
+            (&[3, 6], CR0 | CR6),
+            (&[5, 9, 6, 5], CR0 | CR6),
+            (&[5], 0),
+        ] {
+            let read = read_after_switch(&game, Some((2, cases)));
+            assert_eq!(read[0][1] & !SAVED, wanted, "{cases:?}");
         }
     }
 

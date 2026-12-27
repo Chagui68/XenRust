@@ -7224,6 +7224,15 @@ mod tests {
         assert_eq!(copy(&mut gpu, &r, 1), [0; 4]);
         r[RB_COLOR_INFO[1]] = 0x100;
         assert_eq!(copy(&mut gpu, &r, 1), [255, 0, 0, 255]);
+        // In a format of its own.
+        r[RB_COLOR_INFO[1]] = 0x300 | 5 << 16; // k_16_16_16_16
+        gpu.draw(&r, &mem, &call, &vs, &two);
+        assert_eq!(copy(&mut gpu, &r, 1), [255, 0, 0, 255]);
+        // At the place of the first one: only the first is drawn.
+        r[RB_COLOR_INFO[0]] = 0x400;
+        r[RB_COLOR_INFO[1]] = 0x400;
+        gpu.draw(&r, &mem, &call, &vs, &two);
+        assert_eq!(copy(&mut gpu, &r, 0), [255, 0, 0, 255]);
     }
 
     #[test]
