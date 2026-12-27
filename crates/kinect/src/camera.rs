@@ -443,7 +443,8 @@ mod tests {
 
         fn open(&self, index: u32) -> Result<usize, String> {
             let mut s = self.0.lock().unwrap();
-            assert!(s.plugged.iter().any(|c| c.index == index), "not plugged in");
+            let mine = |c: &WebcamInfo| c.index == index && c.name == "Cam";
+            assert!(s.plugged.iter().any(mine), "not plugged in, or another one");
             let does = s.next.ok_or("busy")?;
             s.opened.push(does);
             Ok(s.opened.len() - 1)
@@ -487,10 +488,13 @@ mod tests {
             (cameras, cam)
         }
 
-        /// Plugs the camera in (None: pulls it out), for the next one opened to do `does`.
+        /// Plugs the camera in (None: pulls it out), for the next one opened to do `does`. It
+        /// comes back under another number each time, and another camera takes its first one.
         fn plug(&self, does: Option<Does>) {
             let mut s = self.0.lock().unwrap();
-            s.plugged = does.iter().map(|_| info(0, "Cam", "usb1")).collect();
+            let index = s.opened.len() as u32;
+            s.plugged = vec![info(u32::from(index == 0), "Other", "usb2")];
+            s.plugged.extend(does.map(|_| info(index, "Cam", "usb1")));
             s.next = does;
         }
 
@@ -522,10 +526,15 @@ mod tests {
                 cameras.set(time.into(), lost);
                 read_until(&mut cam, None);
                 // Away for a while: it is said at once each time, and one thread looks for it.
-                for _ in 0..20 {
+                let mut waits = [Duration::ZERO; 20];
+                for wait in &mut waits {
+                    let start = Instant::now();
                     assert!(cam.read().is_err());
+                    *wait = start.elapsed();
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                waits.sort();
+                assert!(waits[10] < QUICK.picture / 2, "{waits:?}");
                 let looked = cameras.0.lock().unwrap().looked.len();
                 assert!(looked <= usize::from(time) + 2, "{looked} threads");
                 cameras.plug(Some(Does::Send(time + 2)));
@@ -558,13 +567,26 @@ mod tests {
     #[test]
     fn a_camera_that_is_slow_to_start_is_not_lost() {
         let (cameras, mut cam) = Pretend::with_one(Does::Hang);
-        let slow = cameras.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(QUICK.picture * 2);
-            slow.set(0, Does::Send(1));
-        });
-        assert_eq!(cam.read().expect("a picture").rgb[0], 1);
-        assert_eq!(cameras.0.lock().unwrap().opened.len(), 1);
+        // The second time it is opened again, after it failed.
+        for time in 0..2u8 {
+            let slow = cameras.clone();
+            std::thread::spawn(move || {
+                while slow.0.lock().unwrap().opened.len() <= time.into() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(QUICK.picture * 2);
+                slow.set(time.into(), Does::Send(time + 1));
+            });
+            if time == 0 {
+                assert_eq!(cam.read().expect("a picture").rgb[0], 1);
+            } else {
+                cameras.plug(Some(Does::Hang));
+                cameras.set(0, Does::Fail);
+                read_until(&mut cam, Some(2));
+            }
+            let opened = cameras.0.lock().unwrap().opened.len();
+            assert_eq!(opened, usize::from(time) + 1);
+        }
     }
 
     #[test]
