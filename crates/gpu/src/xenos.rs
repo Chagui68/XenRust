@@ -59,9 +59,9 @@ const RT_HEIGHT: u32 = 2048;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// Byte size of one draw's ALU constant uniform block (512 vec4s, 256-byte aligned).
 const CONSTS_STRIDE: usize = 2048 * 4;
-/// Byte size of one draw's `Draw` uniform struct (164 u32s = 656 B) and its 256-byte aligned stride.
-const DRAW_SIZE: usize = 164 * 4;
-const DRAW_STRIDE: usize = 768;
+/// Byte size of one draw's `Draw` uniform struct (200 u32s = 800 B) and its 256-byte aligned stride.
+const DRAW_SIZE: usize = 200 * 4;
+const DRAW_STRIDE: usize = 1024;
 /// Maximum draws buffered in the uniform arenas before an automatic flush.
 const MAX_BATCH_DRAWS: usize = 512;
 /// Big enough for the static meshes and indices of a busy 3D frame, so one batch holds it and
@@ -232,20 +232,33 @@ pub fn resolve_rect(regs: &[u32], verts: Option<[f32; 6]>) -> [u32; 4] {
     [x0 as u32, y0 as u32, x1 as u32, y1 as u32]
 }
 
-/// Which of x, y, z and w each texture fetch constant gives as gamma: four bits each, eight
+/// The `TextureSign` of a channel that a texture gives as -1 to 1 (0 is as it is, 1 signed).
+const SIGN_BIASED: u32 = 2;
+const SIGN_GAMMA: u32 = 3;
+
+/// Which of x, y, z and w each texture fetch constant gives with `sign`: four bits each, eight
 /// constants to a word.
-fn gamma_channels(regs: &[u32]) -> [u32; 4] {
+fn channels_with(sign: u32, regs: &[u32]) -> [u32; 4] {
     let mut out = [0; 4];
     for k in 0..32 {
         let f = &regs[FETCH_CONSTS + 6 * k..][..6];
         for i in 0..4 {
             let from = (f[3] >> (1 + 3 * i)) & 7;
-            if from < 4 && (f[0] >> (2 + 2 * from)) & 3 == 3 {
+            if from < 4 && (f[0] >> (2 + 2 * from)) & 3 == sign {
                 out[k / 8] |= 1 << (k % 8 * 4 + i);
             }
         }
     }
     out
+}
+
+/// Two to the power of each texture fetch constant's `exp_adjust`, as f32 bits: a render target
+/// that holds up to 32 is copied to a texture as a 32nd of it, and read back times 32.
+fn texture_scales(regs: &[u32]) -> [u32; 32] {
+    std::array::from_fn(|k| {
+        let exp = (regs[FETCH_CONSTS + 6 * k + 3] << 13) as i32 >> 26;
+        ((127 + exp) << 23) as u32
+    })
 }
 
 /// Guest-to-host clip space for a `width` x `height` host viewport: `(ndc_scale, ndc_offset)`.
@@ -1961,7 +1974,9 @@ impl XenosRenderer {
         let mut d = [0u32; DRAW_SIZE / 4];
         d[0..8].copy_from_slice(&regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
         d[8..40].copy_from_slice(&regs[LOOP_CONSTS..LOOP_CONSTS + 32]);
-        d[160..164].copy_from_slice(&gamma_channels(regs));
+        d[160..164].copy_from_slice(&channels_with(SIGN_GAMMA, regs));
+        d[164..168].copy_from_slice(&channels_with(SIGN_BIASED, regs));
+        d[168..200].copy_from_slice(&texture_scales(regs));
         let vdata_draw_start = self.vdata_stage.len();
         for p in &mut plans {
             let key = (p.phys, p.endian, p.start_word, p.word_count);
@@ -2661,7 +2676,9 @@ impl XenosRenderer {
         let mut d = [0u32; DRAW_SIZE / 4];
         d[0..8].copy_from_slice(&regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
         d[8..40].copy_from_slice(&regs[LOOP_CONSTS..LOOP_CONSTS + 32]);
-        d[160..164].copy_from_slice(&gamma_channels(regs));
+        d[160..164].copy_from_slice(&channels_with(SIGN_GAMMA, regs));
+        d[164..168].copy_from_slice(&channels_with(SIGN_BIASED, regs));
+        d[168..200].copy_from_slice(&texture_scales(regs));
         d[147] = indices.len() as u32; // draw.alpha.w = vertex count for compute bounds check
 
         let mut vdata: Vec<u8> = Vec::new();
@@ -8501,7 +8518,7 @@ mod tests {
     }
 
     #[test]
-    fn gamma_textures_and_targets_work_in_light() {
+    fn textures_are_read_as_their_constants_ask() {
         // Kinect Party lights its scenes this way: without it they were far too dark.
         let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
@@ -8542,19 +8559,27 @@ mod tests {
         r[FETCH_CONSTS + 1] = 2 | (24 << 2);
         let whole = [0.0, 0.0, 64.0, 64.0];
         let rgb_gamma = 0b11_11_11 << 2;
+        let biased = 0b10_10_10_10 << 2;
         let (write, add) = (1 | 1 << 16, 0x0101_0101);
-        // The texture's channels, the target's format, and the blending of two draws.
-        for (gamma, format, blend, want) in [
-            (0, 0, write, [128, 20, 255, 128]),
-            (rgb_gamma, 1, write, [128, 20, 255, 128]),
-            (rgb_gamma, 0, write, [55, 2, 255, 128]),
-            (0, 1, write, [188, 79, 255, 128]),
-            (0, 0, add, [255, 40, 255, 255]),
+        // The texture's channels and exponent, the target's format, and the blending of two draws.
+        for (signs, exp, format, blend, want) in [
+            (0, 0, 0, write, [128, 20, 255, 128]),
+            (rgb_gamma, 0, 1, write, [128, 20, 255, 128]),
+            (rgb_gamma, 0, 0, write, [55, 2, 255, 128]),
+            (0, 0, 1, write, [188, 79, 255, 128]),
+            (0, 0, 0, add, [255, 40, 255, 255]),
             // Twice the light, not twice the number.
-            (rgb_gamma, 1, add, [176, 32, 255, 255]),
+            (rgb_gamma, 0, 1, add, [176, 32, 255, 255]),
+            // A normal map: its middle is 0. The second time red is biased and green gamma.
+            (biased, 0, 0, write, [1, 0, 255, 1]),
+            (0b11_10 << 2, 0, 0, write, [1, 2, 255, 128]),
+            (0, 1, 0, write, [255, 40, 255, 255]),
+            (0, -1i32, 0, write, [64, 10, 128, 64]),
+            (biased, 1, 0, write, [2, 0, 255, 2]),
         ] {
             let mut tf1 = fetch_8888(phys(tex), 32, 32, 32, 0, IDENTITY);
-            tf1[0] |= gamma;
+            tf1[0] |= signs;
+            tf1[3] |= (exp as u32 & 0x3F) << 13;
             r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
             r[RB_COLOR_INFO[0]] = format << 16;
             let call = DrawCall {
@@ -8574,7 +8599,7 @@ mod tests {
             let got = texel_at(&mem, phys(dest), 8, 8);
             assert!(
                 got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
-                "gamma {gamma:X}, format {format}, blend {blend:X}: {got:?}, not {want:?}"
+                "signs {signs:X}, exponent {exp}, format {format}, blend {blend:X}: {got:?}, not {want:?}"
             );
         }
     }
