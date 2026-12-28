@@ -1208,6 +1208,26 @@ mod tests {
     }
 
     #[test]
+    fn the_title_controls_the_music() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), std::ptr::null_mut());
+        let msg = rt.memory.alloc_system(0x20, 4).unwrap();
+        let (controller, locked) = (msg + 0x10, msg + 0x14);
+        for (at, v) in [(0, 2), (4, controller), (8, locked)] {
+            rt.memory.write_be_u32(msg + at, v);
+        }
+        // The game asks with whatever its stack held there before.
+        rt.memory.write_be_u32(controller, 4);
+        rt.memory.write_be_u32(locked, 0xFFFF_FFFF);
+        // XMsgInProcessCall(XMP, XMPGetPlaybackController, msg)
+        ctx.r[3..7].copy_from_slice(&[0xFA, 0x7_001B, u64::from(msg), 0]);
+        rt.handle_import(&mut ctx, 1, 0x01F4);
+        assert_eq!(ctx.r[3], 0);
+        let answer = [controller, locked].map(|p| rt.memory.read_be_u32(p));
+        assert_eq!(answer, [0, 0], "neither another player's music nor a lock");
+    }
+
+    #[test]
     fn xam_procedures_looked_up_at_run_time_are_called_like_imports() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(

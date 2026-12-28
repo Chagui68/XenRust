@@ -455,6 +455,15 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     _ => {}
                 }
             }
+            // XMPGetPlaybackController { client, controller_ptr, locked_ptr }: the title controls
+            // the music (0, 0), nobody plays their own. A game mutes its music on other values.
+            if (ordinal, a0, a1) == (0x01F4, 0xFA, 0x0007_001B) && a2 != 0 {
+                for out in [a2 + 4, a2 + 8].map(|p| mem.read_be_u32(p)) {
+                    if out != 0 {
+                        mem.write_be_u32(out, 0);
+                    }
+                }
+            }
             0
         }
         // XMsgCompleteIORequest(overlapped, result, extended_error, length)
