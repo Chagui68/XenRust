@@ -70,6 +70,7 @@ cargo run --release -p xenrust-kinect --bin kinect-view -- --kinect
 ## Controls & Kinect
 
 - **Keyboard fallback** (when no Xbox controller is connected): `Enter` = `A`, `Esc` = `B`, `Space` = `Start`, `Backspace` = `Back`, `X` = `X`, `Y` = `Y`, `Arrow keys` = D-pad.
+- **Pause pose**: hold the left arm out and down, 45 degrees from the body, with the right arm hanging, for 3 seconds: a countdown shows, then `Start` is pressed.
 - **Kinect Guide & Kinect Tuner overlays**:
   - **Kinect Guide** (`XamShowNuiGuideUI` / `0x0356`, or press **`F1`** anytime in windowed mode): native Xbox-360-styled overlay with **3 tabs** — *1 Guide* (mirrored live camera + 20-joint skeleton + framing checklist), *2 Manual* (`-31°..+31°` tilt gauge and motor controls), and *3 Auto* (automatic player-framing tilt). Navigable with mouse, keyboard (`Arrows`, `Enter`, `1`–`3`, `PageUp`/`PageDown`/`Home`, `Esc`), or an Xbox controller (`D-Pad`, `LB`/`RB`, `A`, `B`, `X`).
   - **Kinect Tuner** (`XamShowNuiTroubleshooterUI` / `0x046B`, opened by pressing **`Y`** on Kinect Sports' title screen or from pause-menu Troubleshooter): automatic tilt configuration mode.

@@ -1414,7 +1414,22 @@ impl ApplicationHandler for WindowApp {
                         if self.needs_present
                             || self.last_presented_frame != Some(frame.frame_index)
                         {
-                            let _ = p.present_rgba(frame.width, frame.height, &frame.rgba);
+                            let countdown = self.rt.pause_countdown();
+                            let rgba = if countdown > 0 {
+                                self.overlay_rgba.clear();
+                                self.overlay_rgba.extend_from_slice(&frame.rgba);
+                                let (w, h) = (frame.width, frame.height);
+                                kinect_ui::render_pause_countdown(
+                                    &mut self.overlay_rgba,
+                                    w,
+                                    h,
+                                    countdown,
+                                );
+                                &self.overlay_rgba
+                            } else {
+                                &frame.rgba
+                            };
+                            let _ = p.present_rgba(frame.width, frame.height, rgba);
                             self.last_presented_frame = Some(frame.frame_index);
                             self.needs_present = false;
                         }

@@ -7,6 +7,7 @@ pub mod frame;
 pub mod fusion;
 pub mod joints;
 pub mod kinect360;
+pub mod pause;
 pub mod pose;
 pub mod tracker;
 pub mod usb;
