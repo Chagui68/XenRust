@@ -1832,6 +1832,8 @@ impl XenRuntime {
                         if now.saturating_duration_since(next_vblank) > Duration::from_millis(100) {
                             next_vblank = now + frame;
                         }
+                        // The callback shows the next picture, which the commands may wait for.
+                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 0, 2);
                         if rt.cp_thread_started.load(Ordering::Acquire) {
                             rt.cp_vblanks.fetch_add(1, Ordering::AcqRel);
                             rt.wake_cp();
@@ -1845,7 +1847,6 @@ impl XenRuntime {
                             rt.process_gpu_commands();
                             rt.queue_gfx_interrupts(irqs);
                         }
-                        rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 0, 2);
                     }
                 }
             });

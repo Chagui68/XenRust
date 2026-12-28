@@ -103,6 +103,13 @@ pub enum GpuCommand {
     },
 }
 
+/// The rest of an indirect buffer that stopped at an unmet `WAIT_REG_MEM`.
+struct PausedBuffer {
+    words: Vec<u32>,
+    pos: usize,
+    depth: u32,
+}
+
 /// Xenos PM4 Command Processor: ring buffer, register file, indirect buffers, and events.
 pub struct CommandProcessor {
     pub regs: Vec<u32>,
@@ -142,6 +149,8 @@ pub struct CommandProcessor {
     alu_consts_gen: u64,
     /// Reusable per-depth Type-3 PM4 packet payload buffers (eliminates millions of heap allocs).
     payload_scratch: [Vec<u32>; 5],
+    /// Where the commands wait inside indirect buffers, the innermost first.
+    paused: Vec<PausedBuffer>,
 }
 
 impl Default for CommandProcessor {
@@ -183,6 +192,7 @@ impl CommandProcessor {
             active_ps_hash: 0,
             alu_consts_gen: 1,
             payload_scratch: std::array::from_fn(|_| Vec::new()),
+            paused: Vec::new(),
         }
     }
 
@@ -298,6 +308,7 @@ impl CommandProcessor {
         self.ring_size_dwords = 1u32.checked_shl(size_log2 + 1).unwrap_or(0x4000);
         self.read_ptr = 0;
         self.write_ptr = 0;
+        self.paused.clear();
         self.regs[reg::CP_RB_BASE] = self.ring_base_phys;
     }
 
@@ -334,7 +345,8 @@ impl CommandProcessor {
     }
 
     /// Drains PM4 packets from `read_ptr` up to `write_ptr` and writes back `read_ptr`. Stops at
-    /// an unmet `WAIT_REG_MEM`, leaving `read_ptr` on it; call again to retry it.
+    /// an unmet `WAIT_REG_MEM`, leaving `read_ptr` on it, or after the indirect buffer it is in;
+    /// call again to retry it.
     pub fn drain_ring_buffer(&mut self, mem: &GuestMemory) {
         if self.ring_size_dwords == 0 {
             return;
@@ -343,7 +355,8 @@ impl CommandProcessor {
         let mask = self.ring_size_dwords - 1;
         let mut guard = 0usize;
         let mut prev_frames = self.frame_counter;
-        while self.read_ptr != self.write_ptr && guard < 1_000_000 {
+        let go_on = self.resume(mem);
+        while go_on && self.read_ptr != self.write_ptr && guard < 1_000_000 {
             guard += 1;
             let mut stream = RingStream {
                 base_va: mem.physical_to_virtual(self.ring_base_phys),
@@ -353,6 +366,9 @@ impl CommandProcessor {
                 mem,
             };
             if !self.execute_one_packet(&mut stream, mem, 0) {
+                if !self.paused.is_empty() {
+                    self.read_ptr = stream.pos; // `resume` has the rest of the buffer
+                }
                 break;
             }
             self.read_ptr = stream.pos;
@@ -371,6 +387,41 @@ impl CommandProcessor {
             let va = mem.physical_to_virtual(self.rptr_writeback_phys);
             mem.write_be_u32(va, self.read_ptr);
         }
+    }
+
+    /// Runs an indirect buffer from `pos` on; `false` means it waits and is kept in `paused`.
+    fn run_buffer(
+        &mut self,
+        words: Vec<u32>,
+        mut pos: usize,
+        mem: &GuestMemory,
+        depth: u32,
+    ) -> bool {
+        while pos < words.len() {
+            let mut stream = SliceStream { words: &words, pos };
+            let done = self.execute_one_packet(&mut stream, mem, depth);
+            // Goes on after a buffer inside it that waits, but polls its own wait again.
+            if done || !self.paused.is_empty() {
+                pos = stream.pos;
+            }
+            if !done {
+                self.paused.push(PausedBuffer { words, pos, depth });
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Goes on with the indirect buffers that waited; `false` means one still does.
+    fn resume(&mut self, mem: &GuestMemory) -> bool {
+        let mut waiting = std::mem::take(&mut self.paused).into_iter();
+        while let Some(b) = waiting.next() {
+            if !self.run_buffer(b.words, b.pos, mem, b.depth) {
+                self.paused.extend(waiting);
+                return false;
+            }
+        }
+        true
     }
 
     /// Executes an arbitrary linear PM4 dword buffer (e.g., from `PM4_INDIRECT_BUFFER` or tests).
@@ -565,9 +616,9 @@ impl CommandProcessor {
                     self.game_may_have_written();
                 }
                 if !compare(value & mask, reference, info) {
-                    // shortcut: a wait inside an indirect buffer is not resumable here, so it
-                    // runs past; resume IBs mid-way if a game turns out to wait inside one.
-                    return depth > 0;
+                    // shortcut: in an indirect buffer, a wait for a register runs past: those
+                    // are for hardware (cache flushes) that isn't here to change them.
+                    return depth > 0 && info & 0x10 == 0;
                 }
             }
             pm4_op::COND_WRITE if payload.len() >= 6 => {
@@ -763,10 +814,7 @@ impl CommandProcessor {
                 for i in 0..len_dwords {
                     ib.push(mem.read_be_u32(va.wrapping_add((i as u32) * 4)));
                 }
-                let mut sub = SliceStream { words: &ib, pos: 0 };
-                while sub.remaining() > 0 {
-                    self.execute_one_packet(&mut sub, mem, depth + 1);
-                }
+                return self.run_buffer(ib, 0, mem, depth + 1);
             }
             pm4_op::SET_BIN_MASK if payload.len() >= 2 => {
                 self.bin_mask = (u64::from(payload[0]) << 32) | u64::from(payload[1]);
@@ -1262,5 +1310,72 @@ mod tests {
         r.cp.drain_ring_buffer(&r.mem);
         assert_eq!(r.mem.read_be_u32(mark_va), 5);
         assert_eq!(r.cp.read_ptr, r.wptr);
+    }
+
+    #[test]
+    fn a_wait_in_an_indirect_buffer_goes_on_where_it_stopped() {
+        let mut r = Rig::new();
+        let (poll_va, poll) = r.dword();
+        let marks = [(); 4].map(|()| r.dword());
+        let mark = |n: usize| {
+            [
+                make_packet_type3(pm4_op::MEM_WRITE, 2),
+                marks[n].1 | K8IN32,
+                5,
+            ]
+        };
+        let wait = |reference| {
+            let op = make_packet_type3(pm4_op::WAIT_REG_MEM, 5);
+            [op, 0x13, poll | K8IN32, reference, !0, 0x100]
+        };
+        let buffer = |words: &[u32]| {
+            let (va, phys) = r.dword();
+            for (i, &w) in words.iter().enumerate() {
+                r.mem.write_be_u32(va + i as u32 * 4, w);
+            }
+            let op = make_packet_type3(pm4_op::INDIRECT_BUFFER, 2);
+            [op, phys, words.len() as u32]
+        };
+        // The ring calls a buffer that calls another, which waits twice.
+        let inner = buffer(&[&mark(0)[..], &wait(1), &mark(1), &wait(2)].concat());
+        let outer = buffer(&[&inner[..], &mark(2)].concat());
+        r.submit(&[&outer[..], &mark(3)].concat());
+        let done = |r: &Rig| marks.map(|(va, _)| r.mem.read_be_u32(va));
+        assert_eq!(done(&r), [5, 0, 0, 0], "ran past an unmet wait");
+        // What ran before the wait doesn't run again.
+        r.mem.write_be_u32(marks[0].0, 0);
+        r.cp.drain_ring_buffer(&r.mem);
+        assert_eq!(done(&r), [0; 4]);
+        r.mem.write_be_u32(poll_va, 1);
+        r.cp.drain_ring_buffer(&r.mem);
+        assert_eq!(done(&r), [0, 5, 0, 0], "the second wait");
+        r.mem.write_be_u32(poll_va, 2);
+        r.cp.drain_ring_buffer(&r.mem);
+        assert_eq!(done(&r), [0, 5, 5, 5]);
+        assert_eq!(r.cp.read_ptr, r.wptr);
+    }
+
+    #[test]
+    fn a_wait_for_a_register_in_an_indirect_buffer_does_not_hang() {
+        let mut r = Rig::new();
+        let (mark_va, mark) = r.dword();
+        let (va, phys) = r.dword();
+        let words = [
+            make_packet_type3(pm4_op::WAIT_REG_MEM, 5),
+            3,      // a register, equal
+            0x0A31, // COHER_STATUS_HOST, which nothing here changes
+            1,
+            !0,
+            0x100,
+            make_packet_type3(pm4_op::MEM_WRITE, 2),
+            mark | K8IN32,
+            5,
+        ];
+        for (i, &w) in words.iter().enumerate() {
+            r.mem.write_be_u32(va + i as u32 * 4, w);
+        }
+        let op = make_packet_type3(pm4_op::INDIRECT_BUFFER, 2);
+        r.submit(&[op, phys, 9]);
+        assert_eq!(r.mem.read_be_u32(mark_va), 5);
     }
 }
