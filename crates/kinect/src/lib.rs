@@ -308,7 +308,7 @@ pub fn hand_at_player(at: [f32; 6]) -> SkeletonFrame {
         let hand = &at[(1 - arm) * 3..];
         let (x, y, z) = (hand[0], hand[1], hand[2]);
         // The elbow hangs below the middle of the arm as far as 28 cm bones let it.
-        let (sx, sy) = (-0.2 * out, -0.5);
+        let (sx, sy) = (0.2 * out, -0.5);
         let reach = ((x - sx).powi(2) + (y - sy).powi(2) + z * z) / 4.0;
         let drop = (0.28f32.powi(2) - reach).max(0.0).sqrt();
         let elbow = ((sx - x) / 2.0 * out, (sy - y) / 2.0 + drop);
@@ -397,6 +397,34 @@ mod tests {
                 - hands.iter().map(|h| h[i]).fold(f32::MAX, f32::min)
         };
         assert!(span(0) > 0.3 && span(1) > 0.3, "circles: {hands:?}");
+    }
+
+    #[test]
+    fn the_fake_arms_have_their_elbows_halfway() {
+        use frame::joint::{ELBOW_L, ELBOW_R, SHOULDER_L, SHOULDER_R, WRIST_L, WRIST_R};
+        // Both arms straight down, and both out to the sides and down.
+        for at in [
+            HANGING.map(|v| v * 0.9),
+            [-0.59, -0.11, 0.0, 0.59, -0.11, 0.0],
+        ] {
+            let j = hand_at_player(at).skeletons[0].joints;
+            let bone = |a: usize, b: usize| {
+                (0..3)
+                    .map(|i| (j[a][i] - j[b][i]).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            };
+            for (shoulder, elbow, wrist) in [
+                (SHOULDER_L, ELBOW_L, WRIST_L),
+                (SHOULDER_R, ELBOW_R, WRIST_R),
+            ] {
+                let (upper, lower) = (bone(shoulder, elbow), bone(elbow, wrist));
+                assert!(
+                    (upper - 0.28).abs() < 0.05 && (lower - 0.28).abs() < 0.05,
+                    "{at:?}: {upper} {lower}"
+                );
+            }
+        }
     }
 
     #[test]
