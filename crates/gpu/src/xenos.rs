@@ -3042,8 +3042,8 @@ impl XenosRenderer {
         f: [u32; 6],
         dim: u32,
     ) -> (wgpu::TextureView, u64) {
-        let base = f[1] & 0xFFFF_F000;
         let t = TextureFetch::decode(f);
+        let base = t.base;
         let end = base + t.guest_extent().unwrap_or(0) as u32;
         let hits_resolve = self.resolved.values().chain(&self.under).any(|r| {
             let (lo, hi) = r.range();
@@ -3185,7 +3185,7 @@ impl XenosRenderer {
             && (f[3] >> 23) & 3 < 2
             && (f[4] >> 6) & 0xF > 0;
         let levels = if wants_mips {
-            (32 - t.width.max(t.height).leading_zeros()).min(((f[4] >> 6) & 0xF) + 1)
+            (32 - t.width.max(t.height).leading_zeros()).min(((f[4] >> 6) & 0xF) + 1 - t.level)
         } else {
             1
         };
