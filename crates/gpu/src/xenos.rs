@@ -1066,6 +1066,7 @@ impl XenosRenderer {
                     writes_second: false,
                     has_memexport: false,
                     memexport_wgsl: None,
+                    memexport_writes: 0,
                 }),
             ),
             programs: HashMap::new(),
@@ -2731,8 +2732,8 @@ impl XenosRenderer {
         let samplers = samplers.map(|s| (s.binding, self.sampler(regs, s).0));
         let samplers: Vec<_> = samplers.collect();
 
-        // Up to five writes for each of two exports a vertex.
-        let out = 16 + (indices.len() * 10) as u64 * MEMEXPORT_RECORD;
+        let writes = indices.len() as u64 * u64::from(vs_t.memexport_writes);
+        let out = 16 + writes.max(1) * MEMEXPORT_RECORD;
         let input = self.memexport_stage.len() + vdata.len() + indices.len() * 4;
         if (input + CONSTS_STRIDE + DRAW_SIZE) as u64 > MAX_MEMEXPORT_BYTES
             || self.memexports.last().map_or(0, |m| m.out.end) + out > MAX_MEMEXPORT_BYTES
@@ -5322,6 +5323,8 @@ fn apply_memexport_records(
     let mut max_hi = 0u32;
     let mut wrote_any = false;
     let mut buf = [0u8; 16];
+    // A page of physical memory and where it is: most writes go to the page of the one before.
+    let mut page = (u32::MAX, 0);
     for rec in bytes.as_chunks::<48>().0.iter().take(count) {
         let u = |i: usize| u32::from_le_bytes(rec[4 * i..4 * i + 4].try_into().unwrap());
         let f = |i: usize| f32::from_bits(u(i));
@@ -5353,10 +5356,15 @@ fn apply_memexport_records(
             continue;
         };
         let phys = base_phys.wrapping_add(byte_off);
-        let va = mem.physical_to_virtual(phys);
-        if !mem.is_committed(va) || !mem.is_committed(va.wrapping_add(elem_bytes as u32 - 1)) {
-            continue;
+        let last = phys.wrapping_add(elem_bytes as u32 - 1);
+        if page.0 != phys >> 12 || page.0 != last >> 12 {
+            let va = mem.physical_to_virtual(phys);
+            if !mem.is_committed(va) || !mem.is_committed(va.wrapping_add(elem_bytes as u32 - 1)) {
+                continue;
+            }
+            page = (phys >> 12, va & !0xFFF);
         }
+        let va = page.1 + (phys & 0xFFF);
 
         if red_blue_swap {
             data.swap(0, 2);
@@ -5366,8 +5374,13 @@ fn apply_memexport_records(
         }
 
         let elem = &mut buf[..elem_bytes];
-        mem.read_bytes_into(va, elem);
-        swap_endian_128(elem, endian);
+        // Two halves or floats the shader gives both of leave nothing of what was there.
+        if !(matches!(format, 25 | 31 | 37) && write_mask & 3 == 3
+            || format == 38 && write_mask == 15)
+        {
+            mem.read_bytes_into(va, elem);
+            swap_endian_128(elem, endian);
+        }
 
         match format {
             2 => {
