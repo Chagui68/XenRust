@@ -292,6 +292,52 @@ mod tests {
         assert_eq!(rt.memory.read_be_u32(ov), 0, "XAM_OVERLAPPED.result");
     }
 
+    /// Your Shape: Fitness Evolved uses the number as an index, and crashed on what was there.
+    #[test]
+    fn a_message_box_is_answered_with_the_button_that_has_the_focus() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let at = rt.memory.alloc_system(0x100, 16).unwrap();
+        let (text, buttons, out, ov, stack) = (at, at + 0x10, at + 0x20, at + 0x30, at + 0x60);
+        for (i, c) in "Hej\0".encode_utf16().enumerate() {
+            let _ = rt.memory.write_bytes(text + 2 * i as u32, &c.to_be_bytes());
+        }
+        for i in 0..2 {
+            rt.memory.write_be_u32(buttons + 4 * i, text);
+        }
+        for i in 0..7 {
+            rt.memory.write_be_u32(ov + 4 * i, 0);
+        }
+        let mut show = |overlapped, focus: u32| {
+            rt.memory.write_be_u32(out, 0xCF49_8200);
+            rt.memory.write_be_u32(stack + 0x54, overlapped);
+            ctx.r[1] = u64::from(stack);
+            let args = [0, text, text, 2, buttons, focus, 0, out].map(u64::from);
+            ctx.r[3..11].copy_from_slice(&args);
+            rt.handle_import(&mut ctx, 1, 0x02CA);
+            assert_eq!(rt.memory.read_be_u32(out), focus);
+            ctx.r[3]
+        };
+        assert_eq!(show(ov, 1), 997, "ERROR_IO_PENDING");
+        assert_eq!(rt.memory.read_be_u32(ov), 0, "completed");
+        assert_eq!(show(0, 0), 0);
+
+        // XamShowNuiMessageBoxUI: a tracking id first, so more of it is on the stack.
+        rt.memory.write_be_u32(out, 0xCF49_8200);
+        rt.memory.write_be_u32(ov, 0xBAD);
+        rt.memory.write_be_u32(stack + 0x54, out);
+        rt.memory.write_be_u32(stack + 0x5C, ov);
+        // The focus is on a third button, which isn't there: the last is pressed.
+        let args = [7, 0, text, text, 2, buttons, 2, 0].map(u64::from);
+        ctx.r[3..11].copy_from_slice(&args);
+        rt.handle_import(&mut ctx, 1, 0x0477);
+        assert_eq!(ctx.r[3], 997);
+        assert_eq!([out, ov].map(|a| rt.memory.read_be_u32(a)), [1, 0]);
+    }
+
     #[test]
     fn the_games_kinect_tuner_asks_the_camera_thread_to_tilt_once() {
         let rt = XenRuntime::new().expect("create runtime");

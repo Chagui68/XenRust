@@ -71,6 +71,16 @@ fn complete_overlapped(rt: &XenRuntime, ctx: &CpuContext, ov: u32, result: u32) 
     complete_overlapped_ex(rt, ctx, ov, result, result, 0)
 }
 
+/// The UTF-16 text at `ptr`, up to 1024 characters of it.
+fn wide_string(mem: &xenrust_cpu::GuestMemory, ptr: u32) -> String {
+    let chars: Vec<u16> = (0..1024)
+        .filter(|_| ptr != 0)
+        .map(|i| mem.read_be_u16(ptr + 2 * i))
+        .take_while(|&c| c != 0)
+        .collect();
+    String::from_utf16_lossy(&chars)
+}
+
 /// `complete_overlapped` with the extended error and length a title reports itself.
 fn complete_overlapped_ex(
     rt: &XenRuntime,
@@ -310,8 +320,8 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0472 | 0x0477
-        | 0x0478 | 0x0479 => 0,
+        0x0849 | 0x084A | 0x0863 | 0x0865 | 0x086D | 0x0880 | 0x0883 | 0x0895 | 0x0472 | 0x0478
+        | 0x0479 => 0,
         // XamShowNuiGamerCardUIForXUID / XamShowNuiMarketplaceUI / XamShowNuiControllerRequiredUI
         // and XamShowGoldUpgradeUI: system screens XenRust does not draw.
         0x0474 | 0x0476 | 0x047B | 0x06A5 => 0,
@@ -714,6 +724,37 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 complete_overlapped(rt, ctx, ov, 0)
             }
         }
+        0x02CA | 0x0477 => {
+            // XamShowMessageBoxUI(user, title, text, button_count, buttons, focus, flags,
+            // result_ptr, overlapped): no UI, the button that has the focus is pressed.
+            // XamShowNuiMessageBoxUI takes a tracking id before them.
+            let first = if ordinal == 0x0477 { 4 } else { 3 };
+            let stack = |at| mem.read_be_u32(ctx.r[1] as u32 + at);
+            let [_, title, body, count, buttons, pressed] =
+                std::array::from_fn(|i| ctx.r[first + i] as u32);
+            let (out, overlapped) = match ordinal {
+                0x0477 => (stack(0x54), stack(0x5C)),
+                _ => (ctx.r[10] as u32, stack(0x54)),
+            };
+            let pressed = pressed.min(count.saturating_sub(1));
+            let text = |ptr| wide_string(mem, ptr);
+            let names: Vec<_> = (0..count.min(4))
+                .map(|i| text(mem.read_be_u32(buttons + 4 * i)))
+                .collect();
+            println!(
+                "[xam] message box {:?}: {:?} {names:?}, answered with button {pressed}",
+                text(title),
+                text(body)
+            );
+            if out != 0 {
+                mem.write_be_u32(out, pressed);
+            }
+            system_ui_opened_and_closed(rt);
+            match overlapped {
+                0 => 0,
+                ov => complete_overlapped(rt, ctx, ov, 0),
+            }
+        }
         0x02BC | 0x047A => {
             // XamShowSigninUI(panes, flags) / XamShowNuiSigninUI(tracking_id, user, flags): player
             // 0 is always signed in, so there is nothing to choose.
@@ -821,8 +862,8 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
         }
         0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x021A | 0x0222 | 0x025F | 0x0269 | 0x0270 | 0x0271
-        | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA | 0x02CE
-        | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CE | 0x02D5
+        | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
