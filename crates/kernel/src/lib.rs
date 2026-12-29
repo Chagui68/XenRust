@@ -441,6 +441,104 @@ mod tests {
     }
 
     #[test]
+    fn a_call_queued_by_another_thread_ends_an_alertable_wait_at_once() {
+        // Kinect Party's sound loader sleeps without end until the file thread calls it.
+        extern "C" fn routine(ctx: *mut CpuContext) {
+            // SAFETY: called by the runtime with its live context.
+            let ctx = unsafe { &mut *ctx };
+            // SAFETY: the context's runtime outlives the call.
+            let rt = unsafe { &*(ctx.runtime as *const XenRuntime) };
+            let at = ctx.r[3] as u32;
+            rt.memory.write_be_u32(at, rt.memory.read_be_u32(at) + 1);
+            rt.memory.write_be_u32(at + 4, ctx.r[4] as u32);
+            rt.memory.write_be_u32(at + 8, ctx.r[5] as u32);
+            ctx.r[3] = 0;
+        }
+        let rt = Arc::new(XenRuntime::new().expect("create runtime"));
+        rt.register_function(0x8200_0100, routine);
+        /// A guest thread's context, for the host thread that plays it.
+        struct Guest(CpuContext);
+        // SAFETY: only one host thread has it at a time.
+        unsafe impl Send for Guest {}
+        let context = |id: u32| {
+            let thread =
+                setup_guest_thread(&rt.memory, id, 0x2_0000, None, 0, 0x8200_0000, 0, false)
+                    .expect("setup thread");
+            let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+            init_thread_context(&mut ctx, &thread);
+            ctx
+        };
+        let (mut loader, mut files) = (context(1), Guest(context(2)));
+        let call = |ctx: &mut CpuContext, ord: u16, args: &[u32]| {
+            for (r, a) in ctx.r[3..].iter_mut().zip(args) {
+                *r = u64::from(*a);
+            }
+            rt.handle_import(ctx, 0, ord);
+            ctx.r[3] as u32
+        };
+        let buf = rt.memory.alloc_system(0x40, 16).unwrap();
+        let [seen, endless, short, long] = [0, 0x10, 0x18, 0x28].map(|o| buf + o);
+        rt.memory.write_be_u64(endless, i64::MIN as u64);
+        rt.memory.write_be_u64(short, (-20_000i64) as u64);
+        rt.memory.write_be_u64(long, (-100_000_000i64) as u64);
+        let ran = || [0, 4, 8].map(|o| rt.memory.read_be_u32(seen + o));
+        // NtDuplicateObject(NtCurrentThread(), out, options): how the loader says who it is.
+        assert_eq!(call(&mut loader, 0x00DA, &[0xFFFF_FFFE, buf + 0x20, 0]), 0);
+        let handle = rt.memory.read_be_u32(buf + 0x20);
+        // NtCreateEvent(out, attr, synchronization, unsignaled)
+        assert_eq!(call(&mut loader, 0x00D1, &[buf + 0x20, 0, 1, 0]), 0);
+        let event = rt.memory.read_be_u32(buf + 0x20);
+        // KeDelayExecutionThread(mode, alertable, interval) and
+        // NtWaitForSingleObjectEx(event, mode, alertable, timeout)
+        let sleep = |alertable, time| (0x005A, [1, alertable, time, 0]);
+        let wait = |alertable, time| (0x00FD, [event, 1, alertable, time]);
+
+        // Without the call, the wait and the last sleep would only end after ten seconds.
+        for n in 1..=3 {
+            let files = &mut files;
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let files = files;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let queue = [handle, 0x8200_0100, seen, 7, n];
+                    assert_eq!(call(&mut files.0, 0x00E3, &queue), 0);
+                });
+                let (ord, args) = if n == 1 {
+                    sleep(1, endless)
+                } else {
+                    wait(1, long)
+                };
+                if n < 3 {
+                    // An endless sleep gives up now and then, so the game sleeps again.
+                    while call(&mut loader, ord, &args) == status::SUCCESS && n == 1 {}
+                } else {
+                    let me = xboxkrnl::current_kthread(&rt.memory, &loader);
+                    let time = Some(std::time::Duration::from_secs(10));
+                    let ended =
+                        (rt.dispatcher).wait_or_call(&rt.memory, &[], false, me, time, true);
+                    assert_eq!(ended, status::USER_APC);
+                    assert!(rt.run_user_apcs(&mut loader));
+                }
+            });
+            assert_eq!(ran(), [n, 7, n]);
+        }
+
+        // One that is queued already waits for the next alertable wait of that thread.
+        let queue = [handle, 0x8200_0100, seen, 7, 4];
+        assert_eq!(call(&mut files.0, 0x00E3, &queue), 0);
+        for (ord, args) in [sleep(0, short), sleep(1, short)] {
+            call(&mut files.0, ord, &args);
+        }
+        assert_eq!(call(&mut loader, 0x005A, &[1, 0, short]), 0);
+        assert_eq!(ran()[0], 3);
+        assert_eq!(call(&mut loader, 0x005A, &[1, 1, short]), status::USER_APC);
+        assert_eq!(ran(), [4, 7, 4]);
+        assert_eq!(call(&mut loader, 0x005A, &[1, 1, short]), 0, "once only");
+        let nobody = [event, 0x8200_0100, seen, 0, 0];
+        assert_eq!(call(&mut files.0, 0x00E3, &nobody), status::INVALID_HANDLE);
+    }
+
+    #[test]
     fn a_read_s_completion_routine_runs_in_the_next_alertable_wait() {
         // Kinect Party reads a table of contents this way and waits for the routine's event.
         extern "C" fn routine(ctx: *mut CpuContext) {
