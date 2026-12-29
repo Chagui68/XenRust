@@ -62,8 +62,8 @@ const RT_HEIGHT: u32 = 2048;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// Byte size of one draw's ALU constant uniform block (512 vec4s, 256-byte aligned).
 const CONSTS_STRIDE: usize = 2048 * 4;
-/// Byte size of one draw's `Draw` uniform struct (200 u32s = 800 B) and its 256-byte aligned stride.
-const DRAW_SIZE: usize = 200 * 4;
+/// Byte size of one draw's `Draw` uniform struct (204 u32s = 816 B) and its 256-byte aligned stride.
+const DRAW_SIZE: usize = 204 * 4;
 const DRAW_STRIDE: usize = 1024;
 /// Maximum draws buffered in the uniform arenas before an automatic flush.
 const MAX_BATCH_DRAWS: usize = 512;
@@ -260,6 +260,15 @@ fn channels_with(sign: u32, regs: &[u32]) -> [u32; 4] {
 fn texture_scales(regs: &[u32]) -> [u32; 32] {
     std::array::from_fn(|k| {
         let exp = (regs[FETCH_CONSTS + 6 * k + 3] << 13) as i32 >> 26;
+        ((127 + exp) << 23) as u32
+    })
+}
+
+/// Two to the power of each render target's `color_exp_bias`, as f32 bits: what a draw gives is
+/// multiplied by it, to use all of a format that holds up to 32.
+fn target_scales(regs: &[u32]) -> [u32; 4] {
+    RB_COLOR_INFO.map(|r| {
+        let exp = (regs[r] << 6) as i32 >> 26;
         ((127 + exp) << 23) as u32
     })
 }
@@ -1997,6 +2006,7 @@ impl XenosRenderer {
         d[160..164].copy_from_slice(&channels_with(SIGN_GAMMA, regs));
         d[164..168].copy_from_slice(&channels_with(SIGN_BIASED, regs));
         d[168..200].copy_from_slice(&texture_scales(regs));
+        d[200..204].copy_from_slice(&target_scales(regs));
         let vdata_draw_start = self.vdata_stage.len();
         for p in &mut plans {
             let key = (p.phys, p.endian, p.start_word, p.word_count);
@@ -8838,6 +8848,50 @@ mod tests {
             assert!(
                 got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
                 "signs {signs:X}, exponent {exp}, format {format}, blend {blend:X}: {got:?}, not {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_render_target_multiplies_its_colours_as_asked() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        for i in 0..3 {
+            mem.write_be_u32(vb + (i * 8 + 4) * 4, 0.25f32.to_bits());
+        }
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        // The target's format and exponent, the exponent it is copied with, and red in the copy.
+        // Your Shape: Fitness Evolved 2012 has the fourth for its shadows: k_16_16_16_16 holds
+        // up to 32.
+        for (format, exp, copy_exp, want) in [
+            (0, 0, 0, 0.25f32),
+            (0, 1, 0, 0.5),
+            (0, -1i32, 0, 0.125),
+            (5, 5, -5i32, 0.25),
+            (4, 5, -5, 0.25),
+        ] {
+            r[RB_COLOR_INFO[0]] = format << 16 | (exp as u32 & 0x3F) << 20;
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let dest = mem.alloc_physical(0x4000, 0x1000).expect("dest");
+            let dest = GuestMemory::virtual_to_physical(dest);
+            // A k_16_16_16_16 or a k_8_8_8_8 copy.
+            let to = if format == 0 { 6 << 7 } else { 26 << 7 | 1 };
+            let info = to | (copy_exp as u32 & 0x3F) << 16;
+            let whole = [0.0, 0.0, 32.0, 32.0];
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, info));
+            let mut fetch = fetch_8888(dest, 32, 32, 64, to & 3, IDENTITY);
+            fetch[1] = fetch[1] & !0x3F | to >> 7;
+            let texels = gpu.texels(&mem, fetch).expect("sampled");
+            let host = gpu.textures[&fetch].target.tex.format();
+            let red = decode_texels(&texels, host)[4 * 32 + 4][0];
+            assert!(
+                (red - want).abs() < 1.0 / 255.0,
+                "format {format}, exponents {exp} and {copy_exp}: {red}, not {want}"
             );
         }
     }
