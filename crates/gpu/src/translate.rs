@@ -1251,7 +1251,12 @@ fn host_position(raw: vec4<f32>) -> vec4<f32> {
   if (fl & 4u) == 0u { p.w = 1.0 / p.w; }
   if (fl & 1u) != 0u { p = vec4<f32>(p.xy * p.w, p.zw); }
   if (fl & 2u) != 0u { p.z = p.z * p.w; }
-  return vec4<f32>(p.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * p.w, p.w);
+  p = vec4<f32>(p.xyz * draw.ndc_scale.xyz + draw.ndc_offset.xyz * p.w, p.w);
+  // The depth offset comes after clipping: it moves nothing out of the picture.
+  let moved = p.z + draw.ndc_offset.w * p.w;
+  let inside = p.z >= 0.0 && p.z <= p.w;
+  p.z = select(moved, clamp(moved, 0.0, max(p.w, 0.0)), inside);
+  return p;
 }
 
 @vertex

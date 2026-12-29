@@ -112,7 +112,7 @@ pub enum Record {
 }
 
 /// "XRPL" and the layout's version: a file of another version is started over.
-const HEADER: [u32; 2] = [0x5852_504C, 2];
+const HEADER: [u32; 2] = [0x5852_504C, 3];
 const SHADER: u32 = 1;
 const PIPELINE: u32 = 2;
 /// The colour formats by their number in the file: all that `host_format` gives, new ones last.
@@ -153,6 +153,7 @@ impl Record {
                     k.blend,
                     k.mask,
                     k.faces,
+                    k.slope,
                 ]);
                 if let Some((format, blend, mask)) = k.second {
                     b.extend([number(format)?, blend, mask]);
@@ -187,6 +188,7 @@ impl Record {
                     blend,
                     mask,
                     faces,
+                    slope,
                     ref second @ ..,
                 ],
             ) => Some(Record::Pipeline(PipelineKey {
@@ -198,6 +200,7 @@ impl Record {
                 blend,
                 mask,
                 faces,
+                slope,
                 second: match *second {
                     [] => None,
                     [format, blend, mask] => Some((*COLORS.get(format as usize)?, blend, mask)),
@@ -279,6 +282,7 @@ mod tests {
             blend: 0x1_0001,
             mask: 0xF,
             faces: 6,
+            slope: 3f32.to_bits(),
             second: None,
         }
     }
