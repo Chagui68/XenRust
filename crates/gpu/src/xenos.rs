@@ -3951,7 +3951,7 @@ impl XenosRenderer {
         let formats: &[u32] = match &color {
             _ if (cc >> 20) & 3 > 1 || self.readback_resolves => &[],
             Some(_) if self.is_one_off(regs, rect) => &[],
-            None if src == 4 && sx * sy == 1 => &[6, 22, 23],
+            None if src == 4 => &[6, 22, 23],
             None => &[],
             Some(target) => match (
                 target.tex.format() == wgpu::TextureFormat::Rgba8Unorm,
@@ -3998,7 +3998,8 @@ impl XenosRenderer {
             (None, Some(place)) => {
                 let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
                 let reuse = self.resolved_target(regs, rect, wgpu::TextureFormat::Rg32Uint, place);
-                let copy = self.extract_depth(&depth, rect, reuse);
+                let samples = [sx, sy, (cc >> 4) & 7];
+                let copy = self.extract_depth(&depth, rect, samples, reuse);
                 self.keep_resolve(mem, regs, copy, rect, depth_info, place);
             }
             (None, None) if src == 4 && (cc >> 20) & 3 <= 1 => {
@@ -4458,15 +4459,22 @@ struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat)
 
     /// Reads `(depth_f32, stencil_u8)` of a depth surface back.
     fn read_back_depth(&mut self, depth: &Target, r: [u32; 4]) -> Vec<(f32, u8)> {
-        let extract = self.extract_depth(depth, r, None);
+        let extract = self.extract_depth(depth, r, [1, 1, 0], None);
         let (bytes, _) = self.read_back_raw(&extract, [0, 0, r[2] - r[0], r[3] - r[1]]);
         depth_samples(&bytes)
     }
 
     /// Extracts `(depth_f32, stencil_u8)` from `Depth24PlusStencil8` into an `Rg32Uint` texture
     /// (WebGPU forbids direct `DepthOnly` buffer copies from `Depth24PlusStencil8`), `into` when
-    /// given.
-    fn extract_depth(&mut self, depth: &Target, r: [u32; 4], into: Option<Target>) -> Target {
+    /// given. `samples`: how many each pixel has across and down, and which one to take, as
+    /// [`downsample_depth`] does.
+    fn extract_depth(
+        &mut self,
+        depth: &Target,
+        r: [u32; 4],
+        samples: [u32; 3],
+        into: Option<Target>,
+    ) -> Target {
         self.encode_pending_draws();
         let (w, h) = (r[2] - r[0], r[3] - r[1]);
         let device = &self.device;
@@ -4516,20 +4524,13 @@ struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat)
         });
         let rect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("xenos depth rect"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let origin_bytes: [u8; 16] = [
-            (r[0] as i32).to_le_bytes(),
-            (r[1] as i32).to_le_bytes(),
-            [0; 4],
-            [0; 4],
-        ]
-        .concat()
-        .try_into()
-        .unwrap();
-        self.queue.write_buffer(&rect_buf, 0, &origin_bytes);
+        let [sx, sy, select] = samples;
+        let words = [r[0], r[1], sx, sy, select, 0, 0, 0].map(u32::to_le_bytes);
+        self.queue.write_buffer(&rect_buf, 0, words.as_flattened());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xenos depth extract"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -5892,7 +5893,7 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
     h
 }
 
-const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<i32>, _pad: vec2<i32> }
+const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<u32>, samples: vec2<u32>, sel: vec4<u32> }
 @group(0) @binding(0) var d_tex: texture_depth_2d;
 @group(0) @binding(1) var s_tex: texture_2d<u32>;
 @group(0) @binding(2) var<uniform> rect: DepthRect;
@@ -5901,10 +5902,22 @@ const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<i32>, _pad: v
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec2<u32> {
-  let coord = vec2<i32>(pos.xy) + rect.origin;
-  let d = textureLoad(d_tex, coord, 0);
-  let s = textureLoad(s_tex, coord, 0).x;
-  return vec2<u32>(bitcast<u32>(d), s & 0xFFu);
+  let n = rect.samples;
+  let first = (vec2<u32>(pos.xy) + rect.origin) * n;
+  let sel = rect.sel.x;
+  if sel < 4u {
+    let coord = first + vec2<u32>(sel % n.x, min(sel / n.x, n.y - 1u));
+    let d = textureLoad(d_tex, coord, 0);
+    return vec2<u32>(bitcast<u32>(d), textureLoad(s_tex, coord, 0).x & 0xFFu);
+  }
+  var d = 0.0;
+  for (var y = 0u; y < n.y; y++) {
+    for (var x = 0u; x < n.x; x++) {
+      d += textureLoad(d_tex, first + vec2<u32>(x, y), 0);
+    }
+  }
+  d /= f32(n.x * n.y);
+  return vec2<u32>(bitcast<u32>(d), textureLoad(s_tex, first, 0).x & 0xFFu);
 }
 ";
 
@@ -9464,6 +9477,49 @@ mod tests {
                 want,
                 "cube face {face}"
             );
+        }
+    }
+
+    /// Your Shape: Fitness Evolved 2012 draws a depth surface with four samples a pixel.
+    #[test]
+    fn a_depth_resolve_with_several_samples_a_pixel_stays_on_the_gpu() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        for (i, z) in [0.2f32, 0.5, 0.9].iter().enumerate() {
+            mem.write_be_u32(vb + (i as u32 * 8 + 2) * 4, z.to_bits());
+        }
+        r[RB_DEPTH_INFO] = 0x400;
+        r[RB_DEPTHCONTROL] = 2 | 4 | 7 << 4; // tested, always passes, written
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        for msaa in [1, 2] {
+            r[RB_SURFACE_INFO] = 64 | msaa << 16;
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let mut seen = Vec::new();
+            // Each sample, then the average.
+            for select in 0..5 {
+                let whole = [0.0, 0.0, 32.0, 32.0];
+                let mut both = [true, false].map(|readback| {
+                    let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+                    let at = GuestMemory::virtual_to_physical(dest);
+                    gpu.readback_resolves = readback;
+                    let (source, target) = (4 | select << 4, (at, 22 << 7 | 2));
+                    resolve_rect_from(&mut gpu, &mem, &r, (&vs, &ps), source, whole, target);
+                    assert_eq!(gpu.resolved.contains_key(&at), !readback, "kept on the GPU");
+                    gpu.sync_resolves(&mem);
+                    let inside = dest + texture::tiled_2d(4, 4, 64, 2);
+                    (mem.read_bytes(dest, 0x4000), mem.read_be_u32(inside) >> 8)
+                });
+                assert!(both[0] == both[1], "{msaa} {select}: not what memory gets");
+                seen.push(std::mem::take(&mut both[1]).1);
+            }
+            assert!(seen.iter().all(|d| *d > 0), "the triangle is there");
+            assert_ne!(seen[0], seen[1], "the samples differ");
+            assert_ne!(seen[0], seen[4], "the average is none of them");
         }
     }
 
