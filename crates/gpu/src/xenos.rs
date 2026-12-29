@@ -36,6 +36,7 @@ const RB_DEPTHCONTROL: usize = 0x2200;
 const RB_BLENDCONTROL0: usize = 0x2201;
 const RB_BLENDCONTROL1: usize = 0x2209;
 const RB_COLORCONTROL: usize = 0x2202;
+const PA_CL_CLIP_CNTL: usize = 0x2204;
 const PA_SU_SC_MODE_CNTL: usize = 0x2205;
 const PA_CL_VTE_CNTL: usize = 0x2206;
 const RB_MODECONTROL: usize = 0x2208;
@@ -720,7 +721,8 @@ pub struct PipelineKey {
     pub stencil_mask: u16,
     pub blend: u32,
     pub mask: u32,
-    /// `PA_SU_SC_MODE_CNTL` bits 0-2: cull front, cull back, clockwise front face.
+    /// `PA_SU_SC_MODE_CNTL` bits 0-2: cull front, cull back, clockwise front face. Bit 3 is
+    /// `PA_CL_CLIP_CNTL`'s bit 16: no clipping.
     pub faces: u32,
     /// The second render target's format, blend and write mask, for a draw that writes it.
     pub second: Option<(wgpu::TextureFormat, u32, u32)>,
@@ -1785,7 +1787,8 @@ impl XenosRenderer {
         } else {
             0
         };
-        let faces_norm = if faces & 3 == 0 { 0 } else { faces & 7 };
+        let faces_norm =
+            if faces & 3 == 0 { 0 } else { faces & 7 } | (regs[PA_CL_CLIP_CNTL] >> 16 & 1) << 3;
         let normal = |mask: u32, blend: u32| {
             if mask == 0 || blend_state(blend).is_none() {
                 1 | (1 << 16)
@@ -2235,7 +2238,7 @@ impl XenosRenderer {
                 regs[RB_DEPTHCONTROL],
                 regs[RB_COLORCONTROL],
                 regs[PA_CL_VTE_CNTL],
-                regs[0x2204],
+                regs[PA_CL_CLIP_CNTL],
                 pos(0),
                 pos(1),
                 pos(2),
@@ -4856,6 +4859,8 @@ fn make_pipeline(
                 2 => Some(wgpu::Face::Back),
                 _ => None,
             },
+            unclipped_depth: key.faces & 8 != 0
+                && (device.features()).contains(wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -8480,6 +8485,43 @@ mod tests {
             [0, 255, 0, 255],
             "the wall"
         );
+    }
+
+    #[test]
+    fn a_draw_with_clipping_off_keeps_what_is_outside_the_depth_range() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        if !(gpu.device.features()).contains(wgpu::Features::DEPTH_CLIP_CONTROL) {
+            return;
+        }
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        // The first is how far Your Shape: Fitness Evolved 2012 has the rectangle it clears with.
+        for z in [-3.7252907e-9f32, -2.0, 0.0, 0.5, 1.0, 2.0] {
+            for clipping_off in [false, true] {
+                r[PA_CL_CLIP_CNTL] = u32::from(clipping_off) << 16;
+                // Black over all of it first, then the triangle in red.
+                for (red, depth) in [(0.0f32, 0.0f32), (1.0, z)] {
+                    for i in 0..3 {
+                        mem.write_be_u32(vb + (i * 8 + 2) * 4, depth.to_bits());
+                        mem.write_be_u32(vb + (i * 8 + 4) * 4, red.to_bits());
+                    }
+                    gpu.draw(&r, &mem, &call, &vs, &ps);
+                }
+                let dest = mem.alloc_physical(0x2000, 0x1000).expect("dest");
+                let dest = GuestMemory::virtual_to_physical(dest);
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+                gpu.sync_resolves(&mem);
+                let drawn = texel_at(&mem, dest, 4, 4)[0] == 255;
+                let inside = (0.0..=1.0).contains(&z);
+                assert_eq!(drawn, inside || clipping_off, "{z}, off: {clipping_off}");
+            }
+        }
     }
 
     #[test]
