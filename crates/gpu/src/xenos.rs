@@ -3957,9 +3957,9 @@ impl XenosRenderer {
                 target.tex.format() == wgpu::TextureFormat::Rgba8Unorm,
                 (self.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE),
             ) {
-                (true, true) => &[2, 3, 6, 7, 24, 26, 36],
+                (true, true) => &[2, 3, 6, 7, 24, 26, 30, 36],
                 (true, false) => &[2, 3, 6],
-                (false, true) => &[7, 24, 26, 36],
+                (false, true) => &[2, 7, 24, 26, 30, 36],
                 (false, false) => &[],
             },
         };
@@ -4297,7 +4297,7 @@ impl XenosRenderer {
         let copy = self
             .resolved_target(regs, rect, format, place)
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
-        if samples != (1, 1) || wide.is_some() {
+        if samples != (1, 1) || target.tex.format() != format || wide.is_some() {
             let exp_bias = ((info >> 16) as i32) << 26 >> 26;
             let to = wide.map(|_| {
                 let swap = info & 1 << 24 != 0;
@@ -4346,6 +4346,13 @@ impl XenosRenderer {
                     // channel, which a fetch gives in all four.
                     if format == 36 {
                         return format!("c = {c}.rrrr;");
+                    }
+                    // The bits a half float has room for, rounded as `f32_to_half` does.
+                    if format == 30 {
+                        return format!(
+                            "c = {c}.rrrr;
+    c = bitcast<vec4<f32>>(bitcast<vec4<u32>>(c) & vec4<u32>(0xFFFFE000u));"
+                        );
                     }
                     let c = format!("clamp({c}, vec4<f32>(), vec4<f32>(1.0))");
                     let max = if format == 7 {
@@ -5499,7 +5506,7 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
 fn wide_format(format: u32) -> Option<wgpu::TextureFormat> {
     match format {
         7 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
-        24 | 26 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
+        24 | 26 | 30 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
         _ => None,
     }
 }
@@ -6861,9 +6868,21 @@ mod tests {
 
     #[test]
     fn a_resolve_to_one_byte_texels_stays_on_the_gpu() {
-        let Some((mut gpu, mem, vb, r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
+        // Your Shape: Fitness Evolved makes the player's outline in k_32_FLOAT.
+        for color in [0, 14] {
+            one_byte_texels_stay_on_the_gpu(color);
+        }
+    }
+
+    fn one_byte_texels_stay_on_the_gpu(color: u32) {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
             return;
         };
+        let features = wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::FLOAT32_BLENDABLE;
+        if color != 0 && !gpu.device.features().contains(features) {
+            return;
+        }
+        r[RB_COLOR_INFO[0]] |= color << 16;
         for i in 0..3 {
             for (c, v) in [0.25f32, 0.5, 0.75].iter().enumerate() {
                 mem.write_be_u32(vb + (i * 8 + 4 + c as u32) * 4, v.to_bits());
@@ -7613,7 +7632,13 @@ mod tests {
             index: IndexSource::Auto,
         };
         gpu.draw(&r, &mem, &call, &vs, &ps);
-        for (format, digits) in [(7, 1023.0), (24, 65535.0), (26, 65535.0), (36, f32::MAX)] {
+        for (format, digits) in [
+            (7, 1023.0),
+            (24, 65535.0),
+            (26, 65535.0),
+            (30, 1024.0),
+            (36, f32::MAX),
+        ] {
             // As it is, red and blue swapped, halved, whole numbers, and with a zero for y and a one
             // for w.
             let constants = swz(0, 4, 2, 5);
@@ -7671,7 +7696,7 @@ mod tests {
                     }
                 }
                 for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
-                    // From memory, formats 7, 26 and 36 are sampled with 8 bits.
+                    // From memory, formats 7, 26, 30 and 36 are sampled with 8 bits.
                     assert!(
                         (0..4).all(|k| (a[k] - b[k]).abs() <= scale / 255.0),
                         "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
