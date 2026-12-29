@@ -3957,9 +3957,9 @@ impl XenosRenderer {
                 target.tex.format() == wgpu::TextureFormat::Rgba8Unorm,
                 (self.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE),
             ) {
-                (true, true) => &[2, 3, 6, 7, 24, 26, 30, 36],
-                (true, false) => &[2, 3, 6],
-                (false, true) => &[2, 7, 24, 26, 30, 36],
+                (true, true) => &[2, 3, 6, 7, 15, 24, 25, 26, 30, 36],
+                (true, false) => &[2, 3, 6, 15],
+                (false, true) => &[2, 7, 24, 25, 26, 30, 36],
                 (false, false) => &[],
             },
         };
@@ -4297,12 +4297,15 @@ impl XenosRenderer {
         let copy = self
             .resolved_target(regs, rect, format, place)
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
-        if samples != (1, 1) || target.tex.format() != format || wide.is_some() {
+        let to = if wide.is_some() {
             let exp_bias = ((info >> 16) as i32) << 26 >> 26;
-            let to = wide.map(|_| {
-                let swap = info & 1 << 24 != 0;
-                (guest, exp_bias, swap, whole_numbers(info))
-            });
+            let swap = info & 1 << 24 != 0;
+            Some((guest, exp_bias, swap, whole_numbers(info)))
+        } else {
+            // Red and blue are swapped when it is sampled, as for the other narrow formats.
+            (guest == 15).then_some((guest, 0, false, false))
+        };
+        if samples != (1, 1) || target.tex.format() != format || to.is_some() {
             self.convert(
                 target,
                 &copy,
@@ -4355,12 +4358,17 @@ impl XenosRenderer {
                         );
                     }
                     let c = format!("clamp({c}, vec4<f32>(), vec4<f32>(1.0))");
-                    let max = if format == 7 {
-                        "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)"
-                    } else {
-                        "vec4<f32>(65535.0)"
+                    let max = match format {
+                        7 => "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)",
+                        15 => "vec4<f32>(15.0)",
+                        _ => "vec4<f32>(65535.0)",
                     };
-                    let pick = if format == 24 { ".rrrr" } else { "" };
+                    // The channels a fetch gives for the ones the format lacks.
+                    let pick = match format {
+                        24 => ".rrrr",
+                        25 => ".rggg",
+                        _ => "",
+                    };
                     format!("c = (floor({c} * {max} + 0.5) / {max}){pick};")
                 });
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4784,7 +4792,7 @@ fn resolve_swizzle(info: u32, t: &TextureFetch) -> [u8; 4] {
         let from = if t.format == 2 {
             // One byte, the first channel, which a fetch gives in all four.
             [if swap { 2 } else { 0 }; 4]
-        } else if swap && t.format == 3 {
+        } else if swap && matches!(t.format, 3 | 15) {
             [2, 1, 0, 3]
         } else {
             [0, 1, 2, 3]
@@ -5506,7 +5514,7 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
 fn wide_format(format: u32) -> Option<wgpu::TextureFormat> {
     match format {
         7 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
-        24 | 26 | 30 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
+        24..=26 | 30 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
         _ => None,
     }
 }
@@ -6867,14 +6875,15 @@ mod tests {
     }
 
     #[test]
-    fn a_resolve_to_one_byte_texels_stays_on_the_gpu() {
-        // Your Shape: Fitness Evolved makes the player's outline in k_32_FLOAT.
-        for color in [0, 14] {
-            one_byte_texels_stay_on_the_gpu(color);
+    fn a_resolve_to_one_or_two_byte_texels_stays_on_the_gpu() {
+        // Your Shape: Fitness Evolved makes the player's outline in k_32_FLOAT, and its follower
+        // copies the whole picture to k_4_4_4_4.
+        for (color, format) in [(0, 2), (14, 2), (0, 15)] {
+            small_texels_stay_on_the_gpu(color, format);
         }
     }
 
-    fn one_byte_texels_stay_on_the_gpu(color: u32) {
+    fn small_texels_stay_on_the_gpu(color: u32, format: u32) {
         let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
             return;
         };
@@ -6898,12 +6907,12 @@ mod tests {
             let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
             let dest = GuestMemory::virtual_to_physical(dest);
             let whole = [0.0, 0.0, 32.0, 32.0];
-            let target = (dest, 2 << 7 | swap);
+            let target = (dest, format << 7 | swap);
             resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, target);
             // x to red, zero, one, w to alpha.
             let fetch = [
                 (1 << 31) | (2 << 22),
-                dest | 2,
+                dest | format,
                 31 | (31 << 13),
                 (4 << 3 | 5 << 6 | 3 << 9) << 1,
                 0,
@@ -6919,8 +6928,13 @@ mod tests {
                 differs.map(|i| (i / 4 % 32, i / 128, on_gpu[i], from_memory[i])),
                 None
             );
-            let red = if swap == 0 { 64 } else { 191 };
-            assert_eq!(on_gpu[(4 * 32 + 4) * 4..][..4], [red, 0, 255, red]);
+            let want = match (format, swap) {
+                (2, 0) => [64, 0, 255, 64],
+                (2, _) => [191, 0, 255, 191],
+                (_, 0) => [68, 0, 255, 255], // 4 of 15
+                _ => [187, 0, 255, 255],     // 11 of 15
+            };
+            assert_eq!(on_gpu[(4 * 32 + 4) * 4..][..4], want);
         }
     }
 
@@ -7635,6 +7649,7 @@ mod tests {
         for (format, digits) in [
             (7, 1023.0),
             (24, 65535.0),
+            (25, 65535.0),
             (26, 65535.0),
             (30, 1024.0),
             (36, f32::MAX),
@@ -7696,7 +7711,7 @@ mod tests {
                     }
                 }
                 for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
-                    // From memory, formats 7, 26, 30 and 36 are sampled with 8 bits.
+                    // From memory, formats 7, 25, 26, 30 and 36 are sampled with 8 bits.
                     assert!(
                         (0..4).all(|k| (a[k] - b[k]).abs() <= scale / 255.0),
                         "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
