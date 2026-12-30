@@ -1,8 +1,8 @@
 //! The players as a Kinect depth image, drawn from their skeletons: what the game shows as each
 //! player's silhouette (player select, the Kinect corner view).
 
-use crate::frame::SkeletonFrame;
 use crate::frame::joint::*;
+use crate::frame::{Skeleton, SkeletonFrame};
 use crate::joints::FOCAL_PX;
 
 /// Depth camera pixels per unit of x/z at 320x240 (NUI_CAMERA_SKELETON_TO_DEPTH_IMAGE_MULTIPLIER).
@@ -33,6 +33,18 @@ const BONES: [(usize, usize, f32); 21] = [
     (HAND_R, HAND_R, 0.06),
 ];
 
+/// From the middle of the palm, where the hand's joint is, to the fingertips.
+const FINGERS_M: f32 = 0.1;
+const FINGERS_RADIUS: f32 = 0.03;
+
+/// The fingertips of the arm with these joints, the hand held straight.
+fn fingertips(s: &Skeleton, elbow: usize, hand: usize) -> [f32; 3] {
+    let (e, h) = (s.joints[elbow], s.joints[hand]);
+    let along: [f32; 3] = std::array::from_fn(|a| h[a] - e[a]);
+    let len = along.iter().map(|v| v * v).sum::<f32>().sqrt().max(0.01);
+    std::array::from_fn(|a| h[a] + along[a] / len * FINGERS_M)
+}
+
 /// Where a Kinect-space point lands in a `width` x `height` depth picture, mirrored like the
 /// Kinect's own (NuiTransformSkeletonToDepthImage): the player's right (+x) on the right.
 pub fn depth_pixel(p: [f32; 3], width: usize, height: usize) -> [f32; 2] {
@@ -51,8 +63,10 @@ pub fn player_depth(f: &SkeletonFrame, width: usize, height: usize, index: bool)
     let scale = FOCAL_320 * width as f32 / 320.0;
     for (slot, s) in f.skeletons.iter().enumerate().filter(|(_, s)| s.state == 2) {
         let player_bits = if index { slot as u16 + 1 } else { 0 };
-        for (a, b, radius) in BONES {
-            let (ja, jb) = (s.joints[a], s.joints[b]);
+        let bones = BONES.map(|(a, b, radius)| (s.joints[a], s.joints[b], radius));
+        let fingers = [(ELBOW_L, HAND_L), (ELBOW_R, HAND_R)]
+            .map(|(elbow, hand)| (s.joints[hand], fingertips(s, elbow, hand), FINGERS_RADIUS));
+        for (ja, jb, radius) in bones.into_iter().chain(fingers) {
             let (pa, pb) = (
                 depth_pixel(ja, width, height),
                 depth_pixel(jb, width, height),
@@ -160,6 +174,21 @@ mod tests {
     fn at(d: &[u16], w: usize, h: usize, p: [f32; 3]) -> u16 {
         let [u, v] = depth_pixel(p, w, h);
         d[v as usize * w + u as usize]
+    }
+
+    #[test]
+    fn a_hand_towards_the_camera_is_seen_to_its_fingertips() {
+        let f = crate::hand_at_player([-0.2, -0.5, -0.5, 0.2, 0.0, 0.0]);
+        let s = &f.skeletons[0];
+        let nearest = (player_depth(&f, 320, 240, false).into_iter())
+            .filter(|d| *d != 0)
+            .min();
+        let hand = s.joints[joint::HAND_R][2] * 1000.0;
+        let ahead = hand - f32::from(nearest.unwrap() >> 3);
+        assert!(
+            (60.0..=101.0).contains(&ahead),
+            "{ahead} mm before the palm"
+        );
     }
 
     #[test]
