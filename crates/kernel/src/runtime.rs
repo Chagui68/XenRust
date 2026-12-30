@@ -296,7 +296,6 @@ pub struct XenRuntime {
     swap_count: AtomicU64,
     pub swap_pacer: Mutex<SwapPacer>,
     debug_log: Mutex<Vec<String>>,
-    unhandled_imports: Mutex<Vec<(String, u16)>>,
     /// Calls to each indirect target with no compiled code.
     missing_targets: Mutex<BTreeMap<u32, u64>>,
     /// Guest addresses `XexGetProcedureAddress` handed out, by the xam ordinal they call.
@@ -395,7 +394,6 @@ impl XenRuntime {
             swap_count: AtomicU64::new(0),
             swap_pacer: Mutex::new(SwapPacer::default()),
             debug_log: Mutex::new(Vec::new()),
-            unhandled_imports: Mutex::new(Vec::new()),
             missing_targets: Mutex::new(BTreeMap::new()),
             xam_procedures: Mutex::new(BTreeMap::new()),
             spawned_threads: Mutex::new(Vec::new()),
@@ -1517,10 +1515,6 @@ impl XenRuntime {
         if self.is_tracing() {
             eprintln!("[unhandled] {lib} ordinal 0x{ordinal:04X}");
         }
-        self.unhandled_imports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((lib.to_string(), ordinal));
     }
 
     pub fn record_spawned_thread(&self, tid: u32, start: u32, param: u32) {
