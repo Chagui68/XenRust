@@ -3,6 +3,7 @@
 //! those headers, and every signal and wait happens under one lock. `Ke*` calls on pointers and
 //! `Nt*` calls on handles therefore see the same objects.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,9 @@ struct Waiters {
     /// Blocked threads, longest wait first.
     waiters: Vec<Waiter>,
     next_waiter: u64,
+    /// What threads queue for each other's alertable waits, by KTHREAD: a routine and its three
+    /// arguments (`NtQueueApcThread`).
+    calls: HashMap<u32, VecDeque<[u32; 4]>>,
 }
 
 struct Waiter {
@@ -161,9 +165,39 @@ impl Dispatcher {
         thread: u32,
         timeout: Option<Duration>,
     ) -> u32 {
+        self.wait_or_call(mem, objs, wait_all, thread, timeout, false)
+    }
+
+    /// Queues a call, its routine and three arguments, for the alertable waits of `thread`.
+    pub fn queue_call(&self, thread: u32, call: [u32; 4]) {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.calls.entry(thread).or_default().push_back(call);
+        for w in g.waiters.iter().filter(|w| w.thread == thread) {
+            w.wake.notify_one();
+        }
+    }
+
+    /// The next call queued for `thread`.
+    pub fn take_call(&self, thread: u32) -> Option<[u32; 4]> {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.calls.get_mut(&thread)?.pop_front()
+    }
+
+    /// [`Self::wait`], ended by a call queued for `thread` too if it is `alertable`: `USER_APC`,
+    /// and the call is still to be taken. Without objects it is a sleep.
+    pub fn wait_or_call(
+        &self,
+        mem: &GuestMemory,
+        objs: &[u32],
+        wait_all: bool,
+        thread: u32,
+        timeout: Option<Duration>,
+        alertable: bool,
+    ) -> u32 {
         // XENRUST_WAIT_REPORT: an endless wait says, once, who waits on what (finds deadlocks).
         if timeout.is_none() && wait_report() {
-            let r = self.wait(mem, objs, wait_all, thread, Some(Duration::from_secs(5)));
+            let first = Some(Duration::from_secs(5));
+            let r = self.wait_or_call(mem, objs, wait_all, thread, first, alertable);
             if r != status::TIMEOUT {
                 return r;
             }
@@ -211,7 +245,7 @@ impl Dispatcher {
                 eprintln!("[wait]   {at}={base:08X}: {}", words.join(" "));
             }
         }
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut me: Option<(u64, Arc<Condvar>)> = None;
         loop {
@@ -221,6 +255,10 @@ impl Dispatcher {
             // never sleep long.
             let over = (place.and_then(|i| g.waiters[i].taken))
                 .or_else(|| take(mem, objs, wait_all, thread))
+                .or_else(|| {
+                    let called = alertable && g.calls.get(&thread).is_some_and(|c| !c.is_empty());
+                    called.then_some(status::USER_APC)
+                })
                 .or_else(|| {
                     deadline
                         .is_some_and(|d| Instant::now() >= d)

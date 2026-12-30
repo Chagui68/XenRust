@@ -233,6 +233,20 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 Duration::MAX
             };
             match parse_nt_timeout(mem, a2).map(|d| d.min(most)) {
+                Some(d) if !d.is_zero() && alertable => {
+                    // A short one is not worth ending early: the host's sleep is up to a
+                    // millisecond closer to the time asked for.
+                    if d < Duration::from_millis(16) {
+                        std::thread::sleep(d);
+                    } else {
+                        let me = current_kthread(mem, ctx);
+                        rt.dispatcher
+                            .wait_or_call(mem, &[], false, me, Some(d), true);
+                    }
+                    if rt.run_user_apcs(ctx) {
+                        return finish(ctx, u64::from(status::USER_APC));
+                    }
+                }
                 Some(d) if !d.is_zero() => std::thread::sleep(d),
                 _ => yield_sleep_zero(),
             }
@@ -443,6 +457,18 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 .map(|i| mem.read_be_u32(a1 + i * 4))
                 .collect();
             u64::from(wait(rt, ctx, &objs, a2 == 0, a5, timeout))
+        }
+        0x00E3 => {
+            // NtQueueApcThread(handle, routine, arg1, arg2, arg3)
+            // A thread names itself with a copy of its pseudo handle, so ask the object.
+            let thread = handle_object(rt, mem, ctx, a0).filter(|&t| {
+                mem.is_committed(t) && mem.read_u8(t) == crate::dispatcher::kind::THREAD
+            });
+            let Some(thread) = thread else {
+                return finish(ctx, u64::from(status::INVALID_HANDLE));
+            };
+            (rt.dispatcher).queue_call(thread, [a1 & !1, a2, a3, a4]);
+            u64::from(status::SUCCESS)
         }
         0x00FC => {
             // NtSuspendThread(handle, prev_count_ptr)
@@ -1516,7 +1542,7 @@ fn finish(ctx: &mut CpuContext, ret: u64) {
 }
 
 /// Waits for `objs`. If that would block and the wait is alertable, the thread's completion
-/// routines run instead, and end it.
+/// routines and the calls others queue for it run instead, and end it.
 fn wait(
     rt: &XenRuntime,
     ctx: &mut CpuContext,
@@ -1534,6 +1560,11 @@ fn wait(
         if rt.run_user_apcs(ctx) {
             return status::USER_APC;
         }
+        let ended = (rt.dispatcher).wait_or_call(mem, objs, all, me, timeout, true);
+        if ended == status::USER_APC {
+            rt.run_user_apcs(ctx);
+        }
+        return ended;
     }
     rt.dispatcher.wait(mem, objs, all, me, timeout)
 }
@@ -1542,7 +1573,7 @@ fn wait(
 const CURRENT_THREAD: u32 = 0xFFFF_FFFE;
 
 /// The running thread's KTHREAD (PCR+0x100); the dispatcher's notion of "who owns a mutant".
-fn current_kthread(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
+pub(crate) fn current_kthread(mem: &GuestMemory, ctx: &CpuContext) -> u32 {
     let pcr = ctx.r[13] as u32;
     if pcr == 0 {
         0
