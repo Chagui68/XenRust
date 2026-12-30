@@ -5309,6 +5309,39 @@ fn memexport_elem_bytes(format: u32) -> Option<usize> {
     })
 }
 
+/// A memexport stream constant (`xe_gpu_memexport_stream_t`), taken apart.
+#[derive(Clone, Copy)]
+struct ExportStream {
+    base_phys: u32,
+    first: u32,
+    index_count: u32,
+    endian: u32,
+    format: u32,
+    num_format: u32,
+    red_blue_swap: bool,
+    elem_bytes: usize,
+}
+
+impl ExportStream {
+    fn new(ea: [u32; 4]) -> Option<Self> {
+        // Its magic tags (`const_0x1 == 1`, `const_0x96 == 0x96`).
+        if (ea[0] >> 30) != 1 || (ea[1] >> 23) != 0x96 || (ea[3] >> 23) != 0x96 {
+            return None;
+        }
+        let format = (ea[2] >> 8) & 0x3F;
+        Some(Self {
+            base_phys: ((ea[0] & 0x3FFF_FFFF) << 2) & 0x1FFF_FFFF,
+            first: ea[1] & 0x007F_FFFF,
+            index_count: ea[3] & 0x007F_FFFF,
+            endian: ea[2] & 7,
+            format,
+            num_format: (ea[2] >> 16) & 7,
+            red_blue_swap: ((ea[2] >> 19) & 1) != 0,
+            elem_bytes: memexport_elem_bytes(format)?,
+        })
+    }
+}
+
 /// Applies `MEMEXPORT` records (`48` bytes each: `ea: [u32; 4]`, `data: [f32; 4]`, `meta: [u32; 4]`)
 /// directly to `GuestMemory`, returning the physical address span `(min_lo, max_hi)` written, and
 /// where the first one went that is in none of `streams`.
@@ -5323,6 +5356,9 @@ fn apply_memexport_records(
     let mut max_hi = 0u32;
     let mut wrote_any = false;
     let mut buf = [0u8; 16];
+    // The stream of the record before, taken apart: nearly always this one's too.
+    let mut last_ea = [0; 4];
+    let mut stream = None;
     // A page of physical memory and where it is: most writes go to the page of the one before.
     let mut page = (u32::MAX, 0);
     for rec in bytes.as_chunks::<48>().0.iter().take(count) {
@@ -5335,23 +5371,26 @@ fn apply_memexport_records(
         if write_mask == 0 {
             continue;
         }
-        // Validate Xenos `xe_gpu_memexport_stream_t` magic tags (`const_0x1 == 1`, `const_0x96 == 0x96`).
-        if (ea[0] >> 30) != 1 || (ea[1] >> 23) != 0x96 || (ea[3] >> 23) != 0x96 {
-            continue;
+        if ea != last_ea {
+            (last_ea, stream) = (ea, ExportStream::new(ea));
         }
-        let elem_idx = (ea[1] & 0x007F_FFFF).saturating_add(slot);
-        let index_count = ea[3] & 0x007F_FFFF;
+        let Some(ExportStream {
+            base_phys,
+            first,
+            index_count,
+            endian,
+            format,
+            num_format,
+            red_blue_swap,
+            elem_bytes,
+        }) = stream
+        else {
+            continue;
+        };
+        let elem_idx = first.saturating_add(slot);
         if elem_idx >= index_count {
             continue;
         }
-        let endian = ea[2] & 7;
-        let format = (ea[2] >> 8) & 0x3F;
-        let num_format = (ea[2] >> 16) & 7;
-        let red_blue_swap = ((ea[2] >> 19) & 1) != 0;
-        let Some(elem_bytes) = memexport_elem_bytes(format) else {
-            continue;
-        };
-        let base_phys = ((ea[0] & 0x3FFF_FFFF) << 2) & 0x1FFF_FFFF;
         let Some(byte_off) = elem_idx.checked_mul(elem_bytes as u32) else {
             continue;
         };
