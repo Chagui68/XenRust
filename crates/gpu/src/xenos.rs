@@ -5336,7 +5336,14 @@ impl ExportRun {
     }
 
     fn write(&mut self, mem: &GuestMemory) {
-        let _ = mem.write_bytes(self.at, &self.bytes[..self.len]);
+        if let 8 = self.len {
+            mem.write_be_u64(
+                self.at,
+                u64::from_be_bytes(self.bytes[..8].try_into().unwrap()),
+            );
+        } else {
+            let _ = mem.write_bytes(self.at, &self.bytes[..self.len]);
+        }
         self.len = 0;
     }
 }
@@ -5446,109 +5453,120 @@ fn apply_memexport_records(
             write_mask = (write_mask & !0b0101) | (b0 << 2) | b2;
         }
 
-        let elem = &mut buf[..elem_bytes];
-        // Two halves or floats the shader gives both of leave nothing of what was there.
-        if !(matches!(format, 25 | 31 | 37) && write_mask & 3 == 3
-            || format == 38 && write_mask == 15)
-        {
-            run.write(mem);
-            mem.read_bytes_into(va, elem);
+        let whole = format == 37 && write_mask & 3 == 3 && endian == 2;
+        if whole {
+            // Two floats, byte-swapped: most of what Your Shape: Fitness Evolved exports.
+            let [x, y] = [0, 1].map(|c: usize| data[c].to_bits().swap_bytes());
+            buf[..8].copy_from_slice(&(u64::from(y) << 32 | u64::from(x)).to_le_bytes());
+        } else {
+            let elem = &mut buf[..elem_bytes];
+            // Two halves or floats the shader gives both of leave nothing of what was there.
+            if !(matches!(format, 25 | 31 | 37) && write_mask & 3 == 3
+                || format == 38 && write_mask == 15)
+            {
+                run.write(mem);
+                mem.read_bytes_into(va, elem);
+                swap_endian_128(elem, endian);
+            }
+
+            match format {
+                2 => {
+                    if write_mask & 1 != 0 {
+                        elem[0] = pack_int_component(data[0], 8, num_format) as u8;
+                    }
+                }
+                10 => {
+                    for c in 0..2 {
+                        if write_mask & (1 << c) != 0 {
+                            elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+                        }
+                    }
+                }
+                6 | 14 => {
+                    for c in 0..4 {
+                        if write_mask & (1 << c) != 0 {
+                            elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+                        }
+                    }
+                }
+                7 => {
+                    let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
+                    let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
+                    for (c, &(off, bits)) in specs.iter().enumerate() {
+                        if write_mask & (1 << c) != 0 {
+                            let m = ((1u32 << bits) - 1) << off;
+                            let v = pack_int_component(data[c], bits, num_format);
+                            w = (w & !m) | ((v << off) & m);
+                        }
+                    }
+                    elem[0..4].copy_from_slice(&w.to_le_bytes());
+                }
+                16 | 17 => {
+                    let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
+                    let specs = if format == 16 {
+                        [(0u32, 11u32), (11, 11), (22, 10)]
+                    } else {
+                        [(0u32, 10u32), (10, 11), (21, 11)]
+                    };
+                    for (c, &(off, bits)) in specs.iter().enumerate() {
+                        if write_mask & (1 << c) != 0 {
+                            let m = ((1u32 << bits) - 1) << off;
+                            let v = pack_int_component(data[c], bits, num_format);
+                            w = (w & !m) | ((v << off) & m);
+                        }
+                    }
+                    elem[0..4].copy_from_slice(&w.to_le_bytes());
+                }
+                24 | 25 | 29 | 26 | 28 => {
+                    let n = elem_bytes / 2;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = pack_int_component(data[c], 16, num_format) as u16;
+                            elem[2 * c..2 * c + 2].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                30..=32 => {
+                    let n = elem_bytes / 2;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let h = f32_to_half(data[c]);
+                            elem[2 * c..2 * c + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                }
+                33..=35 => {
+                    let n = elem_bytes / 4;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = pack_int_component(data[c], 32, num_format);
+                            elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                36 | 37 | 57 | 38 => {
+                    let n = elem_bytes / 4;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = data[c].to_bits();
+                            elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                _ => continue,
+            }
+
             swap_endian_128(elem, endian);
         }
-
-        match format {
-            2 => {
-                if write_mask & 1 != 0 {
-                    elem[0] = pack_int_component(data[0], 8, num_format) as u8;
-                }
-            }
-            10 => {
-                for c in 0..2 {
-                    if write_mask & (1 << c) != 0 {
-                        elem[c] = pack_int_component(data[c], 8, num_format) as u8;
-                    }
-                }
-            }
-            6 | 14 => {
-                for c in 0..4 {
-                    if write_mask & (1 << c) != 0 {
-                        elem[c] = pack_int_component(data[c], 8, num_format) as u8;
-                    }
-                }
-            }
-            7 => {
-                let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
-                let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
-                for (c, &(off, bits)) in specs.iter().enumerate() {
-                    if write_mask & (1 << c) != 0 {
-                        let m = ((1u32 << bits) - 1) << off;
-                        let v = pack_int_component(data[c], bits, num_format);
-                        w = (w & !m) | ((v << off) & m);
-                    }
-                }
-                elem[0..4].copy_from_slice(&w.to_le_bytes());
-            }
-            16 | 17 => {
-                let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
-                let specs = if format == 16 {
-                    [(0u32, 11u32), (11, 11), (22, 10)]
-                } else {
-                    [(0u32, 10u32), (10, 11), (21, 11)]
-                };
-                for (c, &(off, bits)) in specs.iter().enumerate() {
-                    if write_mask & (1 << c) != 0 {
-                        let m = ((1u32 << bits) - 1) << off;
-                        let v = pack_int_component(data[c], bits, num_format);
-                        w = (w & !m) | ((v << off) & m);
-                    }
-                }
-                elem[0..4].copy_from_slice(&w.to_le_bytes());
-            }
-            24 | 25 | 29 | 26 | 28 => {
-                let n = elem_bytes / 2;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = pack_int_component(data[c], 16, num_format) as u16;
-                        elem[2 * c..2 * c + 2].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-            30..=32 => {
-                let n = elem_bytes / 2;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let h = f32_to_half(data[c]);
-                        elem[2 * c..2 * c + 2].copy_from_slice(&h.to_le_bytes());
-                    }
-                }
-            }
-            33..=35 => {
-                let n = elem_bytes / 4;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = pack_int_component(data[c], 32, num_format);
-                        elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-            36 | 37 | 57 | 38 => {
-                let n = elem_bytes / 4;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = data[c].to_bits();
-                        elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-            _ => continue,
-        }
-
-        swap_endian_128(elem, endian);
         if !run.goes_on_with(va, elem_bytes) {
             run.write(mem);
             run.at = va;
         }
-        run.bytes[run.len..run.len + elem_bytes].copy_from_slice(elem);
+        if whole {
+            run.bytes[run.len..run.len + 8].copy_from_slice(&buf[..8]);
+        } else {
+            run.bytes[run.len..run.len + elem_bytes].copy_from_slice(&buf[..elem_bytes]);
+        }
         run.len += elem_bytes;
         let end = phys.saturating_add(elem_bytes as u32);
         min_lo = min_lo.min(phys);
