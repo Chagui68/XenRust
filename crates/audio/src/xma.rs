@@ -21,7 +21,7 @@ const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 /// Turns a context's 2048-byte packets into the PCM the hardware writes: 16-bit big-endian
 /// samples, channels interleaved (ADR-026).
 pub trait PacketDecoder: Send + std::fmt::Debug {
-    /// Appends the PCM decoded from `packet`.
+    /// Appends the PCM of the frames that end in `packet`.
     fn decode(&mut self, packet: &[u8], out: &mut Vec<u8>);
     /// Forgets the stream so far, after a loop back to an earlier packet.
     fn reset(&mut self);
@@ -222,7 +222,7 @@ fn bits15(packet: &[u8], at: u32) -> u32 {
 }
 
 /// Bits of `packet` that finish a frame of the packet before it.
-fn continued_bits(packet: &[u8]) -> u32 {
+pub(crate) fn continued_bits(packet: &[u8]) -> u32 {
     bits15(packet, 6)
 }
 
@@ -237,6 +237,9 @@ fn frames_after(packet: &[u8], bit: u32) -> usize {
         }
         n += usize::from(at > bit);
         at += len;
+        if packet[(at as usize - 1) / 8] >> (7 - (at - 1) % 8) & 1 == 0 {
+            break; // it says that no other follows
+        }
     }
     n
 }
@@ -706,9 +709,11 @@ mod tests {
         };
         put(6, 100); // the first frame starts 100 bits after the header
         put(132, 5000);
+        put(5132 - 1, 1 << 14); // another follows
         put(5132, 5000);
+        put(10132 - 1, 1 << 14);
         put(10132, 5000);
-        put(15132, 5000); // goes on in the next packet
+        put(15132, 200); // what is left after the last, as that one says
         assert_eq!(frames_after(&packet, 0), 3);
         assert_eq!(
             frames_after(&packet, 5132),
