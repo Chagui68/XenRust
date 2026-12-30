@@ -5309,11 +5309,42 @@ fn memexport_elem_bytes(format: u32) -> Option<usize> {
     })
 }
 
+/// Exported elements that lie one after another in a page of guest memory, written in one go.
+struct ExportRun {
+    at: u32,
+    len: usize,
+    bytes: [u8; 4096],
+}
+
+impl Default for ExportRun {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            len: 0,
+            bytes: [0; 4096],
+        }
+    }
+}
+
+impl ExportRun {
+    /// Whether `size` bytes at `va` come next, in the same page, and there is room for them: a run
+    /// whose first element lies over two pages is longer than the second.
+    fn goes_on_with(&self, va: u32, size: usize) -> bool {
+        let end = self.at + self.len as u32;
+        let in_page = end & 0xFFF != 0 && (end & 0xFFF) as usize + size <= 4096;
+        self.len > 0 && va == end && in_page && self.len + size <= self.bytes.len()
+    }
+
+    fn write(&mut self, mem: &GuestMemory) {
+        let _ = mem.write_bytes(self.at, &self.bytes[..self.len]);
+        self.len = 0;
+    }
+}
+
 /// A memexport stream constant (`xe_gpu_memexport_stream_t`), taken apart.
 #[derive(Clone, Copy)]
 struct ExportStream {
     base_phys: u32,
-    first: u32,
     index_count: u32,
     endian: u32,
     format: u32,
@@ -5331,7 +5362,6 @@ impl ExportStream {
         let format = (ea[2] >> 8) & 0x3F;
         Some(Self {
             base_phys: ((ea[0] & 0x3FFF_FFFF) << 2) & 0x1FFF_FFFF,
-            first: ea[1] & 0x007F_FFFF,
             index_count: ea[3] & 0x007F_FFFF,
             endian: ea[2] & 7,
             format,
@@ -5356,6 +5386,9 @@ fn apply_memexport_records(
     let mut max_hi = 0u32;
     let mut wrote_any = false;
     let mut buf = [0u8; 16];
+    // What is not in guest memory yet, and the one of `streams` that the last record went to.
+    let mut run = ExportRun::default();
+    let mut inside = (1, 0);
     // The stream of the record before, taken apart: nearly always this one's too.
     let mut last_ea = [0; 4];
     let mut stream = None;
@@ -5371,12 +5404,13 @@ fn apply_memexport_records(
         if write_mask == 0 {
             continue;
         }
-        if ea != last_ea {
-            (last_ea, stream) = (ea, ExportStream::new(ea));
+        // Its low bits are the record's own place in the stream.
+        let constant = [ea[0], ea[1] & !0x007F_FFFF, ea[2], ea[3]];
+        if constant != last_ea {
+            (last_ea, stream) = (constant, ExportStream::new(ea));
         }
         let Some(ExportStream {
             base_phys,
-            first,
             index_count,
             endian,
             format,
@@ -5387,7 +5421,7 @@ fn apply_memexport_records(
         else {
             continue;
         };
-        let elem_idx = first.saturating_add(slot);
+        let elem_idx = (ea[1] & 0x007F_FFFF).saturating_add(slot);
         if elem_idx >= index_count {
             continue;
         }
@@ -5417,6 +5451,7 @@ fn apply_memexport_records(
         if !(matches!(format, 25 | 31 | 37) && write_mask & 3 == 3
             || format == 38 && write_mask == 15)
         {
+            run.write(mem);
             mem.read_bytes_into(va, elem);
             swap_endian_128(elem, endian);
         }
@@ -5509,15 +5544,24 @@ fn apply_memexport_records(
         }
 
         swap_endian_128(elem, endian);
-        let _ = mem.write_bytes(va, elem);
+        if !run.goes_on_with(va, elem_bytes) {
+            run.write(mem);
+            run.at = va;
+        }
+        run.bytes[run.len..run.len + elem_bytes].copy_from_slice(elem);
+        run.len += elem_bytes;
         let end = phys.saturating_add(elem_bytes as u32);
         min_lo = min_lo.min(phys);
         max_hi = max_hi.max(end);
-        if stray.is_none() && !streams.iter().any(|&(lo, hi)| lo <= phys && end <= hi) {
-            stray = Some(phys);
+        if stray.is_none() && !(inside.0 <= phys && end <= inside.1) {
+            match streams.iter().find(|s| s.0 <= phys && end <= s.1) {
+                Some(s) => inside = *s,
+                None => stray = Some(phys),
+            }
         }
         wrote_any = true;
     }
+    run.write(mem);
     (wrote_any.then_some((min_lo, max_hi)), stray)
 }
 
@@ -10192,6 +10236,22 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_exports_has_room_for_an_element_over_two_pages() {
+        for size in [4, 8, 12, 16] {
+            // From a page's start, as a game exports them: 12 bytes don't divide a page.
+            let mut run = ExportRun::default();
+            for va in (0x1000..0x4000).step_by(size) {
+                if !run.goes_on_with(va, size) {
+                    run.at = va;
+                    run.len = 0;
+                }
+                run.bytes[run.len..run.len + size].fill(1);
+                run.len += size;
+            }
+        }
+    }
+
+    #[test]
     fn memexports_run_together_unless_one_reads_what_another_writes() {
         let Some((mut cp, mem, buf, _)) = memexport_rig(false) else {
             return;
@@ -10414,6 +10474,60 @@ mod tests {
         for i in 0..7 {
             assert_eq!(mem.read_be_u32(buf + i * 16), 1.0f32.to_bits());
         }
+    }
+
+    #[test]
+    fn exported_records_land_in_their_order_wherever_they_go() {
+        // Runs, jumps back, a run over the end of a page, parts of an element, two streams.
+        let mem = GuestMemory::new().expect("guest memory");
+        let base = mem.alloc_physical(0x4000, 0x1000).unwrap();
+        let phys = base & 0x1FFF_FFFF;
+        let stream = |at: u32, format: u32| {
+            [
+                1 << 30 | at >> 2,
+                0x96 << 23,
+                7 << 16 | format << 8 | 2,
+                0x96 << 23 | 0x1000,
+            ]
+        };
+        let (pairs, words) = (stream(phys, 37), stream(phys + 0x2000, 36));
+        let mut said: Vec<([u32; 4], u32, [f32; 2], u32)> = Vec::new();
+        for i in (0..600).chain(100..140).chain([5, 4, 3]) {
+            said.push((pairs, i, [said.len() as f32, i as f32], 15));
+            if i % 7 == 0 {
+                said.push((words, i, [0.5 + i as f32, 0.0], 15));
+                said.push((pairs, i, [0.0, -1.0], 2));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut expect = std::collections::BTreeMap::new();
+        for &(ea, i, [x, y], mask) in &said {
+            let ea = [ea[0], ea[1] | i, ea[2], ea[3]];
+            let meta = [0, mask, 0, 0];
+            let data = [x, y, 0.0, 0.0].map(f32::to_bits);
+            bytes.extend(
+                ea.iter()
+                    .chain(&data)
+                    .chain(&meta)
+                    .flat_map(|v| v.to_le_bytes()),
+            );
+            if ea[2] == words[2] {
+                expect.insert(base + 0x2000 + 4 * i, x);
+            } else {
+                if mask & 1 != 0 {
+                    expect.insert(base + 8 * i, x);
+                }
+                expect.insert(base + 8 * i + 4, y);
+            }
+        }
+        let streams = [(phys, phys + 0x2000), (phys + 0x2000, phys + 0x4000)];
+        let (span, stray) = apply_memexport_records(&mem, &bytes, said.len(), &streams);
+        assert_eq!((span, stray), (Some((phys, phys + 0x2000 + 4 * 596)), None));
+        for (at, v) in expect {
+            assert_eq!(f32::from_bits(mem.read_be_u32(at)), v, "{at:08X}");
+        }
+        let (_, stray) = apply_memexport_records(&mem, &bytes, said.len(), &streams[..1]);
+        assert_eq!(stray, Some(phys + 0x2000));
     }
 
     #[test]
