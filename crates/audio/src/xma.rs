@@ -408,6 +408,21 @@ impl Apu {
         v.swap_bytes()
     }
 
+    /// `XMAEnableContext`: what the kernel does for a game that doesn't write the register itself.
+    pub fn enable(&self, mem: &GuestMemory, id: u32, contexts: u32) {
+        self.set_bit(mem, reg::KICK, id, contexts);
+    }
+
+    /// The part of `XMAInitializeContext` that stops a context and forgets what it played.
+    pub fn clear(&self, mem: &GuestMemory, id: u32, contexts: u32) {
+        self.set_bit(mem, reg::CLEAR, id, contexts);
+    }
+
+    fn set_bit(&self, mem: &GuestMemory, group: usize, id: u32, contexts: u32) {
+        let addr = APU_MMIO_BASE + (group as u32 + id / 32) * 4;
+        self.mmio_write32(mem, addr, (1u32 << (id % 32)).swap_bytes(), contexts);
+    }
+
     /// A register write (byte-reversed, from `stwbrx`). Kicks run the contexts at once, so a lock
     /// never has to wait for one.
     pub fn mmio_write32(&self, mem: &GuestMemory, addr: u32, val: u32, contexts: u32) {
