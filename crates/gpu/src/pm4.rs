@@ -1,5 +1,7 @@
 use xenrust_cpu::GuestMemory;
 
+use crate::xenos::Swapped;
+
 /// Number of 32-bit registers in the Xenos GPU register file.
 pub const REGISTER_FILE_SIZE: usize = 0x5000;
 
@@ -98,8 +100,8 @@ pub enum GpuCommand {
         width: u32,
         height: u32,
         frame_index: u64,
-        /// The renderer's last resolve into the frontbuffer as `(width, height, RGBA8)`, if any.
-        frame: Option<(u32, u32, Vec<u8>)>,
+        /// The renderer's last resolve into the frontbuffer, if any.
+        frame: Swapped,
     },
 }
 
@@ -820,10 +822,9 @@ impl CommandProcessor {
                     width: payload[2],
                     height: payload[3],
                     frame_index: self.frame_counter,
-                    frame: self
-                        .renderer
-                        .as_mut()
-                        .and_then(|r| r.take_frame(frontbuffer_phys)),
+                    frame: (self.renderer.as_mut()).map_or(Swapped::Memory, |r| {
+                        r.swap(frontbuffer_phys, self.frame_counter)
+                    }),
                 });
             }
             _ => {}

@@ -1830,6 +1830,14 @@ fn cmd_run(
     }
 
     let rt = Arc::new(rt);
+    if let Some(r) = &mut rt.gpu.lock().unwrap_or_else(|e| e.into_inner()).renderer {
+        let screen = Arc::downgrade(&rt);
+        r.show_when_done(Box::new(move |index, w, h, rgba| {
+            if let Some(rt) = screen.upgrade() {
+                rt.show_frame(index, w, h, rgba);
+            }
+        }));
+    }
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::new();
     #[cfg(windows)]
