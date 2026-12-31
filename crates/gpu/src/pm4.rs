@@ -291,6 +291,11 @@ impl CommandProcessor {
         *self.resolve_states.entry(key).or_insert(0) += 1;
     }
 
+    /// Whether the commands wait inside an indirect buffer, as they do for a picture's vblank.
+    pub fn waits_in_buffer(&self) -> bool {
+        !self.paused.is_empty()
+    }
+
     /// Takes the `PM4_INTERRUPT`s executed since the last call.
     pub fn take_interrupts(&mut self) -> Vec<CpInterrupt> {
         std::mem::take(&mut self.pending_interrupts)
@@ -1353,6 +1358,30 @@ mod tests {
         r.cp.drain_ring_buffer(&r.mem);
         assert_eq!(done(&r), [0, 5, 5, 5]);
         assert_eq!(r.cp.read_ptr, r.wptr);
+    }
+
+    #[test]
+    fn a_new_ring_forgets_the_indirect_buffer_that_waited() {
+        let mut r = Rig::new();
+        let (_, poll) = r.dword();
+        let (mark_va, mark) = r.dword();
+        let (va, phys) = r.dword();
+        let wait = make_packet_type3(pm4_op::WAIT_REG_MEM, 5);
+        let write = make_packet_type3(pm4_op::MEM_WRITE, 2);
+        // Waits for a 1 that never comes, then would mark.
+        let words = [wait, 0x13, poll | K8IN32, 1, !0, 0x100, write, mark, 5];
+        for (i, &w) in words.iter().enumerate() {
+            r.mem.write_be_u32(va + i as u32 * 4, w);
+        }
+        let op = make_packet_type3(pm4_op::INDIRECT_BUFFER, 2);
+        r.submit(&[op, phys, words.len() as u32]);
+        assert!(r.cp.waits_in_buffer());
+        let ring = GuestMemory::virtual_to_physical(r.ring_va);
+        r.cp.initialize_ring_buffer(ring, 10);
+        r.wptr = 0;
+        assert!(!r.cp.waits_in_buffer());
+        r.submit(&[write, mark | K8IN32, 7]);
+        assert_eq!(r.mem.read_be_u32(mark_va), 7, "the new ring runs");
     }
 
     #[test]

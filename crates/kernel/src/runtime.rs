@@ -146,6 +146,42 @@ impl SwapPacer {
     }
 }
 
+/// The display's 60 Hz clock. A game gives each picture its vblank, and one that comes a little late
+/// for it may have to wait for the next, on a console that is fast enough for it. So that a slow
+/// picture doesn't cost a whole frame here, a vblank may come up to one frame early when the commands
+/// wait for it. The clock itself goes on as before, so there are never more than 60 a second.
+#[derive(Debug)]
+pub struct VblankClock {
+    next: Instant,
+}
+
+impl VblankClock {
+    const FRAME: Duration = SwapPacer::FRAME;
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            next: now + Self::FRAME,
+        }
+    }
+
+    /// When the next vblank comes, if the commands wait for it or not.
+    pub fn due(&self, commands_wait: bool) -> Instant {
+        if commands_wait {
+            self.next - Self::FRAME
+        } else {
+            self.next
+        }
+    }
+
+    /// The vblank has come. After a longer stop the clock starts over.
+    pub fn tick(&mut self, now: Instant) {
+        self.next += Self::FRAME;
+        if now.saturating_duration_since(self.next) > Duration::from_millis(100) {
+            self.next = now + Self::FRAME;
+        }
+    }
+}
+
 /// O(1) direct-indexed compiled function lookup table for contiguous `.text` ranges.
 struct DirectFuncTable {
     base: u32,
@@ -284,6 +320,8 @@ pub struct XenRuntime {
     cp_wptr: AtomicU32,
     cp_rptr: AtomicU32,
     cp_vblanks: AtomicU32,
+    /// The command processor waits inside an indirect buffer. Set with `interrupt_queue` locked.
+    pub(crate) cp_waits: AtomicBool,
     cp_wake_seq: Mutex<u64>,
     cp_wake_cv: Condvar,
     audio_thread_started: AtomicBool,
@@ -385,6 +423,7 @@ impl XenRuntime {
             cp_wptr: AtomicU32::new(0),
             cp_rptr: AtomicU32::new(0),
             cp_vblanks: AtomicU32::new(0),
+            cp_waits: AtomicBool::new(false),
             cp_wake_seq: Mutex::new(0),
             cp_wake_cv: Condvar::new(),
             audio_thread_started: AtomicBool::new(false),
@@ -1667,21 +1706,33 @@ impl XenRuntime {
                     loop {
                         let wptr = rt.cp_wptr.load(Ordering::Acquire);
                         let vblanks = rt.cp_vblanks.swap(0, Ordering::AcqRel);
-                        let (cmds, irqs, rptr) = {
+                        rt.cp_waits.store(false, Ordering::Release);
+                        let (cmds, irqs, rptr, waits) = {
                             let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
                             if vblanks > 0 {
                                 gpu.add_vblanks(vblanks);
                             }
                             gpu.set_write_ptr(wptr);
                             gpu.drain_ring_buffer(&rt.memory);
-                            (gpu.take_commands(), gpu.take_interrupts(), gpu.read_ptr())
+                            (
+                                gpu.take_commands(),
+                                gpu.take_interrupts(),
+                                gpu.read_ptr(),
+                                gpu.waits_in_buffer(),
+                            )
                         };
                         rt.cp_rptr.store(rptr, Ordering::Release);
                         rt.handle_gpu_commands(cmds);
                         rt.queue_gfx_interrupts(irqs);
-                        if rt.cp_wptr.load(Ordering::Acquire) == wptr
-                            && rt.cp_vblanks.load(Ordering::Acquire) == 0
-                        {
+                        if rt.cp_wptr.load(Ordering::Acquire) != wptr {
+                            continue;
+                        }
+                        let _q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if rt.cp_vblanks.load(Ordering::Acquire) == 0 {
+                            if waits {
+                                rt.cp_waits.store(true, Ordering::Release);
+                                rt.interrupt_cv.notify_all();
+                            }
                             break;
                         }
                     }
@@ -1803,18 +1854,22 @@ impl XenRuntime {
             .name("xenrust-gpu-interrupts".into())
             .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
-                let frame = Duration::from_nanos(16_666_667);
                 let mut ctx =
                     CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
-                let mut next_vblank = Instant::now() + frame;
+                let mut clock = VblankClock::new(Instant::now());
+                let due = |clock: &VblankClock| clock.due(rt.cp_waits.load(Ordering::Acquire));
                 loop {
                     let irq = {
-                        let q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        let wait = next_vblank.saturating_duration_since(Instant::now());
-                        let (q, _) = rt
-                            .interrupt_cv
-                            .wait_timeout_while(q, wait, |q| q.is_empty())
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            // `due` changes when the command processor starts to wait.
+                            let wait = due(&clock).saturating_duration_since(Instant::now());
+                            if !q.is_empty() || wait.is_zero() {
+                                break;
+                            }
+                            let woken = rt.interrupt_cv.wait_timeout(q, wait);
+                            q = woken.unwrap_or_else(|e| e.into_inner()).0;
+                        }
                         q.first().cloned()
                     };
                     if let Some(irq) = irq {
@@ -1827,15 +1882,18 @@ impl XenRuntime {
                         rt.interrupt_cv.notify_all();
                     }
                     let now = Instant::now();
-                    if now >= next_vblank {
-                        next_vblank += frame;
-                        if now.saturating_duration_since(next_vblank) > Duration::from_millis(100) {
-                            next_vblank = now + frame;
-                        }
+                    if now >= due(&clock) {
+                        clock.tick(now);
                         // The callback shows the next picture, which the commands may wait for.
                         rt.run_gfx_interrupt(&mut ctx, pcr, stack_top, 0, 2);
                         if rt.cp_thread_started.load(Ordering::Acquire) {
-                            rt.cp_vblanks.fetch_add(1, Ordering::AcqRel);
+                            {
+                                // It looks again before it waits for another one.
+                                let _q =
+                                    rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                rt.cp_vblanks.fetch_add(1, Ordering::AcqRel);
+                                rt.cp_waits.store(false, Ordering::Release);
+                            }
                             rt.wake_cp();
                         } else {
                             let irqs = {
