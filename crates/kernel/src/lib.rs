@@ -130,6 +130,49 @@ mod tests {
         assert!(d > ms(15.6) && d < ms(15.7), "{d:?}");
     }
 
+    /// Pictures a second when each waits for its vblank, `every` after the last one's, or for the
+    /// next one when it is late. Direct3D in the games does it like that.
+    fn pictures_a_second(every: u32, work_ms: &[f64]) -> f64 {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut clock = runtime::VblankClock::new(start);
+        let (mut now, mut vblank, mut target) = (start, 0, 0);
+        let pictures = 600;
+        for i in 0..pictures {
+            now += Duration::from_secs_f64(work_ms[i % work_ms.len()] / 1000.0);
+            while clock.due(false) <= now {
+                let due = clock.due(false);
+                clock.tick(due);
+                vblank += 1;
+            }
+            target += every;
+            if target <= vblank {
+                target = vblank + 1;
+            }
+            while vblank < target {
+                now = now.max(clock.due(true));
+                clock.tick(now);
+                vblank += 1;
+            }
+        }
+        pictures as f64 / (now - start).as_secs_f64()
+    }
+
+    #[test]
+    fn a_slow_picture_does_not_cost_a_whole_frame() {
+        // 15 ms on average, but every other picture misses its vblank.
+        let rate = pictures_a_second(1, &[20.0, 10.0]);
+        assert!((59.0..60.5).contains(&rate), "{rate}");
+        // Too slow for 60: as fast as the work, not down to 30.
+        let rate = pictures_a_second(1, &[20.0]);
+        assert!((49.0..50.5).contains(&rate), "{rate}");
+        // Never faster than the game asks for.
+        let rate = pictures_a_second(1, &[2.0]);
+        assert!((59.0..60.5).contains(&rate), "{rate}");
+        let rate = pictures_a_second(2, &[2.0, 25.0]);
+        assert!((29.5..30.3).contains(&rate), "{rate}");
+    }
+
     #[test]
     fn covers_all_388_jd2015_imports_with_zero_gaps() {
         assert_eq!(JD2015_XBOXKRNL_ORDINALS.len(), 207);
@@ -2698,6 +2741,80 @@ mod tests {
         assert_eq!(rt.mmio_read32(rptr_addr), pkts.len() as u32);
         assert_eq!(rt.memory.read_be_u32(wb), pkts.len() as u32);
         assert_eq!(rt.gpu.lock().unwrap().regs[0x2000], 0x0000_0500);
+    }
+
+    /// Starts an indirect buffer that waits for a 1 in memory and then writes a 5: a runtime, and
+    /// where both are.
+    fn commands_that_wait(vblanks: bool) -> (Arc<XenRuntime>, u32, u32) {
+        use xenrust_cpu::GuestMemory;
+        use xenrust_gpu::pm4::{make_packet_type3, pm4_op, reg};
+
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        let page = || rt.memory.alloc_physical(0x1000, 0x1000).expect("page");
+        let (ring, buffer, poll, mark) = (page(), page(), page(), page());
+        let phys = GuestMemory::virtual_to_physical;
+        ctx.r[3..5].copy_from_slice(&[u64::from(phys(ring)), 8]);
+        rt.handle_import(&mut ctx, 0, 0x01C3); // VdInitializeRingBuffer
+        if vblanks {
+            rt.set_gfx_interrupt_callback(0, 0);
+        }
+        let words = [
+            make_packet_type3(pm4_op::WAIT_REG_MEM, 5),
+            0x13, // memory, equal
+            phys(poll) | 2,
+            1,
+            u32::MAX,
+            0x100,
+            make_packet_type3(pm4_op::MEM_WRITE, 2),
+            phys(mark) | 2,
+            5,
+        ];
+        for (i, &w) in words.iter().enumerate() {
+            rt.memory.write_be_u32(buffer + i as u32 * 4, w);
+        }
+        let call = [
+            make_packet_type3(pm4_op::INDIRECT_BUFFER, 2),
+            phys(buffer),
+            words.len() as u32,
+        ];
+        for (i, &w) in call.iter().enumerate() {
+            rt.memory.write_be_u32(ring + i as u32 * 4, w);
+        }
+        rt.mmio_write32(0x7FC8_0000 + reg::CP_RB_WPTR as u32 * 4, 3);
+        (rt, poll, mark)
+    }
+
+    fn until(met: &dyn Fn() -> bool) -> bool {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !met() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        met()
+    }
+
+    #[test]
+    fn commands_go_on_when_the_game_writes_what_they_wait_for() {
+        use std::sync::atomic::Ordering;
+        // No vblanks, which would have them look again.
+        let (rt, poll, mark) = commands_that_wait(false);
+        assert!(until(&|| rt.cp_waits.load(Ordering::Acquire)));
+        rt.memory.write_be_u32(poll, 1);
+        assert!(until(&|| rt.memory.read_be_u32(mark) == 5));
+    }
+
+    #[test]
+    fn the_vblank_clock_knows_when_the_commands_wait() {
+        use std::sync::atomic::Ordering;
+        let (rt, poll, mark) = commands_that_wait(true);
+        let waits = || rt.cp_waits.load(Ordering::Acquire);
+        assert!(until(&waits), "the commands wait");
+        // The value comes: they go on, and don't ask for an early one any more.
+        rt.memory.write_be_u32(poll, 1);
+        assert!(until(&|| rt.memory.read_be_u32(mark) == 5));
+        assert!(until(&|| !waits()));
     }
 
     #[test]
