@@ -99,10 +99,19 @@ pub struct TextureFetch {
     pub swizzle: u32,
     /// Small mip levels share one packed tail tile; see `base_offset`.
     pub packed_mips: bool,
-    /// The mip level the other fields describe: 1 while the base level is not loaded.
+    /// The mip level the other fields describe: above 0 while the base level is not loaded, or when
+    /// the game reads one level of its own choice.
     pub level: u32,
+    /// Logarithms of the whole texture's width and height as its levels are stored, rounded up to
+    /// powers of two.
+    pub size_log2: (u32, u32),
     /// `num_format`: samples are whole numbers (0..65535 for k_16), not 0..1.
     pub integer: bool,
+}
+
+fn size_log2(width: u32, height: u32) -> (u32, u32) {
+    let log2 = |v: u32| v.next_power_of_two().ilog2();
+    (log2(width), log2(height))
 }
 
 impl TextureFetch {
@@ -124,16 +133,10 @@ impl TextureFetch {
         let (least, most) = ((d[4] >> 2) & 0xF, (d[4] >> 6) & 0xF);
         let streaming = dimension == 1 && mips != 0 && most > 0 && (base == mips || least > 0);
         let pitch = ((d[0] >> 22) & 0x1FF) << 5;
-        // shortcut: level 1 stands for every mip; read the rest when minification shimmers.
-        let (base, width, height, pitch) = if streaming {
-            let half = |v: u32| (v >> 1).max(1);
-            // Mips are stored as if the texture had power of two sides.
-            let pitch = half(width.next_power_of_two());
-            (mips, half(width), half(height), pitch)
-        } else {
-            (base, width, height, pitch)
-        };
-        Self {
+        // shortcut: the least level stands for the smaller ones; read the rest when minification
+        // shimmers.
+        let level = if streaming { least.clamp(1, most) } else { 0 };
+        let mut t = Self {
             // The `_AS_16_16_16_16` formats are stored like the plain ones; the console only
             // filters them at 16 bits per channel.
             format: match d[1] & 0x3F {
@@ -153,9 +156,41 @@ impl TextureFetch {
             dimension,
             swizzle: (d[3] >> 1) & 0xFFF,
             packed_mips: (d[5] >> 11) & 1 != 0,
-            level: u32::from(streaming),
+            level: 0,
+            size_log2: size_log2(width, height),
             integer: d[3] & 1 != 0,
+        };
+        if level > 0 {
+            t.base = mips;
+            t.smaller(level);
         }
+        t
+    }
+
+    /// Makes the base level level `level`, 1 or above, with `base` at level 1.
+    fn smaller(&mut self, level: u32) {
+        // Mips are stored one after the other, as if the texture had power of two sides.
+        let (w, h) = (self.width, self.height);
+        let (full_w, full_h) = (w.next_power_of_two(), h.next_power_of_two());
+        // Packed, the levels from `first` on share a tail.
+        let (first, level) = if self.packed_mips {
+            let first = full_w.min(full_h).ilog2().saturating_sub(4);
+            // shortcut: no deeper than its third level, the rest lie in another way.
+            (first.max(1), level.min(first + 2))
+        } else {
+            (level, level)
+        };
+        let at = |t: &mut Self, level: u32, w: u32, h: u32| {
+            t.level = level;
+            (t.width, t.height) = ((w >> level).max(1), (h >> level).max(1));
+            // The levels in the tail lie in the first one's rows.
+            t.pitch = (full_w >> level.min(first)).max(1);
+        };
+        for before in 1..level.min(first) {
+            at(self, before, full_w, full_h);
+            self.base += self.slice_stride().unwrap_or(0).next_multiple_of(4096) as u32;
+        }
+        at(self, level, w, h);
     }
 
     /// Number of 2D slices or cube faces stored in the base level.
@@ -171,8 +206,7 @@ impl TextureFetch {
     /// tail tile, down when wider than tall, else right: 16 texels for the first level there, 8
     /// for the next (Xenia's `GetPackedMipOffset` for mips 0 and 1).
     pub(crate) fn base_offset(&self, bw: u32) -> (u32, u32) {
-        let log2 = |v: u32| v.next_power_of_two().ilog2() + self.level;
-        let (lw, lh) = (log2(self.width), log2(self.height));
+        let (lw, lh) = self.size_log2;
         let least = lw.min(lh);
         if !self.packed_mips || least > 4 + self.level {
             return (0, 0);
@@ -268,7 +302,8 @@ pub fn to_rgba8(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
         let (ox, oy) = t.base_offset(1);
         let height_aligned = (t.height + oy).next_multiple_of(32);
         let slice_stride = t.slice_stride().unwrap_or(0);
-        debug_assert!(ox.is_multiple_of(8));
+        // At 4 begins only a level of 4 texels.
+        debug_assert!(ox.is_multiple_of(8) || ox == 4 && w <= 4);
         for z in 0..layers {
             let slice_out = &mut out[z * h * w * 4..(z + 1) * h * w * 4];
             let face_base = if t.dimension >= 2 {
@@ -934,6 +969,7 @@ mod tests {
                 swizzle: 2 | (1 << 3) | (5 << 9),
                 packed_mips: false,
                 level: 0,
+                size_log2: (11, 10),
                 integer: false,
             }
         );
@@ -1007,6 +1043,7 @@ mod tests {
             swizzle: 2 | (1 << 3) | (3 << 9),
             packed_mips: false,
             level: 0,
+            size_log2: size_log2(w, h),
             integer: false,
         }
     }
@@ -1177,6 +1214,49 @@ mod tests {
         // A 16 texel side has it 8 texels into the tail it shares with the base level.
         let t = mipped(256, 16, (1, 4), 0x10_0000, 0x10_0000);
         assert_eq!((t.width, t.height, t.base_offset(4)), (128, 8, (0, 2)));
+    }
+
+    #[test]
+    fn a_texture_read_from_a_smaller_level_begins_where_that_level_is() {
+        let at = |t: &TextureFetch| (t.base, t.width, t.height, t.pitch, t.base_offset(1));
+        // Your Shape: Fitness Evolved adds up a picture by halving it, each time reading the level
+        // it wrote last: these places are those it writes to.
+        let (base, mips) = (0x03BA_1000, 0x03CA_1000);
+        for (level, place, side) in [
+            (1, 0x03CA_1000, 256),
+            (2, 0x03CE_1000, 128),
+            (3, 0x03CF_1000, 64),
+            (4, 0x03CF_5000, 32),
+            (5, 0x03CF_6000, 16),
+            (6, 0x03CF_7000, 8),
+            (7, 0x03CF_8000, 4),
+            (8, 0x03CF_9000, 2),
+        ] {
+            let t = TextureFetch::decode([
+                1 << 31 | 16 << 22,
+                base | 36,
+                511 | 511 << 13,
+                0o3210 << 1,
+                level << 2 | level << 6,
+                mips | 1 << 9,
+            ]);
+            assert_eq!(at(&t), (place, side, side, side, (0, 0)), "level {level}");
+        }
+        // With a packed tail the levels of 16 texels and less share one tile, after the others.
+        let t = mipped(200, 128, (2, 7), 0x10_0000, 0x20_0000);
+        assert_eq!(at(&t), (0x20_8000, 50, 32, 64, (0, 0)));
+        let t = mipped(200, 128, (3, 7), 0x10_0000, 0x20_0000);
+        assert_eq!(at(&t), (0x20_A000, 25, 16, 32, (0, 16)));
+        let t = mipped(200, 128, (4, 7), 0x10_0000, 0x20_0000);
+        assert_eq!(at(&t), (0x20_A000, 12, 8, 32, (0, 8)));
+        // A side of 130 is stored as 256, so level 3 has 32 there and isn't in the tail yet.
+        let t = mipped(130, 130, (3, 7), 0x10_0000, 0x20_0000);
+        assert_eq!((t.width, t.pitch, t.base_offset(1)), (16, 32, (0, 0)));
+        let t = mipped(130, 130, (4, 7), 0x10_0000, 0x20_0000);
+        assert_eq!((t.width, t.pitch, t.base_offset(1)), (8, 16, (16, 0)));
+        // Of a level that isn't there, the last.
+        let t = mipped(512, 512, (9, 2), 0x10_0000, 0x20_0000);
+        assert_eq!((t.level, t.width), (2, 128));
     }
 
     #[test]
