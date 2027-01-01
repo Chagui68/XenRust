@@ -511,7 +511,8 @@ fn tune_step(
     (Some(moves + 1), msg)
 }
 
-fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u32) {
+/// `tries`: how often that has failed since the camera came.
+fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u32, tries: u32) {
     if let Some(fake) = std::env::var_os("XENRUST_FAKE_PLAYER") {
         let hand = fake == "hand";
         let fake = fake.to_string_lossy().into_owned();
@@ -788,8 +789,30 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
         Err(e) => {
             eprintln!("Webcam Kinect unavailable ({e}); continuing with empty skeleton frames");
             rt_cam.update_kinect_telemetry(false, None, format!("KINECT ERROR: {e}"), false, 0);
+            std::thread::spawn(move || {
+                // Each try loads the pose models, so they get rarer: 30 s, a minute, up to eight.
+                let came = wait_until_plugged_in(15 << tries.min(4), || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let cameras = xenrust_kinect::camera::list_webcams();
+                    cameras.iter().any(|c| c.index == camera_index)
+                });
+                let tries = if came { 0 } else { tries + 1 };
+                maybe_start_webcam(&rt_cam, true, camera_index, tries);
+            });
         }
     }
+}
+
+/// Waits for a webcam to come, by a look every other second whether it is `there`. One that is there
+/// from the start did not open: it is broken, not allowed or not ready, and gets another try when
+/// it has gone and come back, or after `looks` of them. Returns whether it came.
+fn wait_until_plugged_in(looks: u32, mut there: impl FnMut() -> bool) -> bool {
+    if (0..looks).all(|_| there()) {
+        return false;
+    }
+    while !there() {}
+    there(); // the host lists it before it is ready
+    true
 }
 
 fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1845,7 +1868,7 @@ fn cmd_run(
     #[cfg(windows)]
     install_fault_diagnostics(rt.memory.base_ptr());
     rt.enable_native_threads();
-    maybe_start_webcam(&rt, enable_webcam, camera_index);
+    maybe_start_webcam(&rt, enable_webcam, camera_index, 0);
     if std::env::var_os("XENRUST_PROFILE_FALLBACKS").is_some() {
         xenrust_cpu::FALLBACK_PROFILE.store(true, Ordering::Relaxed);
     }
@@ -2053,7 +2076,7 @@ fn cmd_boot(
     }
 
     let rt = Arc::new(rt);
-    maybe_start_webcam(&rt, enable_webcam, 0);
+    maybe_start_webcam(&rt, enable_webcam, 0, 0);
 
     let (main_thread, mut ctx) = rt.load_xex(&xex)?;
     ctx.runtime = Arc::as_ptr(&rt).cast_mut().cast();
@@ -2641,6 +2664,26 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!without_sdk && with_sdk);
         assert_eq!(copied.unwrap(), "new");
+    }
+
+    #[test]
+    fn a_webcam_is_taken_when_it_comes_and_not_while_it_stays() {
+        for (most, looks, taken_after, came) in [
+            // Not there, then plugged in.
+            (15, &[false, false, true, true, true][..], 4, true),
+            // There and in use, then unplugged and back.
+            (15, &[true, true, false, true, true, true][..], 5, true),
+            // There all the time: it may open now.
+            (15, &[true; 40][..], 15, false),
+            (30, &[true; 40][..], 30, false),
+        ] {
+            let mut n = 0;
+            let has_come = wait_until_plugged_in(most, || {
+                n += 1;
+                looks[n - 1]
+            });
+            assert_eq!((n, has_come), (taken_after, came), "{looks:?}");
+        }
     }
 
     #[test]
