@@ -285,6 +285,9 @@ pub struct XenRuntime {
     windowed: AtomicBool,
     /// Currently open Kinect Guide (`0x0356`) or Kinect Tuner (`0x046B`) overlay (`KinectUiMode`).
     kinect_ui: AtomicU8,
+    /// The console's pause pose, and how far its countdown is (percent, 0: not shown).
+    pause_pose: Mutex<xenrust_kinect::pause::PausePose>,
+    pause_countdown: AtomicU8,
     /// Latest camera RGB + motor tilt + auto-tuner status rendered by the Kinect Guide/Tuner UI.
     kinect_preview: Mutex<KinectPreview>,
     /// Queued motor / tuner commands issued from the Kinect Guide/Tuner overlay.
@@ -382,6 +385,8 @@ impl XenRuntime {
             kinect_tune: AtomicBool::new(false),
             windowed: AtomicBool::new(false),
             kinect_ui: AtomicU8::new(KinectUiMode::None as u8),
+            pause_pose: Mutex::default(),
+            pause_countdown: AtomicU8::new(0),
             kinect_preview: Mutex::new(KinectPreview::default()),
             kinect_motor_cmds: Mutex::new(VecDeque::new()),
             nui_images: Mutex::new(BTreeMap::new()),
@@ -720,6 +725,7 @@ impl XenRuntime {
         depth_320: Option<Vec<u16>>,
         captured_at: Instant,
     ) {
+        self.watch_pause_pose(&frame, captured_at);
         {
             let mut st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
             let raw_ms = captured_at
@@ -737,6 +743,35 @@ impl XenRuntime {
             if ev != 0 {
                 self.dispatcher.set(&self.memory, ev);
             }
+        }
+    }
+
+    /// Presses START when a player has held the console's pause pose. The console paused the game
+    /// itself; START is what a game's own pause menu listens to.
+    fn watch_pause_pose(&self, frame: &SkeletonFrame, captured_at: Instant) {
+        let ms = captured_at.saturating_duration_since(self.start_time);
+        let mut pose = self.pause_pose.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_ui_active() {
+            *pose = Default::default();
+        }
+        let (shown, ended) = pose.update(frame, ms.as_millis() as u64);
+        let percent = (shown * 100.0).ceil() as u8;
+        self.pause_countdown.store(percent, Ordering::Release);
+        if ended {
+            println!("[kinect] pause pose held: START");
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            input.press(xenrust_input::buttons::START);
+        }
+    }
+
+    /// How far the pause pose's countdown is, in percent; 0 when it doesn't show.
+    pub fn pause_countdown(&self) -> u8 {
+        let percent = self.pause_countdown.load(Ordering::Acquire);
+        let now = self.start_time.elapsed().as_millis() as u64;
+        if percent > 0 && xenrust_kinect::pause::still_shows(self.nui_frame_stamp().1, now) {
+            percent
+        } else {
+            0
         }
     }
 

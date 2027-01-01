@@ -133,6 +133,12 @@ pub fn connected_controllers() -> [bool; 4] {
 /// How long a slot found empty is left alone. Games ask up to ten times for every picture.
 const EMPTY_SLOT_REST: Duration = Duration::from_secs(1);
 
+/// How long [`InputSystem::press`] holds its buttons.
+const PRESS: Duration = Duration::from_millis(250);
+/// A game that doesn't look at the buttons meanwhile, as when it loads, still gets the press within
+/// this time.
+const PRESS_WAITS: Duration = Duration::from_secs(2);
+
 /// Native input manager polling Windows XInput (slots 0..3) with keyboard fallback on slot 0.
 pub struct InputSystem {
     packet_counter: u32,
@@ -140,6 +146,11 @@ pub struct InputSystem {
     /// `XENRUST_PRESS` presses on the slot-0 pad, timed from `start`, for unattended runs.
     pub script: Vec<(f32, u16)>,
     start: Instant,
+    /// Buttons [`InputSystem::press`] pressed last, and when.
+    pressed: Option<(Instant, u16)>,
+    /// Whether those buttons were down at the last look, and how often that has changed: a game may
+    /// look at the buttons only when the packet number is new.
+    press_seen: (bool, u32),
     /// Buttons each slot last reported through `get_keystroke`.
     keys_last: [u16; 4],
     /// When each slot was last found empty.
@@ -164,6 +175,8 @@ impl InputSystem {
                 Vec::new()
             }),
             start: Instant::now(),
+            pressed: None,
+            press_seen: (false, 0),
             keys_last: [0; 4],
             found_empty: [None; 4],
         }
@@ -176,8 +189,28 @@ impl InputSystem {
         if idx == 0 {
             state.gamepad.buttons |=
                 scripted_buttons(&self.script, self.start.elapsed().as_secs_f32());
+            let (before, changes) = &mut self.press_seen;
+            let time = if *before { PRESS } else { PRESS_WAITS };
+            self.pressed = self.pressed.filter(|(at, _)| at.elapsed() < time);
+            let down = self.pressed.is_some();
+            if let Some((at, buttons)) = &mut self.pressed {
+                if !*before {
+                    *at = Instant::now(); // a quarter second from the game's first look
+                }
+                state.gamepad.buttons |= *buttons;
+            }
+            if std::mem::replace(before, down) != down {
+                *changes = changes.wrapping_add(1);
+            }
+            state.packet_number = state.packet_number.wrapping_add(*changes);
         }
         Ok(state)
+    }
+
+    /// Presses `buttons` on the slot-0 pad for a quarter second, on top of what is held: from
+    /// the game's first look on, if that comes within [`PRESS_WAITS`].
+    pub fn press(&mut self, buttons: u16) {
+        self.pressed = Some((Instant::now(), buttons));
     }
 
     /// Next `XamInputGetKeystroke` event of `user_index` as (`VK_PAD_*`, flags, slot), one button
@@ -459,6 +492,41 @@ mod tests {
         assert_eq!(bytes[7], 0xFF);
         assert_eq!(i16::from_be_bytes([bytes[8], bytes[9]]), 0x1234);
         assert_eq!(i16::from_be_bytes([bytes[10], bytes[11]]), -0x1234);
+    }
+
+    #[test]
+    fn a_press_from_the_program_reaches_the_first_pad_only() {
+        let mut input = InputSystem::new(true);
+        input.press(buttons::START);
+        input.press_seen.1 = 7;
+        let _ = input.get_state(0);
+        // Not over before the test has looked again, however slow this PC is.
+        input.pressed.as_mut().unwrap().0 += Duration::from_secs(60);
+        let _ = input.get_state(0);
+        assert_eq!(input.press_seen, (true, 8), "one new packet for the press");
+        assert_eq!(
+            input.get_state(0).unwrap().gamepad.buttons & buttons::START,
+            buttons::START
+        );
+        assert!(input.get_state(3).is_err() || input.get_state(3).unwrap().gamepad.buttons == 0);
+        input.pressed = Instant::now()
+            .checked_sub(PRESS)
+            .map(|at| (at, buttons::START));
+        assert_eq!(
+            input.get_state(0).unwrap().gamepad.buttons & buttons::START,
+            0
+        );
+        assert_eq!(input.press_seen, (false, 9), "and one for its end");
+        // A game that was busy gets it late, for as long. One that was busy for long doesn't.
+        for (late, gets_it) in [(PRESS * 2, true), (PRESS_WAITS, false)] {
+            let at = Instant::now().checked_sub(late).unwrap();
+            input.pressed = Some((at, buttons::START));
+            let state = input.get_state(0).unwrap();
+            assert_eq!(state.gamepad.buttons & buttons::START != 0, gets_it);
+            let left = input.pressed.map(|(from, _)| from > at);
+            assert_eq!(left, gets_it.then_some(true), "begins with the first look");
+            (input.pressed, input.press_seen.0) = (None, false);
+        }
     }
 
     #[test]

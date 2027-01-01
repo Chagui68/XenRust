@@ -341,6 +341,37 @@ fn compute_layout(w: u32, h: u32, mode: KinectUiMode, tab: GuideTab) -> Layout {
     }
 }
 
+/// Draws the pause pose's countdown (`percent` of it done) at the bottom of a game frame.
+pub fn render_pause_countdown(rgba: &mut [u8], w: u32, h: u32, percent: u8) {
+    if rgba.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let (w, h) = (w as i32, h as i32);
+    let mut canvas = Canvas { rgba, w, h };
+    let card = Rect {
+        x: (w - 360) / 2,
+        y: h - 130,
+        w: 360,
+        h: 80,
+    };
+    canvas.fill_rect(card, CARD_BG);
+    canvas.stroke_rect(card, 2, GREEN);
+    let text = Rect { h: 44, ..card };
+    canvas.draw_text_centered(text, 3, "HOLD TO PAUSE", WHITE);
+    let bar = Rect {
+        x: card.x + 20,
+        y: card.y + 48,
+        w: card.w - 40,
+        h: 16,
+    };
+    canvas.stroke_rect(bar, 2, WHITE);
+    let done = Rect {
+        w: bar.w * i32::from(percent.min(100)) / 100,
+        ..bar
+    };
+    canvas.fill_rect(done, GREEN);
+}
+
 /// Composites the Kinect Guide or Kinect Tuner overlay onto a 1280x720 (or arbitrary) RGBA8 frame.
 pub fn render_overlay(
     rgba: &mut [u8],
@@ -1038,6 +1069,25 @@ mod tests {
             st.activate_selected(KinectUiMode::Tuner),
             OverlayAction::Close
         );
+    }
+
+    #[test]
+    fn the_pause_countdown_fills_its_bar_and_leaves_the_game_visible() {
+        for (w, h) in [(1280u32, 720u32), (640, 480), (100, 50)] {
+            let at = |rgba: &[u8], x: u32, y: u32| {
+                let o = ((y * w + x) * 4) as usize;
+                [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+            };
+            let mut rgba = vec![200u8; (w * h * 4) as usize];
+            render_pause_countdown(&mut rgba, w, h, 50);
+            assert_eq!(at(&rgba, 0, 0), [200; 4], "{w}x{h}: only a card");
+            if w < 640 {
+                continue; // smaller than the card: it is cut off
+            }
+            let y = h - 130 + 56;
+            assert_eq!(at(&rgba, w / 2 - 10, y), GREEN, "{w}x{h}: half done");
+            assert_ne!(at(&rgba, w / 2 + 10, y), GREEN, "{w}x{h}: half left");
+        }
     }
 
     #[test]
