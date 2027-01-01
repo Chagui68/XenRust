@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use xenrust_xex::XexImage;
+use xenrust_xex::{PeSection, XexImage};
 
 use crate::decode::{Instruction, decode};
 use crate::opcode::Opcode;
+
+/// `IMAGE_SCN_CNT_CODE`: the section holds code.
+const PE_SECTION_CODE: u32 = 0x20;
 
 /// One 8-byte entry from the Xbox 360 `.pdata` unwind table (big-endian).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,16 +64,33 @@ pub struct BinaryAnalysis {
     pub import_thunks: BTreeMap<u32, (String, u16)>,
 }
 
+/// The game's code: `.text` and the code sections right after it, as one range. Libraries can
+/// have a section of their own, e.g. `BINK`, the video player in Your Shape: Fitness Evolved.
+/// `(0, 0)` without a `.text`.
+fn code_range(sections: &[PeSection]) -> (u32, u32) {
+    let Some(text) = sections.iter().find(|s| s.name == ".text") else {
+        return (0, 0);
+    };
+    let start = text.virtual_address;
+    let mut after: Vec<&PeSection> = sections
+        .iter()
+        .filter(|s| s.virtual_address >= start)
+        .collect();
+    after.sort_unstable_by_key(|s| s.virtual_address);
+    let end = after
+        .iter()
+        .take_while(|s| s.virtual_address == start || s.characteristics & PE_SECTION_CODE != 0)
+        .last()
+        .map_or(start, |s| s.virtual_address.saturating_add(s.virtual_size));
+    (start, end)
+}
+
 /// Parses `.pdata` (big-endian 8-byte `RUNTIME_FUNCTION` records) inside `xex`.
 pub fn parse_pdata(xex: &XexImage) -> Vec<PdataEntry> {
     let Some(pdata) = xex.section_bytes(".pdata") else {
         return Vec::new();
     };
-    let Some(text) = xex.pe_info.section(".text") else {
-        return Vec::new();
-    };
-    let text_start = text.virtual_address;
-    let text_end = text_start.saturating_add(text.virtual_size);
+    let (text_start, text_end) = code_range(&xex.pe_info.sections);
 
     let mut entries = Vec::with_capacity(pdata.len() / 8);
     for chunk in pdata.as_chunks::<8>().0 {
@@ -98,14 +118,10 @@ pub fn parse_pdata(xex: &XexImage) -> Vec<PdataEntry> {
 
 /// Discovers all functions, switch tables, and direct call edges in a loaded `XexImage`.
 pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
-    let text_sec = xex.pe_info.section(".text");
-    let (text_start, text_end) = match text_sec {
-        Some(s) => (
-            s.virtual_address,
-            s.virtual_address.saturating_add(s.virtual_size),
-        ),
-        None => (0, 0),
-    };
+    let (text_start, text_end) = code_range(&xex.pe_info.sections);
+    let text = xex
+        .guest_slice(text_start, (text_end - text_start) as usize)
+        .or_else(|| xex.section_bytes(".text")); // the last one goes on past the image
 
     let pdata_entries = parse_pdata(xex);
 
@@ -145,9 +161,9 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         }
     }
 
-    // Scan `.text` for `bl` and external tail-call `b` targets to catch helper stubs
+    // Scan the code for `bl` and external tail-call `b` targets to catch helper stubs
     // omitted from `.pdata` (e.g., `__savegprlr_*`, `__restgprlr_*`, thunks, leaf helpers).
-    if let Some(text_bytes) = xex.section_bytes(".text") {
+    if let Some(text_bytes) = text {
         for (idx, word_bytes) in text_bytes.as_chunks::<4>().0.iter().enumerate() {
             let cia = text_start + (idx as u32) * 4;
             let raw = u32::from_be_bytes(*word_bytes);
@@ -174,12 +190,12 @@ pub fn analyze_binary(xex: &XexImage) -> BinaryAnalysis {
         }
     }
 
-    if let Some(text_bytes) = xex.section_bytes(".text") {
+    if let Some(text_bytes) = text {
         let data: Vec<&[u8]> = xex
             .pe_info
             .sections
             .iter()
-            .filter(|sec| sec.name != ".text")
+            .filter(|sec| !(text_start..text_end).contains(&sec.virtual_address))
             .filter_map(|sec| xex.section_bytes(&sec.name))
             .collect();
         seeds.extend(pointer_seeds(&data, text_start, text_bytes, &pdata_ranges));
@@ -854,6 +870,33 @@ mod tests {
         let mut seeds = BTreeSet::from([0x8200_0000, 0x8200_0008]);
         leaf_tail_seeds(0x8200_0000, &text, &[], &mut seeds);
         assert!(seeds.iter().eq(&[0x8200_0000, 0x8200_0008, 0x8200_0010]));
+    }
+
+    #[test]
+    fn code_sections_right_after_text_are_code_too() {
+        let section = |name: &str, virtual_address, virtual_size, characteristics| PeSection {
+            name: name.into(),
+            virtual_address,
+            virtual_size,
+            raw_offset: 0,
+            raw_size: 0,
+            characteristics,
+        };
+        // Your Shape: Fitness Evolved. The video player's code was interpreted, at 3 pictures/s.
+        let mut sections = vec![
+            section(".rdata", 0x8200_0400, 0x1D_338C, 0x4000_0040),
+            section(".text", 0x8224_0000, 0xDD_C7FC, 0x6000_0020),
+            section("BINK", 0x8301_C800, 0xF868, 0x6000_0020),
+            section("BINKBSS", 0x8303_0000, 0x2B8, 0xC000_0080),
+        ];
+        assert_eq!(code_range(&sections), (0x8224_0000, 0x8302_C068));
+        // Data in between ends the range.
+        sections.push(section(".tls", 0x8301_C7FC, 4, 0xC000_0040));
+        assert_eq!(code_range(&sections), (0x8224_0000, 0x8301_C7FC));
+        assert_eq!(code_range(&sections[..1]), (0, 0));
+        // `.text` is code whatever its flags say.
+        sections[1].characteristics = 0x4000_0040;
+        assert_eq!(code_range(&sections[..2]), (0x8224_0000, 0x8301_C7FC));
     }
 
     #[test]
