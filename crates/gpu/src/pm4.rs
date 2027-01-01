@@ -537,10 +537,12 @@ impl CommandProcessor {
         true
     }
 
-    /// Memory exports run several at once: those that wait have to be done now.
+    /// Memory exports run several at once: those that wait have to be done now. The game may also
+    /// be waiting for a number the graphics card worked out.
     fn finish_memexports(&mut self, mem: &GuestMemory) {
         if let Some(r) = self.renderer.as_mut() {
             r.finish_memexports(mem);
+            r.write_small_resolves(mem);
         }
     }
 

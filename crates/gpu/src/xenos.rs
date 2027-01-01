@@ -673,6 +673,10 @@ impl Resolved {
         }
     }
 
+    fn is_small(&self) -> bool {
+        self.w <= 8 && self.h <= 8
+    }
+
     /// The guest bytes the tiled destination spans.
     fn range(&self) -> (u32, u32) {
         let base = self.dest[0];
@@ -890,6 +894,8 @@ pub struct XenosRenderer {
     memexports_alone: HashSet<u64>,
     /// `XENRUST_READBACK_RESOLVE=1`: every resolve goes to guest memory at once.
     readback_resolves: bool,
+    /// Where resolves of a single block went that may still be on the GPU only.
+    small_resolves: Vec<u32>,
     /// Shaders whose WGSL a trace printed already.
     traced_shaders: std::collections::HashSet<u64>,
     pub stats: RenderStats,
@@ -1097,6 +1103,7 @@ impl XenosRenderer {
             memexport_stage: Vec::new(),
             memexports_alone: HashSet::new(),
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
+            small_resolves: Vec::new(),
             traced_shaders: Default::default(),
             stats: RenderStats::default(),
         })
@@ -3766,6 +3773,22 @@ impl XenosRenderer {
         }
     }
 
+    /// Writes the resolves of a single block of 8 by 8 texels to guest memory, the least one can
+    /// cover: a game may read a number out of them.
+    // shortcut: each costs a wait for the host GPU, also the last steps of a picture that is halved
+    // down to a point. Read them back together if a title makes many a frame.
+    pub fn write_small_resolves(&mut self, mem: &GuestMemory) {
+        for base in std::mem::take(&mut self.small_resolves) {
+            let small = self
+                .resolved
+                .get(&base)
+                .filter(|r| r.pending && r.is_small());
+            if let Some(range) = small.map(Resolved::range) {
+                self.write_pending(mem, Some(range));
+            }
+        }
+    }
+
     /// Writes every resolve still on the GPU to guest memory.
     pub fn sync_resolves(&mut self, mem: &GuestMemory) {
         self.write_pending_resolves(mem, None);
@@ -4241,6 +4264,9 @@ impl XenosRenderer {
             }
         }
         r.mark = r.mark(mem);
+        if r.is_small() {
+            self.small_resolves.push(base);
+        }
         self.resolved.insert(base, r);
     }
 
@@ -7733,6 +7759,39 @@ mod tests {
             let at = texture::tiled_2d(4, 4, 64, 2);
             let written = f32::from_bits(mem.read_be_u32(mem.physical_to_virtual(dest) + at));
             assert!(close(written), "{written} in memory for {want}");
+        }
+    }
+
+    #[test]
+    fn a_resolve_of_one_block_is_in_memory_before_the_game_hears_of_it() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let mut cp = crate::pm4::CommandProcessor::new();
+        // Your Shape: Fitness Evolved reads how many corners its player has out of such a resolve.
+        for (w, h, waits) in [
+            (8.0, 8.0, false),
+            (16.0, 8.0, true),
+            (8.0, 16.0, true),
+            (16.0, 16.0, true),
+        ] {
+            let dest = mem.alloc_physical(0x2000, 0x1000).expect("dest");
+            let dest = GuestMemory::virtual_to_physical(dest);
+            let part = [0.0, 0.0, w, h];
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), part, (dest, 6 << 7 | 2));
+            assert!(gpu.resolved[&dest].pending, "not for the resolve itself");
+            // The end of a list of commands, as before an interrupt or a fence.
+            cp.renderer = Some(Box::new(gpu));
+            cp.execute_slice(&[], &mem);
+            gpu = *cp.renderer.take().expect("renderer");
+            let written = mem.read_be_u32(mem.physical_to_virtual(dest)) != 0;
+            assert_eq!((gpu.resolved[&dest].pending, !written), (waits, waits));
         }
     }
 
