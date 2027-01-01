@@ -6162,6 +6162,19 @@ mod tests {
         assert!(!resolve(1), "one a picture");
         assert!(!resolve(ONE_OFF_SWAPS), "now and then");
         assert!(resolve(ONE_OFF_SWAPS + 1), "none for a while");
+
+        // Two in one picture, to different places: both. In a format that isn't 8888: neither.
+        for (format, kept) in [(6, false), (3, true)] {
+            for _ in 0..2 {
+                let va = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+                let dest = GuestMemory::virtual_to_physical(va);
+                let whole = [0.0, 0.0, 32.0, 32.0];
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, format << 7));
+                let pending = gpu.resolved.get(&dest).is_some_and(|r| r.pending);
+                let written = texel_at(&mem, dest, 4, 4) != [0; 4];
+                assert_eq!((pending, written), (kept, !kept), "format {format}");
+            }
+        }
     }
 
     #[test]

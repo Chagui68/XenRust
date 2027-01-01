@@ -570,13 +570,23 @@ mod tests {
         let queue = [handle, 0x8200_0100, seen, 7, 4];
         assert_eq!(call(&mut files.0, 0x00E3, &queue), 0);
         for (ord, args) in [sleep(0, short), sleep(1, short)] {
-            call(&mut files.0, ord, &args);
+            let ended = call(&mut files.0, ord, &args);
+            assert_eq!(ended, 0, "it isn't for this thread");
         }
         assert_eq!(call(&mut loader, 0x005A, &[1, 0, short]), 0);
+        let (ord, args) = wait(0, short);
+        assert_eq!(call(&mut loader, ord, &args), status::TIMEOUT);
         assert_eq!(ran()[0], 3);
         assert_eq!(call(&mut loader, 0x005A, &[1, 1, short]), status::USER_APC);
         assert_eq!(ran(), [4, 7, 4]);
         assert_eq!(call(&mut loader, 0x005A, &[1, 1, short]), 0, "once only");
+        // Two are run in the order they were queued: the second is the last that ran.
+        for n in [5, 6] {
+            let queue = [handle, 0x8200_0100, seen, 7, n];
+            assert_eq!(call(&mut files.0, 0x00E3, &queue), 0);
+        }
+        while call(&mut loader, 0x005A, &[1, 1, short]) == status::USER_APC {}
+        assert_eq!(ran(), [6, 7, 6]);
         let nobody = [event, 0x8200_0100, seen, 0, 0];
         assert_eq!(call(&mut files.0, 0x00E3, &nobody), status::INVALID_HANDLE);
     }
@@ -1366,6 +1376,15 @@ mod tests {
         assert_eq!(ctx.r[3], 0);
         let answer = [controller, locked].map(|p| rt.memory.read_be_u32(p));
         assert_eq!(answer, [0, 0], "neither another player's music nor a lock");
+        // What another message asks isn't answered there.
+        rt.memory.write_be_u32(controller, 4);
+        rt.memory.write_be_u32(locked, 0xFFFF_FFFF);
+        for (app, message) in [(0xFA, 0x7_001A), (0xFA, 0x7_001C), (0xFB, 0x7_001B)] {
+            ctx.r[3..7].copy_from_slice(&[app, message, u64::from(msg), 0]);
+            rt.handle_import(&mut ctx, 1, 0x01F4);
+        }
+        let answer = [controller, locked].map(|p| rt.memory.read_be_u32(p));
+        assert_eq!(answer, [4, 0xFFFF_FFFF]);
     }
 
     #[test]
