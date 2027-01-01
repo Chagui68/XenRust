@@ -1693,21 +1693,28 @@ impl XenRuntime {
             .name("xenrust-gpu-cp".into())
             .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
-                let mut seen = 0u64;
+                let (mut seen, mut waits) = (0u64, false);
                 loop {
                     {
                         let seq = rt.cp_wake_seq.lock().unwrap_or_else(|e| e.into_inner());
-                        let seq = rt
-                            .cp_wake_cv
-                            .wait_while(seq, |s| *s == seen)
-                            .unwrap_or_else(|e| e.into_inner());
+                        let same = |s: &mut u64| *s == seen;
+                        let seq = if waits {
+                            // The game's code may write the value they wait for, which wakes
+                            // nobody.
+                            let soon = Duration::from_millis(1);
+                            let woken = rt.cp_wake_cv.wait_timeout_while(seq, soon, same);
+                            woken.unwrap_or_else(|e| e.into_inner()).0
+                        } else {
+                            let woken = rt.cp_wake_cv.wait_while(seq, same);
+                            woken.unwrap_or_else(|e| e.into_inner())
+                        };
                         seen = *seq;
                     }
-                    loop {
+                    waits = loop {
                         let wptr = rt.cp_wptr.load(Ordering::Acquire);
                         let vblanks = rt.cp_vblanks.swap(0, Ordering::AcqRel);
                         rt.cp_waits.store(false, Ordering::Release);
-                        let (cmds, irqs, rptr, waits) = {
+                        let (cmds, irqs, rptr, in_buffer) = {
                             let mut gpu = rt.gpu.lock().unwrap_or_else(|e| e.into_inner());
                             if vblanks > 0 {
                                 gpu.add_vblanks(vblanks);
@@ -1729,13 +1736,13 @@ impl XenRuntime {
                         }
                         let _q = rt.interrupt_queue.lock().unwrap_or_else(|e| e.into_inner());
                         if rt.cp_vblanks.load(Ordering::Acquire) == 0 {
-                            if waits {
+                            if in_buffer {
                                 rt.cp_waits.store(true, Ordering::Release);
                                 rt.interrupt_cv.notify_all();
                             }
-                            break;
+                            break in_buffer;
                         }
-                    }
+                    };
                 }
             });
     }

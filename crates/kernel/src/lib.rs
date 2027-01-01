@@ -2625,10 +2625,9 @@ mod tests {
         assert_eq!(rt.gpu.lock().unwrap().regs[0x2000], 0x0000_0500);
     }
 
-    #[test]
-    fn the_vblank_clock_knows_when_the_commands_wait() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
+    /// Starts an indirect buffer that waits for a 1 in memory and then writes a 5: a runtime, and
+    /// where both are.
+    fn commands_that_wait(vblanks: bool) -> (Arc<XenRuntime>, u32, u32) {
         use xenrust_cpu::GuestMemory;
         use xenrust_gpu::pm4::{make_packet_type3, pm4_op, reg};
 
@@ -2640,7 +2639,9 @@ mod tests {
         let phys = GuestMemory::virtual_to_physical;
         ctx.r[3..5].copy_from_slice(&[u64::from(phys(ring)), 8]);
         rt.handle_import(&mut ctx, 0, 0x01C3); // VdInitializeRingBuffer
-        rt.set_gfx_interrupt_callback(0, 0); // starts the vblanks
+        if vblanks {
+            rt.set_gfx_interrupt_callback(0, 0);
+        }
         let words = [
             make_packet_type3(pm4_op::WAIT_REG_MEM, 5),
             0x13, // memory, equal
@@ -2663,17 +2664,36 @@ mod tests {
         for (i, &w) in call.iter().enumerate() {
             rt.memory.write_be_u32(ring + i as u32 * 4, w);
         }
-        let until = |met: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !met() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            met()
-        };
         rt.mmio_write32(0x7FC8_0000 + reg::CP_RB_WPTR as u32 * 4, 3);
+        (rt, poll, mark)
+    }
+
+    fn until(met: &dyn Fn() -> bool) -> bool {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !met() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        met()
+    }
+
+    #[test]
+    fn commands_go_on_when_the_game_writes_what_they_wait_for() {
+        use std::sync::atomic::Ordering;
+        // No vblanks, which would have them look again.
+        let (rt, poll, mark) = commands_that_wait(false);
+        assert!(until(&|| rt.cp_waits.load(Ordering::Acquire)));
+        rt.memory.write_be_u32(poll, 1);
+        assert!(until(&|| rt.memory.read_be_u32(mark) == 5));
+    }
+
+    #[test]
+    fn the_vblank_clock_knows_when_the_commands_wait() {
+        use std::sync::atomic::Ordering;
+        let (rt, poll, mark) = commands_that_wait(true);
         let waits = || rt.cp_waits.load(Ordering::Acquire);
         assert!(until(&waits), "the commands wait");
-        // A vblank meets it: they go on, and don't ask for an early one any more.
+        // The value comes: they go on, and don't ask for an early one any more.
         rt.memory.write_be_u32(poll, 1);
         assert!(until(&|| rt.memory.read_be_u32(mark) == 5));
         assert!(until(&|| !waits()));
