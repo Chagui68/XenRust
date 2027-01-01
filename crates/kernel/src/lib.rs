@@ -2818,6 +2818,19 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_is_done_late_never_covers_a_newer_one() {
+        let rt = XenRuntime::new().expect("runtime");
+        let shown = |rt: &XenRuntime| rt.latest_frame().map(|f| (f.frame_index, f.rgba[0]));
+        rt.show_frame(1, 1, 1, vec![1; 4]);
+        assert_eq!(shown(&rt), Some((1, 1)));
+        // A loading screen from memory, before the host GPU was done with the picture before it.
+        rt.show_frame(3, 1, 1, vec![3; 4]);
+        rt.show_frame(2, 1, 1, vec![2; 4]);
+        assert_eq!(shown(&rt), Some((3, 3)));
+        assert_eq!(rt.swap_count(), 3);
+    }
+
+    #[test]
     fn kinect_guide_and_tuner_emit_sys_ui_suppress_game_input_and_report_tilt() {
         let rt = XenRuntime::new().expect("runtime");
         let mut ctx = CpuContext::new(rt.memory.base_ptr(), std::ptr::null_mut());

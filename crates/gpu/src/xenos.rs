@@ -13,6 +13,7 @@ use xenrust_cpu::GuestMemory;
 
 use crate::pipelines;
 use crate::pm4::ShaderStage;
+use crate::screen::{Picture, Screen, Show};
 use crate::texture::{self, TextureFetch};
 use crate::translate::{self, SamplerUse, Translated, VertexFetchSlice};
 
@@ -530,14 +531,15 @@ struct PendingDraw {
     vlist_len: u32,
 }
 
-struct SwapSlot {
-    buf: wgpu::Buffer,
-    w: u32,
-    h: u32,
-    row: u32,
-    rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
-    /// The submission that fills `buf`, once it is with the host GPU.
-    sent: Option<std::sync::mpsc::Receiver<Option<wgpu::SubmissionIndex>>>,
+/// What a swap shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Swapped {
+    /// This picture: `(width, height, RGBA8)`.
+    Picture(u32, u32, Vec<u8>),
+    /// A picture the host GPU is still working on. [`XenosRenderer::show_when_done`] has who gets it.
+    WhenDone,
+    /// What guest memory holds: the renderer hasn't drawn it.
+    Memory,
 }
 
 /// The shaders, `(fetch constant, texture, 0)` of each texture and `(binding, 0, sampler)` of each
@@ -858,9 +860,8 @@ pub struct XenosRenderer {
     /// Off in the tests of kept resolves: most make one resolve to each place.
     write_one_offs: bool,
     resolve_gen: u64,
-    /// Double-buffered staging slots for non-stalling swap readback.
-    swap_slots: [Option<SwapSlot>; 2],
-    swap_hits: u64,
+    /// Shows pictures as they are done; without it swaps wait for theirs.
+    screen: Option<Screen>,
     /// Whether the file `XENOS_TRACE_FILE` names exists: traces frames while it does.
     trace_now: bool,
     /// Debugging aid: shader hashes listed in the file `XENOS_SKIP_FILE` names, read each frame;
@@ -1080,8 +1081,7 @@ impl XenosRenderer {
             resolved_at: HashMap::new(),
             write_one_offs: true,
             resolve_gen: 0,
-            swap_slots: [None, None],
-            swap_hits: 0,
+            screen: None,
             trace_now: false,
             skip_shaders: Vec::new(),
             batches: 0,
@@ -1229,9 +1229,54 @@ impl XenosRenderer {
         }
     }
 
+    /// From now on [`Self::swap`] leaves pictures to `show`, which gets each one from another
+    /// thread as soon as the host GPU is done with it.
+    pub fn show_when_done(&mut self, show: Show) {
+        if !self.sync_swap {
+            self.screen = Some(Screen::new(self.device.clone(), show));
+        }
+    }
+
+    /// The picture that swap number `index` shows from the frontbuffer at `phys`.
+    pub fn swap(&mut self, phys: u32, index: u64) -> Swapped {
+        if self.screen.is_some()
+            && let Some(r) = self.resolved.get(&phys).filter(|r| r.format() == 6)
+        {
+            let (target, w, h) = (r.target.clone(), r.w, r.h);
+            self.swapped();
+            self.send_to_screen(&target, w, h, index);
+            return Swapped::WhenDone;
+        }
+        match self.take_frame(phys) {
+            Some((w, h, rgba)) => Swapped::Picture(w, h, rgba),
+            None => Swapped::Memory,
+        }
+    }
+
     /// The last resolved frame when it went to `phys`, the frontbuffer a swap shows: what the guest
     /// texture holds, without untiling it again.
     pub fn take_frame(&mut self, phys: u32) -> Option<(u32, u32, Vec<u8>)> {
+        self.swapped();
+        if let Some(r) = self.resolved.get(&phys).filter(|r| r.format() == 6) {
+            let (target, w, h) = (r.target.clone(), r.w, r.h);
+            let (mut rgba, _) = self.read_back_raw(&target, [0, 0, w, h]);
+            rgba.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|p| p[3] = 255);
+            return Some((w, h, rgba));
+        }
+        match self.last_frame.take() {
+            Some((base, w, h, rgba)) if base == phys => Some((w, h, rgba)),
+            other => {
+                self.last_frame = other;
+                None
+            }
+        }
+    }
+
+    /// What every swap does, whatever it shows.
+    fn swapped(&mut self) {
         self.stats.swaps += 1;
         self.trace_now =
             std::env::var_os("XENOS_TRACE_FILE").is_some_and(|f| std::path::Path::new(&f).exists());
@@ -1244,61 +1289,15 @@ impl XenosRenderer {
         self.cpu_epoch += 1;
         self.drop_stale_bind_groups();
         self.maybe_evict_textures();
-        if let Some(r) = self.resolved.get(&phys).filter(|r| r.format() == 6) {
-            self.swap_hits += 1;
-            let (target, w, h) = (r.target.clone(), r.w, r.h);
-            if self.swap_hits == 1 || self.sync_swap {
-                let (mut rgba, _) = self.read_back_raw(&target, [0, 0, w, h]);
-                rgba.as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .for_each(|p| p[3] = 255);
-                return Some((w, h, rgba));
-            }
-            let cur = (self.swap_hits as usize) & 1;
-            let prev = cur ^ 1;
-            // Collect any leftover mapping on `cur` (defensive) before reusing it.
-            if self.swap_slots[cur]
-                .as_ref()
-                .is_some_and(|s| s.rx.is_some())
-            {
-                let _ = self.finish_swap_slot(cur);
-            }
-            self.kick_swap_slot(cur, &target, w, h);
-            return self.finish_swap_slot(prev);
-        }
-        match self.last_frame.take() {
-            Some((base, w, h, rgba)) if base == phys => Some((w, h, rgba)),
-            other => {
-                self.last_frame = other;
-                None
-            }
-        }
     }
 
-    fn kick_swap_slot(&mut self, idx: usize, target: &Target, w: u32, h: u32) {
-        let row = (w * 4).next_multiple_of(256);
-        let reuse = self.swap_slots[idx]
-            .as_ref()
-            .is_some_and(|s| s.w == w && s.h == h && s.row == row);
-        if !reuse {
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xenos swap staging"),
-                size: u64::from(row * h),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            self.swap_slots[idx] = Some(SwapSlot {
-                buf,
-                w,
-                h,
-                row,
-                rx: None,
-                sent: None,
-            });
-        }
+    fn send_to_screen(&mut self, target: &Target, w: u32, h: u32, index: u64) {
         self.encode_pending_draws();
-        let buf = &self.swap_slots[idx].as_ref().unwrap().buf;
+        let Some(screen) = &mut self.screen else {
+            return;
+        };
+        let row = (w * 4).next_multiple_of(256);
+        let buf = screen.buffer(&self.device, u64::from(row * h));
         let device = &self.device;
         let encoder = self
             .encoder
@@ -1311,7 +1310,7 @@ impl XenosRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: buf,
+                buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row),
@@ -1324,54 +1323,27 @@ impl XenosRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let (tx, rx) = std::sync::mpsc::channel();
-        let slot = self.swap_slots[idx].as_mut().unwrap();
-        slot.rx = Some(rx);
-        let (at, sent) = std::sync::mpsc::channel();
-        slot.sent = Some(sent);
-        let buf = slot.buf.clone();
-        self.submit_then(Some(Box::new(move |submission| {
-            buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let _ = at.send(submission);
-        })));
-    }
-
-    fn finish_swap_slot(&mut self, idx: usize) -> Option<(u32, u32, Vec<u8>)> {
-        let slot = self.swap_slots[idx].as_mut()?;
-        let rx = slot.rx.take()?;
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let ready = match rx.try_recv() {
-            Ok(res) => res,
-            Err(_) => {
-                let wait = Instant::now();
-                // Its own submission, not the newest: that one has the picture after this.
-                let submission_index = slot.sent.take().and_then(|s| s.recv().ok()).flatten();
-                let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index,
-                    timeout: None,
+        let (tx, mapped) = std::sync::mpsc::channel();
+        let written = buf.clone();
+        self.submit_then(Some(Box::new(move |_| {
+            written
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
                 });
-                *self.stats.time.entry("gpu wait").or_default() += wait.elapsed();
-                rx.recv().unwrap_or(Ok(()))
-            }
-        };
-        let (w, h, row) = (slot.w, slot.h, slot.row);
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        if ready.is_ok()
-            && let Ok(mapped) = slot.buf.slice(..).get_mapped_range()
-        {
-            for y in 0..h {
-                rgba.extend_from_slice(&mapped[(y * row) as usize..][..(w * 4) as usize]);
-            }
+        })));
+        let wait = Instant::now();
+        if let Some(screen) = &mut self.screen {
+            screen.show(Picture {
+                index,
+                buf,
+                width: w,
+                height: h,
+                row,
+                mapped,
+            });
         }
-        slot.buf.unmap();
-        rgba.resize((w * h * 4) as usize, 0);
-        rgba.as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|p| p[3] = 255);
-        Some((w, h, rgba))
+        *self.stats.time.entry("gpu wait").or_default() += wait.elapsed();
     }
 
     /// Encodes queued draws targeting the current render targets into a single render pass.
@@ -6267,7 +6239,10 @@ mod tests {
         let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
         let dest = GuestMemory::virtual_to_physical(dest);
         let whole = [0.0, 0.0, 32.0, 32.0];
-        let mut shown = Vec::new();
+        let (tx, shown) = std::sync::mpsc::channel();
+        gpu.show_when_done(Box::new(move |index, w, _, rgba| {
+            let _ = tx.send((index, rgba[(4 * w as usize + 4) * 4] / 40));
+        }));
         for red in 1..=6u8 {
             for i in 0..3 {
                 let value = f32::from(red * 40) / 255.0;
@@ -6275,12 +6250,13 @@ mod tests {
             }
             gpu.draw(&r, &mem, &call, &vs, &ps);
             resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
-            // The first comes at once, the others a swap later.
-            if let Some((w, _, rgba)) = gpu.take_frame(dest) {
-                shown.push(rgba[(4 * w as usize + 4) * 4] / 40);
-            }
+            assert_eq!(gpu.swap(dest, red.into()), Swapped::WhenDone);
         }
-        assert_eq!(shown, [1, 2, 3, 4, 5]);
+        // The last one too, though no swap comes after it.
+        for red in 1..=6u8 {
+            let picture = shown.recv_timeout(Duration::from_secs(10));
+            assert_eq!(picture, Ok((red.into(), red)));
+        }
     }
 
     #[test]

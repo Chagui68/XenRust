@@ -7,6 +7,7 @@ use xenrust_audio::AudioSystem;
 use xenrust_cpu::{
     CpuContext, GuestMemory, InterpreterHooks, MemoryError, StepOutcome, step_instruction,
 };
+use xenrust_gpu::xenos::Swapped;
 use xenrust_gpu::{CommandProcessor, Edram, GpuCommand};
 use xenrust_input::InputSystem;
 use xenrust_kinect::frame::SkeletonFrame;
@@ -2040,7 +2041,7 @@ impl XenRuntime {
                 {
                     // Rare (on change only): tells a black screen from an unread front buffer.
                     static LAST: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
-                    let now = (frontbuffer_phys, tex.format, frame.is_some());
+                    let now = (frontbuffer_phys, tex.format, frame != Swapped::Memory);
                     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
                     if *last != now {
                         eprintln!(
@@ -2050,26 +2051,35 @@ impl XenRuntime {
                         *last = now;
                     }
                 }
-                let (w, h, rgba) = match frame.or_else(|| {
-                    xenrust_gpu::texture::read_rgba8(&self.memory, &tex)
+                let (w, h, rgba) = match frame {
+                    Swapped::Picture(w, h, rgba) => (w, h, rgba),
+                    Swapped::WhenDone => continue,
+                    Swapped::Memory => xenrust_gpu::texture::read_rgba8(&self.memory, &tex)
                         .map(|rgba| (tex.width, tex.height, rgba))
-                }) {
-                    Some(f) => f,
-                    None => {
-                        let (w, h) = (width.clamp(16, 1920), height.clamp(16, 1080));
-                        (w, h, self.capture_frontbuffer_rgba(frontbuffer_phys, w, h))
-                    }
+                        .unwrap_or_else(|| {
+                            let (w, h) = (width.clamp(16, 1920), height.clamp(16, 1080));
+                            (w, h, self.capture_frontbuffer_rgba(frontbuffer_phys, w, h))
+                        }),
                 };
-                *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Arc::new(PresentedFrame {
-                        width: w,
-                        height: h,
-                        rgba,
-                        frame_index,
-                    }));
-                self.swap_count.fetch_add(1, Ordering::Relaxed);
+                self.show_frame(frame_index, w, h, rgba);
             }
         }
+    }
+
+    /// Shows the picture of swap number `frame_index`, unless a later one is shown already: pictures
+    /// the host GPU draws come when it is done, others at once.
+    pub fn show_frame(&self, frame_index: u64, width: u32, height: u32, rgba: Vec<u8>) {
+        let mut latest = self.latest_frame.lock().unwrap_or_else(|e| e.into_inner());
+        if latest.as_ref().is_none_or(|l| l.frame_index < frame_index) {
+            *latest = Some(Arc::new(PresentedFrame {
+                width,
+                height,
+                rgba,
+                frame_index,
+            }));
+        }
+        drop(latest);
+        self.swap_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn capture_frontbuffer_rgba(&self, phys: u32, width: u32, height: u32) -> Vec<u8> {
