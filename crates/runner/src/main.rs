@@ -897,51 +897,65 @@ fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The NUI hooks of a game that is not in `TITLES`: each stored signature's best match.
+/// The NUI hooks of a game that is not in `TITLES`: the best match of each function's stored
+/// signatures, one for every version of the library we have seen.
 fn find_nui_hooks(xex: &XexImage, analysis: &BinaryAnalysis) -> Vec<(u32, u32)> {
     use xenrust_ppc::{nui_signatures as sig, similar::best_matches};
     // The same function scores 1.00; the most alike other one in the known games, 0.66.
     const MIN_SIMILARITY: f32 = 0.8;
     let mut hooks = Vec::new();
-    for (name, hook, signature) in [
+    let versions: [(&str, u32, &[&[u32]]); 7] = [
         (
             "NuiInitialize",
             nui_hook::NUI_INITIALIZE,
-            sig::NUI_INITIALIZE,
+            &[sig::NUI_INITIALIZE, sig::NUI_INITIALIZE_2010],
         ),
         (
             "NuiSetFrameEndEvent",
             nui_hook::SET_FRAME_END_EVENT,
-            sig::NUI_SET_FRAME_END_EVENT,
+            &[sig::NUI_SET_FRAME_END_EVENT],
         ),
         (
             "NuiSkeletonTrackingEnable",
             nui_hook::SKELETON_TRACKING_ENABLE,
-            sig::NUI_SKELETON_TRACKING_ENABLE,
+            &[
+                sig::NUI_SKELETON_TRACKING_ENABLE,
+                sig::NUI_SKELETON_TRACKING_ENABLE_2010,
+            ],
         ),
         (
             "NuiSkeletonTrackingDisable",
             nui_hook::SKELETON_TRACKING_DISABLE,
-            sig::NUI_SKELETON_TRACKING_DISABLE,
+            &[sig::NUI_SKELETON_TRACKING_DISABLE],
         ),
         (
             "NuiImageStreamOpen",
             nui_hook::IMAGE_STREAM_OPEN,
-            sig::NUI_IMAGE_STREAM_OPEN,
+            &[sig::NUI_IMAGE_STREAM_OPEN, sig::NUI_IMAGE_STREAM_OPEN_2010],
         ),
         (
             "NuiImageStreamGetNextFrame",
             nui_hook::IMAGE_STREAM_GET_NEXT_FRAME,
-            sig::NUI_IMAGE_STREAM_GET_NEXT_FRAME,
+            &[
+                sig::NUI_IMAGE_STREAM_GET_NEXT_FRAME,
+                sig::NUI_IMAGE_STREAM_GET_NEXT_FRAME_2010,
+            ],
         ),
         (
             "NuiSkeletonGetNextFrame",
             nui_hook::SKELETON_GET_NEXT_FRAME,
-            sig::NUI_SKELETON_GET_NEXT_FRAME,
+            &[
+                sig::NUI_SKELETON_GET_NEXT_FRAME,
+                sig::NUI_SKELETON_GET_NEXT_FRAME_2010,
+            ],
         ),
-    ] {
-        let signature = signature.iter().copied().collect();
-        let Some(&(addr, score)) = best_matches(xex, analysis, &signature, 1).first() else {
+    ];
+    for (name, hook, signatures) in versions {
+        let best = signatures
+            .iter()
+            .flat_map(|s| best_matches(xex, analysis, &s.iter().copied().collect(), 1))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((addr, score)) = best else {
             continue;
         };
         if score >= MIN_SIMILARITY {
