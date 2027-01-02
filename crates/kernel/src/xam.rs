@@ -592,14 +592,15 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             }
             0
         }
-        0x025C if a2 == 2 && a1 <= 1 => {
+        0x025C if a1 <= 1 && (a2 == 2 || a2 == 1 && matches!(a0, 0 | 0xFF)) => {
             // XamContentCreateEnumerator(user, device, content_type, flags, items_per_enumerate,
-            // buffer_size_ptr, handle_ptr) for downloadable content: the packages installed in
-            // the save folder (`content::install_dlc`), on any device or the hard drive.
+            // buffer_size_ptr, handle_ptr) for downloadable content, the packages installed in
+            // the save folder (`content::install_dlc`), and for the saved games of the one user:
+            // on any device or the hard drive.
             let mut left = rt
                 .vfs
                 .save_root()
-                .map(|root| content::list(root, rt.title_id(), 2))
+                .map(|root| content::list(root, rt.title_id(), a2))
                 .unwrap_or_default();
             left.reverse();
             let h = rt.insert_object(KernelObject::ContentEnumerator(Arc::new(Mutex::new(left))));

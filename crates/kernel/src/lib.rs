@@ -929,6 +929,35 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_game_is_enumerated_for_the_user_who_made_it() {
+        let root = test_save_root("savelist");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let (size, handle) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 4]));
+        let (buf, returned) = (guest_bytes(&rt, &[0; 0x134]), guest_bytes(&rt, &[0; 4]));
+        // XamContentCreateEnumerator(user, device, type, 0, 1 a call, size_ptr, handle_ptr), then
+        // XamEnumerate(handle, 0, buffer, size, returned_ptr, no overlapped).
+        let mut first = |user: u32, content_type: u32| {
+            let args = [user, 1, content_type, 0, 1, size, handle];
+            ctx.r[3..10].copy_from_slice(&args.map(u64::from));
+            rt.handle_import(&mut ctx, 1, 0x025C);
+            let args = [m.read_be_u32(handle), 0, buf, 0x134, returned, 0];
+            ctx.r[3..9].copy_from_slice(&args.map(u64::from));
+            rt.handle_import(&mut ctx, 1, 0x0250);
+            (ctx.r[3] == 0).then(|| m.read_bytes(buf, 0x134))
+        };
+        assert_eq!(first(0, 1), None, "nothing saved yet");
+        let data = guest_content_data(&rt, "savegame");
+        let (mut saving, save) = (CpuContext::default(), guest_bytes(&rt, b"save\0"));
+        saving.r[1] = rt.memory.alloc_system(0x100, 16).unwrap().into();
+        assert_eq!(content_create(&rt, &mut saving, save, data, 2), (0, 1));
+        assert_eq!(first(0, 1), Some(m.read_bytes(data, 0x134)));
+        assert!(first(0xFF, 1).is_some(), "any user");
+        assert_eq!(first(1, 1), None, "nobody else is signed in");
+        assert_eq!(first(0, 2), None, "a saved game is no add-on");
+    }
+
+    #[test]
     fn a_directory_search_keeps_its_pattern() {
         let root = test_save_root("dirpattern");
         let (rt, mut ctx) = runtime_with_saves(&root);
