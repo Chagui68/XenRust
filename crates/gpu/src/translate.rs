@@ -913,7 +913,7 @@ impl Gen<'_> {
         let _ = writeln!(w, "      if pc >= {blocks}u {{ pc = {END}u; }}\n  }}");
         if pixel {
             w.push_str("  if !alpha_pass(oc[0].w, input.pos.xy) { discard; }\n");
-            w.push_str("  var out: PsOut;\n  out.c0 = oc[0];\n  out.c1 = oc[1];\n  out.c2 = oc[2];\n  out.c3 = oc[3];\n");
+            w.push_str("  var out: PsOut;\n  out.c0 = oc[0] * draw.bright.x;\n  out.c1 = oc[1] * draw.bright.y;\n  out.c2 = oc[2] * draw.bright.z;\n  out.c3 = oc[3] * draw.bright.w;\n");
             if self.writes_depth {
                 w.push_str("  out.depth = odepth.x;\n");
             }
@@ -1094,6 +1094,8 @@ struct Draw {
   biased: vec4<u32>,
   // What each multiplies its samples by.
   scale: array<vec4<f32>, 8>,
+  // What each render target multiplies its colours by.
+  bright: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
