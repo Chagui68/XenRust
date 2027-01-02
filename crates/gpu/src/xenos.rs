@@ -46,6 +46,8 @@ const SQ_CONTEXT_MISC: usize = 0x2181;
 const PA_SU_POINT_SIZE: usize = 0x2280;
 const PA_SU_POINT_MINMAX: usize = 0x2281;
 const PA_SU_LINE_CNTL: usize = 0x2282;
+/// Slope and offset for front faces, then for back faces.
+const PA_SU_POLY_OFFSET: usize = 0x2380;
 const RB_COPY_CONTROL: usize = 0x2318;
 const RB_COPY_DEST_BASE: usize = 0x2319;
 const RB_COPY_DEST_PITCH: usize = 0x231A;
@@ -302,6 +304,27 @@ pub fn ndc_transform(regs: &[u32], width: u32, height: u32) -> ([f32; 4], [f32; 
             0.0,
         ],
     )
+}
+
+/// How far a draw's depth is moved: with its slope, for one step of a pixel, and always.
+/// Games draw things twice this way, or shadows, without the two fighting for the same depth.
+fn depth_offset(regs: &[u32], prim: u32) -> (f32, f32) {
+    let mode = regs[PA_SU_SC_MODE_CNTL];
+    let on = |bit: u32| (mode >> bit) & 1 != 0;
+    // Bits 0 and 1 cull front and back faces, 11 and 12 move them, and 13 what has no faces.
+    // shortcut: with both faces drawn and moved differently, all go as the front faces, or as the
+    // back ones if the front ones aren't moved.
+    let front_moves = regs[PA_SU_POLY_OFFSET] | regs[PA_SU_POLY_OFFSET + 1] != 0;
+    let back = match prim {
+        1..=3 | 8 if on(13) => 0,
+        1..=3 | 8 => return (0.0, 0.0),
+        _ if on(11) && !on(0) && (front_moves || !on(12) || on(1)) => 0,
+        _ if on(12) && !on(1) => 2,
+        _ => return (0.0, 0.0),
+    };
+    let value = |i: usize| f32::from_bits(regs[PA_SU_POLY_OFFSET + back + i]);
+    // The slope is for a 16th of a pixel.
+    (value(0) / 16.0, value(1))
 }
 
 /// How many draws and resolves ran, and why the others did not.
@@ -728,6 +751,8 @@ pub struct PipelineKey {
     /// `PA_SU_SC_MODE_CNTL` bits 0-2: cull front, cull back, clockwise front face. Bit 3 is
     /// `PA_CL_CLIP_CNTL`'s bit 16: no clipping.
     pub faces: u32,
+    /// How far depth is moved with its slope, as f32 bits.
+    pub slope: u32,
     /// The second render target's format, blend and write mask, for a draw that writes it.
     pub second: Option<(wgpu::TextureFormat, u32, u32)>,
 }
@@ -1829,6 +1854,8 @@ impl XenosRenderer {
             blend: blend_norm,
             mask,
             faces: faces_norm,
+            // A pixel is several of the target's with multisampling.
+            slope: (depth_offset(regs, call.prim).0 * sx.max(sy) as f32).to_bits(),
             second,
         };
         let pipeline = self.pipeline(key, &vs_mod, &ps_mod, &program, true);
@@ -2055,7 +2082,8 @@ impl XenosRenderer {
         }
         self.stats.vertex_bytes += (self.vdata_stage.len() - vdata_draw_start) as u64;
         // Guest pixels cover the whole target; each one is sx x sy samples.
-        let (scale, offset) = ndc_transform(regs, pitch, RT_HEIGHT / sy);
+        let (scale, mut offset) = ndc_transform(regs, pitch, RT_HEIGHT / sy);
+        offset[3] = depth_offset(regs, call.prim).1;
         for i in 0..4 {
             d[136 + i] = scale[i].to_bits();
             d[140 + i] = offset[i].to_bits();
@@ -4898,7 +4926,10 @@ fn make_pipeline(
                 wgpu::CompareFunction::Always
             }),
             stencil: stencil_state(dc, key.stencil_mask),
-            bias: Default::default(),
+            bias: wgpu::DepthBiasState {
+                slope_scale: f32::from_bits(key.slope),
+                ..Default::default()
+            },
         }),
         multisample: Default::default(),
         multiview_mask: None,
@@ -8468,6 +8499,90 @@ mod tests {
         // alpha passes the thresholds 0.5 and 0.25 of the odd column only.
         assert_eq!(red_after(0.5, 0b11_10_01_00), [0, 255, 0, 255], "dithered");
         assert_eq!(red_after(1.0, 0xAA), [255; 4], "opaque");
+    }
+
+    #[test]
+    fn a_depth_offset_moves_what_the_registers_name() {
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        for (i, v) in [48.0f32, 0.002, 16.0, 0.001].iter().enumerate() {
+            r[PA_SU_POLY_OFFSET + i] = v.to_bits();
+        }
+        let (front, back, none) = ((3.0, 0.002), (1.0, 0.001), (0.0, 0.0));
+        let (triangles, points, rects) = (4, 1, 8);
+        for (mode, prim, want) in [
+            (0, triangles, none),
+            (1 << 11, triangles, front),
+            (1 << 12, triangles, back),
+            (3 << 11, triangles, front),
+            // With the front or the back faces culled.
+            (3 << 11 | 1, triangles, back),
+            (3 << 11 | 2, triangles, front),
+            (1 << 11 | 1, triangles, none),
+            // These have no faces.
+            (3 << 11, points, none),
+            (1 << 13, points, front),
+            (1 << 13, rects, front),
+            (1 << 13, triangles, none),
+        ] {
+            r[PA_SU_SC_MODE_CNTL] = mode;
+            assert_eq!(depth_offset(&r, prim), want, "mode {mode:X}, prim {prim}");
+        }
+    }
+
+    #[test]
+    fn a_draw_with_a_depth_offset_wins_over_the_same_depth() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        r[RB_DEPTH_INFO] = 0x100;
+        // The depth at the triangle's left and at its right, then the slope and the offset.
+        for (left, right, slope, offset, wins) in [
+            (0.5f32, 0.5f32, 0.0f32, 0.0f32, false),
+            (0.5, 0.5, 0.0, 0.0001, true),
+            (0.5, 0.5, 0.0, -0.0001, false),
+            // At the ends of the range nothing is moved out of the picture.
+            (1.0, 1.0, 0.0, 0.0001, true),
+            (0.0, 0.0, 0.0, -0.0001, true),
+            // Without a slope nothing is moved with it.
+            (0.5, 0.5, 48.0, 0.0, false),
+            (0.25, 0.75, 48.0, 0.0, true),
+            (0.25, 0.75, -48.0, 0.0, false),
+        ] {
+            // Black at that depth, whatever was there, then red where it is nearer (greater).
+            let nearer = if left == right && left != 0.5 {
+                0x76
+            } else {
+                0x46
+            };
+            for (red, control, mode) in [(0.0f32, 0x76, 0), (1.0, nearer, 3 << 11)] {
+                for (i, z) in [left, right, left].into_iter().enumerate() {
+                    let at = vb + i as u32 * 32;
+                    mem.write_be_u32(at + 8, z.to_bits());
+                    mem.write_be_u32(at + 16, red.to_bits());
+                }
+                r[RB_DEPTHCONTROL] = control;
+                r[PA_SU_SC_MODE_CNTL] = mode;
+                r[PA_SU_POLY_OFFSET] = slope.to_bits();
+                r[PA_SU_POLY_OFFSET + 1] = offset.to_bits();
+                gpu.draw(&r, &mem, &call, &vs, &ps);
+            }
+            let dest = mem.alloc_physical(0x2000, 0x1000).expect("dest");
+            let dest = GuestMemory::virtual_to_physical(dest);
+            r[RB_DEPTHCONTROL] = 0;
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+            gpu.sync_resolves(&mem);
+            let red = texel_at(&mem, dest, 4, 4)[0] == 255;
+            assert_eq!(
+                red, wins,
+                "{left} to {right}, slope {slope}, offset {offset}"
+            );
+        }
     }
 
     #[test]
