@@ -62,7 +62,12 @@ pub struct Translated {
     pub has_memexport: bool,
     /// Compute-shader WGSL capturing every `MEMEXPORT` write `(eA, eM#, slot, mask)`.
     pub memexport_wgsl: Option<String>,
+    /// The most `MEMEXPORT` writes one vertex makes.
+    pub memexport_writes: u32,
 }
+
+/// `memexport_writes` of a shader that may repeat them: five for each of two exports.
+const MEMEXPORT_WRITES: u32 = 10;
 
 pub fn translate(stage: ShaderStage, dwords: &[u32]) -> Translated {
     translate_flat(stage, dwords, 0)
@@ -86,12 +91,27 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
         writes_depth: false,
         writes_second: false,
         has_memexport,
+        at: 0,
+        memexports: Vec::new(),
         prev_vfetch: VertexFetch::default(),
     };
     for (i, cf) in cfs.iter().enumerate() {
+        g.at = i as u32;
         g.cf(i as u32, *cf);
     }
-    g.finish(cfs.len())
+    let repeats = |i: u32, cf: &Cf| match *cf {
+        Cf::LoopEnd { address, .. } | Cf::Jump { address, .. } => {
+            (g.memexports.iter()).any(|&at| (address..=i).contains(&at))
+        }
+        Cf::Call { .. } => true,
+        _ => false,
+    };
+    let writes = if cfs.iter().enumerate().any(|(i, cf)| repeats(i as u32, cf)) {
+        MEMEXPORT_WRITES
+    } else {
+        g.memexports.len() as u32
+    };
+    g.finish(cfs.len(), writes)
 }
 
 /// `pc` value that ends the shader.
@@ -132,6 +152,9 @@ struct Gen<'a> {
     writes_depth: bool,
     writes_second: bool,
     has_memexport: bool,
+    /// The CF instruction being translated, and those of the `MEMEXPORT` writes so far.
+    at: u32,
+    memexports: Vec<u32>,
     prev_vfetch: VertexFetch,
 }
 
@@ -787,6 +810,7 @@ impl Gen<'_> {
                     self.line("me_ea_ok = true;");
                 }
             } else {
+                self.memexports.push(self.at);
                 let slot = alu.vector_dest - 33;
                 let dst = format!("me_data[{slot}]");
                 self.masked_store(&dst, "v", vmask);
@@ -843,7 +867,7 @@ impl Gen<'_> {
     }
 
     /// The shader around the `blocks` CF instructions of the body.
-    fn finish(self, blocks: usize) -> Translated {
+    fn finish(self, blocks: usize, memexport_writes: u32) -> Translated {
         let mut w = String::new();
         w.push_str(PRELUDE);
         let pixel = self.is_pixel();
@@ -960,6 +984,7 @@ impl Gen<'_> {
             writes_second: self.writes_second,
             has_memexport: self.has_memexport,
             memexport_wgsl,
+            memexport_writes,
         }
     }
 }
@@ -1835,6 +1860,7 @@ mod tests {
         dw.extend_from_slice(&mov(36, 2, true));
         let t = translate(ShaderStage::Vertex, &dw);
         assert!(t.has_memexport);
+        assert_eq!(t.memexport_writes, 2, "eM0 and eM3");
         validate(&t);
         let cs = t.memexport_wgsl.as_deref().expect("compute wgsl");
         let module = naga::front::wgsl::parse_str(cs)
@@ -1846,6 +1872,16 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}\n{cs}"));
+
+        // The same in a loop: LOOP_START and the ALLOC, EXEC and LOOP_END, EXEC_END of nothing.
+        let pair = |a: (u32, u32), b: (u32, u32)| [a.0, a.1 | b.0 << 16, b.0 >> 16 | b.1 << 16];
+        let mut looped = Vec::new();
+        looped.extend(pair((4, 7 << 12), (2, 12 << 12 | 3 << 9)));
+        looped.extend(pair((3 | 3 << 12, 1 << 12), (1, 8 << 12)));
+        looped.extend(pair((0, 2 << 12), (0, 0)));
+        looped.extend_from_slice(&dw[3..]);
+        let looped = translate(ShaderStage::Vertex, &looped);
+        assert_eq!(looped.memexport_writes, MEMEXPORT_WRITES);
 
         // Also validate real Kinect Sports MEMEXPORT shaders when the local corpus is present.
         let ks_dir =

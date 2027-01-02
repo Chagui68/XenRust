@@ -1066,6 +1066,7 @@ impl XenosRenderer {
                     writes_second: false,
                     has_memexport: false,
                     memexport_wgsl: None,
+                    memexport_writes: 0,
                 }),
             ),
             programs: HashMap::new(),
@@ -2731,8 +2732,8 @@ impl XenosRenderer {
         let samplers = samplers.map(|s| (s.binding, self.sampler(regs, s).0));
         let samplers: Vec<_> = samplers.collect();
 
-        // Up to five writes for each of two exports a vertex.
-        let out = 16 + (indices.len() * 10) as u64 * MEMEXPORT_RECORD;
+        let writes = indices.len() as u64 * u64::from(vs_t.memexport_writes);
+        let out = 16 + writes.max(1) * MEMEXPORT_RECORD;
         let input = self.memexport_stage.len() + vdata.len() + indices.len() * 4;
         if (input + CONSTS_STRIDE + DRAW_SIZE) as u64 > MAX_MEMEXPORT_BYTES
             || self.memexports.last().map_or(0, |m| m.out.end) + out > MAX_MEMEXPORT_BYTES
@@ -5308,6 +5309,76 @@ fn memexport_elem_bytes(format: u32) -> Option<usize> {
     })
 }
 
+/// Exported elements that lie one after another in a page of guest memory, written in one go.
+struct ExportRun {
+    at: u32,
+    len: usize,
+    bytes: [u8; 4096],
+}
+
+impl Default for ExportRun {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            len: 0,
+            bytes: [0; 4096],
+        }
+    }
+}
+
+impl ExportRun {
+    /// Whether `size` bytes at `va` come next, in the same page, and there is room for them: a run
+    /// whose first element lies over two pages is longer than the second.
+    fn goes_on_with(&self, va: u32, size: usize) -> bool {
+        let end = self.at + self.len as u32;
+        let in_page = end & 0xFFF != 0 && (end & 0xFFF) as usize + size <= 4096;
+        self.len > 0 && va == end && in_page && self.len + size <= self.bytes.len()
+    }
+
+    fn write(&mut self, mem: &GuestMemory) {
+        if let 8 = self.len {
+            mem.write_be_u64(
+                self.at,
+                u64::from_be_bytes(self.bytes[..8].try_into().unwrap()),
+            );
+        } else {
+            let _ = mem.write_bytes(self.at, &self.bytes[..self.len]);
+        }
+        self.len = 0;
+    }
+}
+
+/// A memexport stream constant (`xe_gpu_memexport_stream_t`), taken apart.
+#[derive(Clone, Copy)]
+struct ExportStream {
+    base_phys: u32,
+    index_count: u32,
+    endian: u32,
+    format: u32,
+    num_format: u32,
+    red_blue_swap: bool,
+    elem_bytes: usize,
+}
+
+impl ExportStream {
+    fn new(ea: [u32; 4]) -> Option<Self> {
+        // Its magic tags (`const_0x1 == 1`, `const_0x96 == 0x96`).
+        if (ea[0] >> 30) != 1 || (ea[1] >> 23) != 0x96 || (ea[3] >> 23) != 0x96 {
+            return None;
+        }
+        let format = (ea[2] >> 8) & 0x3F;
+        Some(Self {
+            base_phys: ((ea[0] & 0x3FFF_FFFF) << 2) & 0x1FFF_FFFF,
+            index_count: ea[3] & 0x007F_FFFF,
+            endian: ea[2] & 7,
+            format,
+            num_format: (ea[2] >> 16) & 7,
+            red_blue_swap: ((ea[2] >> 19) & 1) != 0,
+            elem_bytes: memexport_elem_bytes(format)?,
+        })
+    }
+}
+
 /// Applies `MEMEXPORT` records (`48` bytes each: `ea: [u32; 4]`, `data: [f32; 4]`, `meta: [u32; 4]`)
 /// directly to `GuestMemory`, returning the physical address span `(min_lo, max_hi)` written, and
 /// where the first one went that is in none of `streams`.
@@ -5322,6 +5393,14 @@ fn apply_memexport_records(
     let mut max_hi = 0u32;
     let mut wrote_any = false;
     let mut buf = [0u8; 16];
+    // What is not in guest memory yet, and the one of `streams` that the last record went to.
+    let mut run = ExportRun::default();
+    let mut inside = (1, 0);
+    // The stream of the record before, taken apart: nearly always this one's too.
+    let mut last_ea = [0; 4];
+    let mut stream = None;
+    // A page of physical memory and where it is: most writes go to the page of the one before.
+    let mut page = (u32::MAX, 0);
     for rec in bytes.as_chunks::<48>().0.iter().take(count) {
         let u = |i: usize| u32::from_le_bytes(rec[4 * i..4 * i + 4].try_into().unwrap());
         let f = |i: usize| f32::from_bits(u(i));
@@ -5332,31 +5411,40 @@ fn apply_memexport_records(
         if write_mask == 0 {
             continue;
         }
-        // Validate Xenos `xe_gpu_memexport_stream_t` magic tags (`const_0x1 == 1`, `const_0x96 == 0x96`).
-        if (ea[0] >> 30) != 1 || (ea[1] >> 23) != 0x96 || (ea[3] >> 23) != 0x96 {
-            continue;
+        // Its low bits are the record's own place in the stream.
+        let constant = [ea[0], ea[1] & !0x007F_FFFF, ea[2], ea[3]];
+        if constant != last_ea {
+            (last_ea, stream) = (constant, ExportStream::new(ea));
         }
+        let Some(ExportStream {
+            base_phys,
+            index_count,
+            endian,
+            format,
+            num_format,
+            red_blue_swap,
+            elem_bytes,
+        }) = stream
+        else {
+            continue;
+        };
         let elem_idx = (ea[1] & 0x007F_FFFF).saturating_add(slot);
-        let index_count = ea[3] & 0x007F_FFFF;
         if elem_idx >= index_count {
             continue;
         }
-        let endian = ea[2] & 7;
-        let format = (ea[2] >> 8) & 0x3F;
-        let num_format = (ea[2] >> 16) & 7;
-        let red_blue_swap = ((ea[2] >> 19) & 1) != 0;
-        let Some(elem_bytes) = memexport_elem_bytes(format) else {
-            continue;
-        };
-        let base_phys = ((ea[0] & 0x3FFF_FFFF) << 2) & 0x1FFF_FFFF;
         let Some(byte_off) = elem_idx.checked_mul(elem_bytes as u32) else {
             continue;
         };
         let phys = base_phys.wrapping_add(byte_off);
-        let va = mem.physical_to_virtual(phys);
-        if !mem.is_committed(va) || !mem.is_committed(va.wrapping_add(elem_bytes as u32 - 1)) {
-            continue;
+        let last = phys.wrapping_add(elem_bytes as u32 - 1);
+        if page.0 != phys >> 12 || page.0 != last >> 12 {
+            let va = mem.physical_to_virtual(phys);
+            if !mem.is_committed(va) || !mem.is_committed(va.wrapping_add(elem_bytes as u32 - 1)) {
+                continue;
+            }
+            page = (phys >> 12, va & !0xFFF);
         }
+        let va = page.1 + (phys & 0xFFF);
 
         if red_blue_swap {
             data.swap(0, 2);
@@ -5365,107 +5453,133 @@ fn apply_memexport_records(
             write_mask = (write_mask & !0b0101) | (b0 << 2) | b2;
         }
 
-        let elem = &mut buf[..elem_bytes];
-        mem.read_bytes_into(va, elem);
-        swap_endian_128(elem, endian);
+        let whole = format == 37 && write_mask & 3 == 3 && endian == 2;
+        if whole {
+            // Two floats, byte-swapped: most of what Your Shape: Fitness Evolved exports.
+            let [x, y] = [0, 1].map(|c: usize| data[c].to_bits().swap_bytes());
+            buf[..8].copy_from_slice(&(u64::from(y) << 32 | u64::from(x)).to_le_bytes());
+        } else {
+            let elem = &mut buf[..elem_bytes];
+            // Two halves or floats the shader gives both of leave nothing of what was there.
+            if !(matches!(format, 25 | 31 | 37) && write_mask & 3 == 3
+                || format == 38 && write_mask == 15)
+            {
+                run.write(mem);
+                mem.read_bytes_into(va, elem);
+                swap_endian_128(elem, endian);
+            }
 
-        match format {
-            2 => {
-                if write_mask & 1 != 0 {
-                    elem[0] = pack_int_component(data[0], 8, num_format) as u8;
-                }
-            }
-            10 => {
-                for c in 0..2 {
-                    if write_mask & (1 << c) != 0 {
-                        elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+            match format {
+                2 => {
+                    if write_mask & 1 != 0 {
+                        elem[0] = pack_int_component(data[0], 8, num_format) as u8;
                     }
                 }
-            }
-            6 | 14 => {
-                for c in 0..4 {
-                    if write_mask & (1 << c) != 0 {
-                        elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+                10 => {
+                    for c in 0..2 {
+                        if write_mask & (1 << c) != 0 {
+                            elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+                        }
                     }
                 }
-            }
-            7 => {
-                let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
-                let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
-                for (c, &(off, bits)) in specs.iter().enumerate() {
-                    if write_mask & (1 << c) != 0 {
-                        let m = ((1u32 << bits) - 1) << off;
-                        let v = pack_int_component(data[c], bits, num_format);
-                        w = (w & !m) | ((v << off) & m);
+                6 | 14 => {
+                    for c in 0..4 {
+                        if write_mask & (1 << c) != 0 {
+                            elem[c] = pack_int_component(data[c], 8, num_format) as u8;
+                        }
                     }
                 }
-                elem[0..4].copy_from_slice(&w.to_le_bytes());
-            }
-            16 | 17 => {
-                let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
-                let specs = if format == 16 {
-                    [(0u32, 11u32), (11, 11), (22, 10)]
-                } else {
-                    [(0u32, 10u32), (10, 11), (21, 11)]
-                };
-                for (c, &(off, bits)) in specs.iter().enumerate() {
-                    if write_mask & (1 << c) != 0 {
-                        let m = ((1u32 << bits) - 1) << off;
-                        let v = pack_int_component(data[c], bits, num_format);
-                        w = (w & !m) | ((v << off) & m);
+                7 => {
+                    let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
+                    let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
+                    for (c, &(off, bits)) in specs.iter().enumerate() {
+                        if write_mask & (1 << c) != 0 {
+                            let m = ((1u32 << bits) - 1) << off;
+                            let v = pack_int_component(data[c], bits, num_format);
+                            w = (w & !m) | ((v << off) & m);
+                        }
+                    }
+                    elem[0..4].copy_from_slice(&w.to_le_bytes());
+                }
+                16 | 17 => {
+                    let mut w = u32::from_le_bytes(elem[0..4].try_into().unwrap());
+                    let specs = if format == 16 {
+                        [(0u32, 11u32), (11, 11), (22, 10)]
+                    } else {
+                        [(0u32, 10u32), (10, 11), (21, 11)]
+                    };
+                    for (c, &(off, bits)) in specs.iter().enumerate() {
+                        if write_mask & (1 << c) != 0 {
+                            let m = ((1u32 << bits) - 1) << off;
+                            let v = pack_int_component(data[c], bits, num_format);
+                            w = (w & !m) | ((v << off) & m);
+                        }
+                    }
+                    elem[0..4].copy_from_slice(&w.to_le_bytes());
+                }
+                24 | 25 | 29 | 26 | 28 => {
+                    let n = elem_bytes / 2;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = pack_int_component(data[c], 16, num_format) as u16;
+                            elem[2 * c..2 * c + 2].copy_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
-                elem[0..4].copy_from_slice(&w.to_le_bytes());
-            }
-            24 | 25 | 29 | 26 | 28 => {
-                let n = elem_bytes / 2;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = pack_int_component(data[c], 16, num_format) as u16;
-                        elem[2 * c..2 * c + 2].copy_from_slice(&v.to_le_bytes());
+                30..=32 => {
+                    let n = elem_bytes / 2;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let h = f32_to_half(data[c]);
+                            elem[2 * c..2 * c + 2].copy_from_slice(&h.to_le_bytes());
+                        }
                     }
                 }
-            }
-            30..=32 => {
-                let n = elem_bytes / 2;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let h = f32_to_half(data[c]);
-                        elem[2 * c..2 * c + 2].copy_from_slice(&h.to_le_bytes());
+                33..=35 => {
+                    let n = elem_bytes / 4;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = pack_int_component(data[c], 32, num_format);
+                            elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
-            }
-            33..=35 => {
-                let n = elem_bytes / 4;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = pack_int_component(data[c], 32, num_format);
-                        elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                36 | 37 | 57 | 38 => {
+                    let n = elem_bytes / 4;
+                    for c in 0..n {
+                        if write_mask & (1 << c) != 0 {
+                            let v = data[c].to_bits();
+                            elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
+                _ => continue,
             }
-            36 | 37 | 57 | 38 => {
-                let n = elem_bytes / 4;
-                for c in 0..n {
-                    if write_mask & (1 << c) != 0 {
-                        let v = data[c].to_bits();
-                        elem[4 * c..4 * c + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-            _ => continue,
+
+            swap_endian_128(elem, endian);
         }
-
-        swap_endian_128(elem, endian);
-        let _ = mem.write_bytes(va, elem);
+        if !run.goes_on_with(va, elem_bytes) {
+            run.write(mem);
+            run.at = va;
+        }
+        if whole {
+            run.bytes[run.len..run.len + 8].copy_from_slice(&buf[..8]);
+        } else {
+            run.bytes[run.len..run.len + elem_bytes].copy_from_slice(&buf[..elem_bytes]);
+        }
+        run.len += elem_bytes;
         let end = phys.saturating_add(elem_bytes as u32);
         min_lo = min_lo.min(phys);
         max_hi = max_hi.max(end);
-        if stray.is_none() && !streams.iter().any(|&(lo, hi)| lo <= phys && end <= hi) {
-            stray = Some(phys);
+        if stray.is_none() && !(inside.0 <= phys && end <= inside.1) {
+            match streams.iter().find(|s| s.0 <= phys && end <= s.1) {
+                Some(s) => inside = *s,
+                None => stray = Some(phys),
+            }
         }
         wrote_any = true;
     }
+    run.write(mem);
     (wrote_any.then_some((min_lo, max_hi)), stray)
 }
 
@@ -10140,6 +10254,22 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_exports_has_room_for_an_element_over_two_pages() {
+        for size in [4, 8, 12, 16] {
+            // From a page's start, as a game exports them: 12 bytes don't divide a page.
+            let mut run = ExportRun::default();
+            for va in (0x1000..0x4000).step_by(size) {
+                if !run.goes_on_with(va, size) {
+                    run.at = va;
+                    run.len = 0;
+                }
+                run.bytes[run.len..run.len + size].fill(1);
+                run.len += size;
+            }
+        }
+    }
+
+    #[test]
     fn memexports_run_together_unless_one_reads_what_another_writes() {
         let Some((mut cp, mem, buf, _)) = memexport_rig(false) else {
             return;
@@ -10362,6 +10492,60 @@ mod tests {
         for i in 0..7 {
             assert_eq!(mem.read_be_u32(buf + i * 16), 1.0f32.to_bits());
         }
+    }
+
+    #[test]
+    fn exported_records_land_in_their_order_wherever_they_go() {
+        // Runs, jumps back, a run over the end of a page, parts of an element, two streams.
+        let mem = GuestMemory::new().expect("guest memory");
+        let base = mem.alloc_physical(0x4000, 0x1000).unwrap();
+        let phys = base & 0x1FFF_FFFF;
+        let stream = |at: u32, format: u32| {
+            [
+                1 << 30 | at >> 2,
+                0x96 << 23,
+                7 << 16 | format << 8 | 2,
+                0x96 << 23 | 0x1000,
+            ]
+        };
+        let (pairs, words) = (stream(phys, 37), stream(phys + 0x2000, 36));
+        let mut said: Vec<([u32; 4], u32, [f32; 2], u32)> = Vec::new();
+        for i in (0..600).chain(100..140).chain([5, 4, 3]) {
+            said.push((pairs, i, [said.len() as f32, i as f32], 15));
+            if i % 7 == 0 {
+                said.push((words, i, [0.5 + i as f32, 0.0], 15));
+                said.push((pairs, i, [0.0, -1.0], 2));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut expect = std::collections::BTreeMap::new();
+        for &(ea, i, [x, y], mask) in &said {
+            let ea = [ea[0], ea[1] | i, ea[2], ea[3]];
+            let meta = [0, mask, 0, 0];
+            let data = [x, y, 0.0, 0.0].map(f32::to_bits);
+            bytes.extend(
+                ea.iter()
+                    .chain(&data)
+                    .chain(&meta)
+                    .flat_map(|v| v.to_le_bytes()),
+            );
+            if ea[2] == words[2] {
+                expect.insert(base + 0x2000 + 4 * i, x);
+            } else {
+                if mask & 1 != 0 {
+                    expect.insert(base + 8 * i, x);
+                }
+                expect.insert(base + 8 * i + 4, y);
+            }
+        }
+        let streams = [(phys, phys + 0x2000), (phys + 0x2000, phys + 0x4000)];
+        let (span, stray) = apply_memexport_records(&mem, &bytes, said.len(), &streams);
+        assert_eq!((span, stray), (Some((phys, phys + 0x2000 + 4 * 596)), None));
+        for (at, v) in expect {
+            assert_eq!(f32::from_bits(mem.read_be_u32(at)), v, "{at:08X}");
+        }
+        let (_, stray) = apply_memexport_records(&mem, &bytes, said.len(), &streams[..1]);
+        assert_eq!(stray, Some(phys + 0x2000));
     }
 
     #[test]
