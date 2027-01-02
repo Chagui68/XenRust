@@ -569,11 +569,73 @@ pub fn d24_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A half as the console's textures have it: without infinity, so the largest is about 131,008.
+fn xenos_half(h: u16) -> f32 {
+    if h & 0x7C00 == 0x7C00 {
+        2.0 * half_to_f32(h - 0x400)
+    } else {
+        half_to_f32(h)
+    }
+}
+
+/// The floating point formats as RGBA32 floats (little-endian), where `to_rgba8` keeps only what is
+/// between 0 and 1. Your Shape: Fitness Evolved 2012 keeps the places in a mesh in a texture.
+pub fn float_to_rgba32f(data: &[u8], t: &TextureFetch) -> Option<Vec<u8>> {
+    // Halves or not, and how many a texel has.
+    let (half, n) = match t.format {
+        30..=32 => (true, 1 << (t.format - 30)),
+        36..=38 => (false, 1 << (t.format - 36)),
+        _ => return None,
+    };
+    let (w, h, layers) = (t.width as usize, t.height as usize, t.layers() as usize);
+    let mut out = vec![0u8; w * h * layers * 16];
+    let decode = |rows: std::ops::Range<u32>, out: &mut [u8]| {
+        let first = rows.start as usize;
+        for_each_block_of(data, t, rows, |(x, _), y, z, b| {
+            // Missing ones repeat the last, as in `texel`.
+            let texel = std::array::from_fn(|i: usize| {
+                let i = i.min(n - 1);
+                if half {
+                    xenos_half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
+                } else {
+                    f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+                }
+            });
+            let px = swizzle(texel, t.swizzle, 0.0, 1.0).map(f32::to_le_bytes);
+            out[((z * h + y - first) * w + x) * 16..][..16].copy_from_slice(px.as_flattened());
+        });
+    };
+    // Large ones in strips on several threads, as in `to_rgba8`.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if layers == 1 && w * h >= 65_536 && threads > 1 {
+        let strip = h.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (i, out) in out.chunks_mut(strip * w * 16).enumerate() {
+                let (rows, decode) = ((i * strip) as u32..((i + 1) * strip) as u32, &decode);
+                scope.spawn(move || decode(rows, out));
+            }
+        });
+    } else {
+        decode(0..u32::MAX, &mut out);
+    }
+    Some(out)
+}
+
 /// Calls `f((x, block width), y, z, little-endian bytes)` for each block of the base level of `t`
 /// inside `data`; `None` for formats without a known block size.
 fn for_each_block(
     data: &[u8],
     t: &TextureFetch,
+    f: impl FnMut((usize, usize), usize, usize, &[u8]),
+) -> Option<()> {
+    for_each_block_of(data, t, 0..u32::MAX, f)
+}
+
+/// [`for_each_block`] for the `rows` of blocks only.
+fn for_each_block_of(
+    data: &[u8],
+    t: &TextureFetch,
+    rows: std::ops::Range<u32>,
     mut f: impl FnMut((usize, usize), usize, usize, &[u8]),
 ) -> Option<()> {
     let (bw, bpb_log2) = t.block()?;
@@ -591,7 +653,7 @@ fn for_each_block(
         } else {
             0
         };
-        for by in 0..t.height.div_ceil(bw) {
+        for by in rows.start..rows.end.min(t.height.div_ceil(bw)) {
             for bx in 0..t.width.div_ceil(bw) {
                 let (gx, gy) = (bx + ox, by + oy);
                 let off = match (t.dimension, t.tiled) {
@@ -991,6 +1053,55 @@ mod tests {
             let t = TextureFetch::decode([0, format, 0, 0, 0, 1 << 9]);
             assert_eq!(t.format, plain, "format {format}");
         }
+    }
+
+    #[test]
+    fn float_textures_keep_what_is_below_zero_and_above_one() {
+        let row = [-1.5f32, 319.0, 0.25, 1000.0];
+        let half = |v: f32| match v {
+            -1.5 => 0xBE00u16,
+            319.0 => 0x5CFC,
+            0.25 => 0x3400,
+            _ => 0x63D0,
+        };
+        // The format, its endian swap and how many of the four a texel has.
+        for (format, endian, n) in [
+            (30, 1, 1),
+            (31, 1, 2),
+            (32, 1, 4),
+            (36, 2, 1),
+            (37, 2, 2),
+            (38, 2, 4),
+        ] {
+            let mut data = vec![0u8; 256];
+            for (i, v) in row.iter().enumerate() {
+                if format < 36 {
+                    data[2 * i..2 * i + 2].copy_from_slice(&half(*v).to_be_bytes());
+                } else {
+                    data[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+            let t =
+                TextureFetch::decode([2 | 1 << 22, format | endian << 6, 0, 0x688 << 1, 0, 1 << 9]);
+            let got = float_to_rgba32f(&data, &t).expect("floats");
+            let want: Vec<u8> = (0..4usize)
+                .flat_map(|i| row[i.min(n - 1)].to_le_bytes())
+                .collect();
+            assert_eq!(got, want, "format {format}");
+        }
+        assert_eq!(float_to_rgba32f(&[0; 256], &argb_fetch(false, 1, 1)), None);
+        // A large one is decoded in strips: k_32_FLOAT, 256 x 259, each texel its own number.
+        let data: Vec<u8> = (0..256 * 259u32)
+            .flat_map(|i| (i as f32).to_be_bytes())
+            .collect();
+        let size = 255 | 258 << 13;
+        let t = TextureFetch::decode([2 | 8 << 22, 36 | 2 << 6, size, 0x688 << 1, 0, 1 << 9]);
+        let got = float_to_rgba32f(&data, &t).expect("floats");
+        let wrong = (got.as_chunks::<16>().0.iter().enumerate())
+            .find(|(i, px)| px[..] != [(*i as f32).to_le_bytes(); 4].concat());
+        assert_eq!((got.len(), wrong), (data.len() * 4, None));
+        let halves = [0x7BFF, 0x7C00, 0xFFFF, 0x0001].map(xenos_half);
+        assert_eq!(halves, [65504.0, 65536.0, -131_008.0, 2f32.powi(-24)]);
     }
 
     #[test]

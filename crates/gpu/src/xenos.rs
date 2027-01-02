@@ -3157,7 +3157,8 @@ impl XenosRenderer {
         self.tex_scratch.resize(len, 0);
         mem.read_bytes_into(va, &mut self.tex_scratch);
         let start = Instant::now();
-        // k_16 and k_24_8/k_24_8_FLOAT keep full precision where the device can filter floats.
+        // k_16, k_24_8/k_24_8_FLOAT and the float formats keep full precision where the device can
+        // filter floats.
         let (format, bpp, pixels) = match self
             .device
             .features()
@@ -3165,6 +3166,7 @@ impl XenosRenderer {
             .then(|| {
                 texture::k16_to_rgba32f(&self.tex_scratch, t)
                     .or_else(|| texture::d24_to_rgba32f(&self.tex_scratch, t))
+                    .or_else(|| texture::float_to_rgba32f(&self.tex_scratch, t))
             })
             .flatten()
         {
@@ -5634,8 +5636,8 @@ fn f32_to_half(f: f32) -> u16 {
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
     let man = b & 0x7F_FFFF;
-    if (b >> 23) & 0xFF == 0xFF {
-        return sign | 0x7C00 | if man != 0 { 0x200 } else { 0 };
+    if f.is_nan() {
+        return 0; // the console's halves have no such thing, and read it as a large number
     }
     if exp >= 31 {
         return sign | 0x7C00;
@@ -6164,6 +6166,32 @@ mod tests {
         gpu.sync_resolves(&mem);
         let want = texture::read_rgba8(&mem, &TextureFetch::decode(f)).expect("memory path");
         assert_eq!(texels, want, "same texels as the guest memory copy");
+    }
+
+    #[test]
+    fn a_float_texture_in_memory_keeps_what_is_above_one() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        if !(gpu.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            return;
+        }
+        let mem = GuestMemory::new().expect("guest memory");
+        let va = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+        mem.write_be_u32(va, 319.0f32.to_bits());
+        let fetch = [
+            2 | 1 << 22,
+            GuestMemory::virtual_to_physical(va) | 36 | 2 << 6, // k_32_FLOAT
+            3 | 3 << 13,
+            0x688 << 1,
+            0,
+            1 << 9,
+        ];
+        let texels = gpu.texels(&mem, fetch).expect("the texture");
+        assert_eq!(texels[..4], 319.0f32.to_le_bytes());
+        // One that is no number would be read as a large one.
+        assert_eq!(f32_to_half(f32::NAN), 0);
     }
 
     #[test]
