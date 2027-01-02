@@ -185,7 +185,12 @@ impl InputSystem {
     /// Queries controller `user_index` (`0..=3`, or `0xFF` for any connected controller).
     pub fn get_state(&mut self, user_index: u32) -> Result<ControllerState, u32> {
         let idx = if user_index == 0xFF { 0 } else { user_index };
-        let mut state = self.poll(idx)?;
+        let state = self.poll(idx)?;
+        Ok(self.with_presses(idx, state))
+    }
+
+    /// `state` of slot `idx` with what the script and the program press on slot 0.
+    fn with_presses(&mut self, idx: u32, mut state: ControllerState) -> ControllerState {
         if idx == 0 {
             state.gamepad.buttons |=
                 scripted_buttons(&self.script, self.start.elapsed().as_secs_f32());
@@ -204,7 +209,7 @@ impl InputSystem {
             }
             state.packet_number = state.packet_number.wrapping_add(*changes);
         }
-        Ok(state)
+        state
     }
 
     /// Presses `buttons` on the slot-0 pad for a quarter second, on top of what is held: from
@@ -508,7 +513,8 @@ mod tests {
             input.get_state(0).unwrap().gamepad.buttons & buttons::START,
             buttons::START
         );
-        assert!(input.get_state(3).is_err() || input.get_state(3).unwrap().gamepad.buttons == 0);
+        let idle = ControllerState::default();
+        assert_eq!(input.with_presses(1, idle), idle, "not on a second pad");
         input.pressed = Instant::now()
             .checked_sub(PRESS)
             .map(|at| (at, buttons::START));
