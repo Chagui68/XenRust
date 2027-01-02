@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use xenrust_audio::xma::XmaContextData;
 use xenrust_cpu::{CpuContext, GuestMemory};
 use xenrust_gpu::{
     SWAP_SIGNATURE, make_packet_type0, make_packet_type2, make_packet_type3, pm4_op, reg,
@@ -41,9 +42,73 @@ pub const KINECT_SPORTS_XBOXKRNL_ORDINALS: &[u16] = &[
     0x0355, 0x0357,
 ];
 
+/// The `XMA...` functions Your Shape: Fitness Evolved drives its music with. Other games write the
+/// decoder's contexts and registers themselves.
+pub const XMA_ORDINALS: &[u16] = &[
+    0x0225, 0x0227, 0x0228, 0x0229, 0x022A, 0x022B, 0x022C, 0x022D, 0x022E, 0x022F, 0x0230, 0x0231,
+];
+
 pub fn is_handled_ordinal(ordinal: u16) -> bool {
     JD2015_XBOXKRNL_ORDINALS.contains(&ordinal)
         || KINECT_SPORTS_XBOXKRNL_ORDINALS.contains(&ordinal)
+        || XMA_ORDINALS.contains(&ordinal)
+}
+
+/// One of [`XMA_ORDINALS`] on the context at `ptr`.
+fn xma_context(rt: &XenRuntime, ordinal: u16, ptr: u32, arg: u32) -> u32 {
+    let mem = &rt.memory;
+    let id = ptr.wrapping_sub(rt.xma_contexts) / 64;
+    if id >= xenrust_audio::MAX_XMA_CONTEXTS as u32 {
+        return status::INVALID_PARAMETER;
+    }
+    let mut c = XmaContextData::load(mem, ptr);
+    match ordinal {
+        // XMAInitializeContext(context, XMA_CONTEXT_INIT *)
+        0x0225 => {
+            let field = |i: u32| mem.read_be_u32(arg + 4 * i);
+            let physical = |i: u32| match field(i) {
+                0 => 0,
+                ptr => GuestMemory::virtual_to_physical(ptr),
+            };
+            rt.audio.apu.clear(mem, id, rt.xma_contexts);
+            (0..16).for_each(|i| mem.write_be_u32(ptr + 4 * i, 0));
+            c = XmaContextData {
+                input_buffer_0_ptr: physical(0),
+                input_buffer_0_packet_count: field(1),
+                input_buffer_1_ptr: physical(2),
+                input_buffer_1_packet_count: field(3),
+                input_buffer_read_offset: field(4),
+                output_buffer_ptr: physical(5),
+                output_buffer_block_count: field(6),
+                // 7 is a work buffer for the hardware.
+                subframe_decode_count: field(8),
+                is_stereo: field(9) != 0,
+                sample_rate: field(10),
+                loop_start: field(11),
+                loop_end: field(12),
+                loop_count: field(13) >> 24,
+                ..XmaContextData::default()
+            };
+        }
+        0x0227 => {
+            // XMAEnableContext(context)
+            rt.audio.apu.enable(mem, id, rt.xma_contexts);
+            return 0;
+        }
+        // XMADisableContext(context, wait): enabling ran the context, so it is not in use.
+        0x0228 => return 0,
+        0x0229 => return c.output_buffer_write_offset,
+        0x022A => c.output_buffer_read_offset = arg,
+        0x022B => return c.output_buffer_read_offset,
+        0x022C => c.output_buffer_valid = true,
+        0x022D => return c.output_buffer_valid.into(),
+        0x022E => c.input_buffer_0_valid = true,
+        0x022F => return c.input_buffer_0_valid.into(),
+        0x0230 => c.input_buffer_1_valid = true,
+        _ => return c.input_buffer_1_valid.into(),
+    }
+    c.store(mem, ptr);
+    0
 }
 
 /// Dispatches an `xboxkrnl.exe` import call using PowerPC calling conventions (`r3..r10` -> `r3`).
@@ -1333,6 +1398,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 .free_xma_context(a0.wrapping_sub(rt.xma_contexts) / 64);
             u64::from(status::SUCCESS)
         }
+        _ if XMA_ORDINALS.contains(&ordinal) => xma_context(rt, ordinal, a0, a1).into(),
         0x034C => {
             if a0 != 0 {
                 mem.write_be_u32(a0, rt.audio.driver_tic());

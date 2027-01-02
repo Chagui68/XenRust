@@ -215,6 +215,91 @@ mod tests {
     }
 
     #[test]
+    fn a_game_drives_the_music_decoder_through_the_kernel() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let mem = &rt.memory;
+        let mut call = |ordinal: u16, a: u32, b: u32| {
+            ctx.r[3..5].copy_from_slice(&[a, b].map(u64::from));
+            rt.handle_import(&mut ctx, 0, ordinal);
+            ctx.r[3] as u32
+        };
+        let out = mem.alloc_system(8, 8).unwrap();
+        assert_eq!(call(0x0224, out, 0), 0);
+        let context = mem.read_be_u32(out);
+        // One packet with a frame in it, and room for 16 blocks of sound.
+        let input = mem.alloc_physical(0x1000, 0x1000).unwrap();
+        let output = mem.alloc_physical(0x1000, 0x1000).unwrap();
+        mem.write_be_u32(input, 1 << 26);
+        let init = mem.alloc_system(56, 8).unwrap();
+        // Each number in its own place.
+        for i in 0..14 {
+            mem.write_be_u32(init + 4 * i, 10 + i);
+        }
+        mem.write_be_u32(init + 4 * 9, 0);
+        mem.write_be_u32(init + 4 * 10, 2);
+        mem.write_be_u32(init + 4 * 13, 5 << 24 | 0xBA_DBAD);
+        assert_eq!(call(0x0225, context, init), 0);
+        let c = xenrust_audio::xma::XmaContextData::load(mem, context);
+        assert_eq!(
+            (c.input_buffer_0_packet_count, c.input_buffer_1_packet_count),
+            (11, 13)
+        );
+        assert_eq!(
+            (c.input_buffer_read_offset, c.output_buffer_block_count),
+            (14, 16)
+        );
+        assert_eq!((c.is_stereo, c.sample_rate), (false, 2));
+        assert_eq!((c.loop_start, c.loop_end, c.loop_count), (21, 22, 5));
+        for (i, v) in [input, 1, 0, 0, 32, output, 16, 0, 1, 1, 3, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            mem.write_be_u32(init + 4 * i as u32, v);
+        }
+        let [initialize, enable, disable] = [0x0225, 0x0227, 0x0228];
+        let [written, set_read, read] = [0x0229, 0x022A, 0x022B];
+        let [set_output_valid, output_valid] = [0x022C, 0x022D];
+        assert_eq!(call(initialize, context, init), 0);
+        let c = xenrust_audio::xma::XmaContextData::load(mem, context);
+        assert_eq!(
+            (c.input_buffer_0_ptr, c.output_buffer_ptr),
+            (
+                xenrust_cpu::GuestMemory::virtual_to_physical(input),
+                xenrust_cpu::GuestMemory::virtual_to_physical(output)
+            )
+        );
+        assert_eq!((c.is_stereo, c.sample_rate), (true, 3));
+        for at in [7, 0] {
+            let mut c = xenrust_audio::xma::XmaContextData::load(mem, context);
+            c.output_buffer_write_offset = at;
+            c.store(mem, context);
+            assert_eq!(call(written, context, 0), at);
+        }
+        assert_eq!(call(output_valid, context, 0), 0);
+        for (set, get) in [(0x022E, 0x022F), (0x0230, 0x0231)] {
+            assert_eq!(call(get, context, 0), 0);
+            assert_eq!(call(set, context, 0), 0);
+            assert_eq!(call(get, context, 0), 1);
+        }
+        call(set_output_valid, context, 0);
+        assert_eq!(call(output_valid, context, 0), 1);
+        // Enabling it uses up the packet.
+        let kicks = rt.audio.apu.kicks();
+        call(enable, context, 0);
+        assert_eq!(rt.audio.apu.kicks(), kicks + 1);
+        assert_eq!(call(0x022F, context, 0), 0, "input buffer 0 is used");
+        call(set_read, context, 5);
+        assert_eq!(call(read, context, 0), 5);
+        assert_eq!(call(disable, context, 1), 0);
+        // Not a context.
+        assert_ne!(call(initialize, 0, init), 0);
+    }
+
+    #[test]
     fn xam_input_get_keystroke_ex_writes_the_pressed_pad_button_then_reports_empty() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(
