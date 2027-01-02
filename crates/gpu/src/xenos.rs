@@ -3951,15 +3951,15 @@ impl XenosRenderer {
         let formats: &[u32] = match &color {
             _ if (cc >> 20) & 3 > 1 || self.readback_resolves => &[],
             Some(_) if self.is_one_off(regs, rect) => &[],
-            None if src == 4 && sx * sy == 1 => &[6, 22, 23],
+            None if src == 4 => &[6, 22, 23],
             None => &[],
             Some(target) => match (
                 target.tex.format() == wgpu::TextureFormat::Rgba8Unorm,
                 (self.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE),
             ) {
-                (true, true) => &[2, 3, 6, 7, 24, 26, 36],
-                (true, false) => &[2, 3, 6],
-                (false, true) => &[7, 24, 26, 36],
+                (true, true) => &[2, 3, 6, 7, 15, 24, 25, 26, 30, 36],
+                (true, false) => &[2, 3, 6, 15],
+                (false, true) => &[2, 7, 24, 25, 26, 30, 36],
                 (false, false) => &[],
             },
         };
@@ -3998,7 +3998,8 @@ impl XenosRenderer {
             (None, Some(place)) => {
                 let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
                 let reuse = self.resolved_target(regs, rect, wgpu::TextureFormat::Rg32Uint, place);
-                let copy = self.extract_depth(&depth, rect, reuse);
+                let samples = [sx, sy, (cc >> 4) & 7];
+                let copy = self.extract_depth(&depth, rect, samples, reuse);
                 self.keep_resolve(mem, regs, copy, rect, depth_info, place);
             }
             (None, None) if src == 4 && (cc >> 20) & 3 <= 1 => {
@@ -4297,12 +4298,15 @@ impl XenosRenderer {
         let copy = self
             .resolved_target(regs, rect, format, place)
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
-        if samples != (1, 1) || wide.is_some() {
+        let to = if wide.is_some() {
             let exp_bias = ((info >> 16) as i32) << 26 >> 26;
-            let to = wide.map(|_| {
-                let swap = info & 1 << 24 != 0;
-                (guest, exp_bias, swap, whole_numbers(info))
-            });
+            let swap = info & 1 << 24 != 0;
+            Some((guest, exp_bias, swap, whole_numbers(info)))
+        } else {
+            // Red and blue are swapped when it is sampled, as for the other narrow formats.
+            (guest == 15).then_some((guest, 0, false, false))
+        };
+        if samples != (1, 1) || target.tex.format() != format || to.is_some() {
             self.convert(
                 target,
                 &copy,
@@ -4347,13 +4351,25 @@ impl XenosRenderer {
                     if format == 36 {
                         return format!("c = {c}.rrrr;");
                     }
+                    // The bits a half float has room for, rounded as `f32_to_half` does.
+                    if format == 30 {
+                        return format!(
+                            "c = {c}.rrrr;
+    c = bitcast<vec4<f32>>(bitcast<vec4<u32>>(c) & vec4<u32>(0xFFFFE000u));"
+                        );
+                    }
                     let c = format!("clamp({c}, vec4<f32>(), vec4<f32>(1.0))");
-                    let max = if format == 7 {
-                        "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)"
-                    } else {
-                        "vec4<f32>(65535.0)"
+                    let max = match format {
+                        7 => "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)",
+                        15 => "vec4<f32>(15.0)",
+                        _ => "vec4<f32>(65535.0)",
                     };
-                    let pick = if format == 24 { ".rrrr" } else { "" };
+                    // The channels a fetch gives for the ones the format lacks.
+                    let pick = match format {
+                        24 => ".rrrr",
+                        25 => ".rggg",
+                        _ => "",
+                    };
                     format!("c = (floor({c} * {max} + 0.5) / {max}){pick};")
                 });
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4443,15 +4459,22 @@ struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat)
 
     /// Reads `(depth_f32, stencil_u8)` of a depth surface back.
     fn read_back_depth(&mut self, depth: &Target, r: [u32; 4]) -> Vec<(f32, u8)> {
-        let extract = self.extract_depth(depth, r, None);
+        let extract = self.extract_depth(depth, r, [1, 1, 0], None);
         let (bytes, _) = self.read_back_raw(&extract, [0, 0, r[2] - r[0], r[3] - r[1]]);
         depth_samples(&bytes)
     }
 
     /// Extracts `(depth_f32, stencil_u8)` from `Depth24PlusStencil8` into an `Rg32Uint` texture
     /// (WebGPU forbids direct `DepthOnly` buffer copies from `Depth24PlusStencil8`), `into` when
-    /// given.
-    fn extract_depth(&mut self, depth: &Target, r: [u32; 4], into: Option<Target>) -> Target {
+    /// given. `samples`: how many each pixel has across and down, and which one to take, as
+    /// [`downsample_depth`] does.
+    fn extract_depth(
+        &mut self,
+        depth: &Target,
+        r: [u32; 4],
+        samples: [u32; 3],
+        into: Option<Target>,
+    ) -> Target {
         self.encode_pending_draws();
         let (w, h) = (r[2] - r[0], r[3] - r[1]);
         let device = &self.device;
@@ -4501,20 +4524,13 @@ struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat)
         });
         let rect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("xenos depth rect"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let origin_bytes: [u8; 16] = [
-            (r[0] as i32).to_le_bytes(),
-            (r[1] as i32).to_le_bytes(),
-            [0; 4],
-            [0; 4],
-        ]
-        .concat()
-        .try_into()
-        .unwrap();
-        self.queue.write_buffer(&rect_buf, 0, &origin_bytes);
+        let [sx, sy, select] = samples;
+        let words = [r[0], r[1], sx, sy, select, 0, 0, 0].map(u32::to_le_bytes);
+        self.queue.write_buffer(&rect_buf, 0, words.as_flattened());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xenos depth extract"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -4777,7 +4793,7 @@ fn resolve_swizzle(info: u32, t: &TextureFetch) -> [u8; 4] {
         let from = if t.format == 2 {
             // One byte, the first channel, which a fetch gives in all four.
             [if swap { 2 } else { 0 }; 4]
-        } else if swap && t.format == 3 {
+        } else if swap && matches!(t.format, 3 | 15) {
             [2, 1, 0, 3]
         } else {
             [0, 1, 2, 3]
@@ -5499,7 +5515,7 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
 fn wide_format(format: u32) -> Option<wgpu::TextureFormat> {
     match format {
         7 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
-        24 | 26 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
+        24..=26 | 30 | 36 => Some(wgpu::TextureFormat::Rgba32Float),
         _ => None,
     }
 }
@@ -5877,7 +5893,7 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
     h
 }
 
-const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<i32>, _pad: vec2<i32> }
+const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<u32>, samples: vec2<u32>, sel: vec4<u32> }
 @group(0) @binding(0) var d_tex: texture_depth_2d;
 @group(0) @binding(1) var s_tex: texture_2d<u32>;
 @group(0) @binding(2) var<uniform> rect: DepthRect;
@@ -5886,10 +5902,22 @@ const DEPTH_EXTRACT_WGSL: &str = r"struct DepthRect { origin: vec2<i32>, _pad: v
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec2<u32> {
-  let coord = vec2<i32>(pos.xy) + rect.origin;
-  let d = textureLoad(d_tex, coord, 0);
-  let s = textureLoad(s_tex, coord, 0).x;
-  return vec2<u32>(bitcast<u32>(d), s & 0xFFu);
+  let n = rect.samples;
+  let first = (vec2<u32>(pos.xy) + rect.origin) * n;
+  let sel = rect.sel.x;
+  if sel < 4u {
+    let coord = first + vec2<u32>(sel % n.x, min(sel / n.x, n.y - 1u));
+    let d = textureLoad(d_tex, coord, 0);
+    return vec2<u32>(bitcast<u32>(d), textureLoad(s_tex, coord, 0).x & 0xFFu);
+  }
+  var d = 0.0;
+  for (var y = 0u; y < n.y; y++) {
+    for (var x = 0u; x < n.x; x++) {
+      d += textureLoad(d_tex, first + vec2<u32>(x, y), 0);
+    }
+  }
+  d /= f32(n.x * n.y);
+  return vec2<u32>(bitcast<u32>(d), textureLoad(s_tex, first, 0).x & 0xFFu);
 }
 ";
 
@@ -6860,10 +6888,23 @@ mod tests {
     }
 
     #[test]
-    fn a_resolve_to_one_byte_texels_stays_on_the_gpu() {
-        let Some((mut gpu, mem, vb, r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
+    fn a_resolve_to_one_or_two_byte_texels_stays_on_the_gpu() {
+        // Your Shape: Fitness Evolved makes the player's outline in k_32_FLOAT, and its follower
+        // copies the whole picture to k_4_4_4_4.
+        for (color, format) in [(0, 2), (14, 2), (0, 15)] {
+            small_texels_stay_on_the_gpu(color, format);
+        }
+    }
+
+    fn small_texels_stay_on_the_gpu(color: u32, format: u32) {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
             return;
         };
+        let features = wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::FLOAT32_BLENDABLE;
+        if color != 0 && !gpu.device.features().contains(features) {
+            return;
+        }
+        r[RB_COLOR_INFO[0]] |= color << 16;
         for i in 0..3 {
             for (c, v) in [0.25f32, 0.5, 0.75].iter().enumerate() {
                 mem.write_be_u32(vb + (i * 8 + 4 + c as u32) * 4, v.to_bits());
@@ -6879,12 +6920,12 @@ mod tests {
             let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
             let dest = GuestMemory::virtual_to_physical(dest);
             let whole = [0.0, 0.0, 32.0, 32.0];
-            let target = (dest, 2 << 7 | swap);
+            let target = (dest, format << 7 | swap);
             resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, target);
             // x to red, zero, one, w to alpha.
             let fetch = [
                 (1 << 31) | (2 << 22),
-                dest | 2,
+                dest | format,
                 31 | (31 << 13),
                 (4 << 3 | 5 << 6 | 3 << 9) << 1,
                 0,
@@ -6900,8 +6941,13 @@ mod tests {
                 differs.map(|i| (i / 4 % 32, i / 128, on_gpu[i], from_memory[i])),
                 None
             );
-            let red = if swap == 0 { 64 } else { 191 };
-            assert_eq!(on_gpu[(4 * 32 + 4) * 4..][..4], [red, 0, 255, red]);
+            let want = match (format, swap) {
+                (2, 0) => [64, 0, 255, 64],
+                (2, _) => [191, 0, 255, 191],
+                (_, 0) => [68, 0, 255, 255], // 4 of 15
+                _ => [187, 0, 255, 255],     // 11 of 15
+            };
+            assert_eq!(on_gpu[(4 * 32 + 4) * 4..][..4], want);
         }
     }
 
@@ -7613,7 +7659,14 @@ mod tests {
             index: IndexSource::Auto,
         };
         gpu.draw(&r, &mem, &call, &vs, &ps);
-        for (format, digits) in [(7, 1023.0), (24, 65535.0), (26, 65535.0), (36, f32::MAX)] {
+        for (format, digits) in [
+            (7, 1023.0),
+            (24, 65535.0),
+            (25, 65535.0),
+            (26, 65535.0),
+            (30, 1024.0),
+            (36, f32::MAX),
+        ] {
             // As it is, red and blue swapped, halved, whole numbers, and with a zero for y and a one
             // for w.
             let constants = swz(0, 4, 2, 5);
@@ -7671,7 +7724,7 @@ mod tests {
                     }
                 }
                 for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
-                    // From memory, formats 7, 26 and 36 are sampled with 8 bits.
+                    // From memory, formats 7, 25, 26, 30 and 36 are sampled with 8 bits.
                     assert!(
                         (0..4).all(|k| (a[k] - b[k]).abs() <= scale / 255.0),
                         "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
@@ -9424,6 +9477,49 @@ mod tests {
                 want,
                 "cube face {face}"
             );
+        }
+    }
+
+    /// Your Shape: Fitness Evolved 2012 draws a depth surface with four samples a pixel.
+    #[test]
+    fn a_depth_resolve_with_several_samples_a_pixel_stays_on_the_gpu() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        for (i, z) in [0.2f32, 0.5, 0.9].iter().enumerate() {
+            mem.write_be_u32(vb + (i as u32 * 8 + 2) * 4, z.to_bits());
+        }
+        r[RB_DEPTH_INFO] = 0x400;
+        r[RB_DEPTHCONTROL] = 2 | 4 | 7 << 4; // tested, always passes, written
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        for msaa in [1, 2] {
+            r[RB_SURFACE_INFO] = 64 | msaa << 16;
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let mut seen = Vec::new();
+            // Each sample, then the average.
+            for select in 0..5 {
+                let whole = [0.0, 0.0, 32.0, 32.0];
+                let mut both = [true, false].map(|readback| {
+                    let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+                    let at = GuestMemory::virtual_to_physical(dest);
+                    gpu.readback_resolves = readback;
+                    let (source, target) = (4 | select << 4, (at, 22 << 7 | 2));
+                    resolve_rect_from(&mut gpu, &mem, &r, (&vs, &ps), source, whole, target);
+                    assert_eq!(gpu.resolved.contains_key(&at), !readback, "kept on the GPU");
+                    gpu.sync_resolves(&mem);
+                    let inside = dest + texture::tiled_2d(4, 4, 64, 2);
+                    (mem.read_bytes(dest, 0x4000), mem.read_be_u32(inside) >> 8)
+                });
+                assert!(both[0] == both[1], "{msaa} {select}: not what memory gets");
+                seen.push(std::mem::take(&mut both[1]).1);
+            }
+            assert!(seen.iter().all(|d| *d > 0), "the triangle is there");
+            assert_ne!(seen[0], seen[1], "the samples differ");
+            assert_ne!(seen[0], seen[4], "the average is none of them");
         }
     }
 
