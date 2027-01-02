@@ -6223,6 +6223,32 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_level_is_looked_up_at_its_own_address() {
+        let Some((mut gpu, mem, dest)) = draw_and_resolve(64, 16.0) else {
+            return;
+        };
+        let largest = mem.alloc_physical(0x1_0000, 0x1000).expect("largest");
+        let largest = GuestMemory::virtual_to_physical(largest);
+        // 128 texels wide, with levels 1 and 2 at `dest`. Only those may be read.
+        let mut f = fetch_8888(largest, 128, 128, 128, 0, IDENTITY);
+        f[4] = 1 << 2 | 2 << 6;
+        f[5] |= dest;
+        let at_4_4 = |gpu: &mut XenosRenderer| {
+            let texels = gpu.texels(&mem, f).expect("decoded");
+            assert_eq!(texels.len(), 64 * 64 * 4, "level 1");
+            <[u8; 4]>::try_from(&texels[(4 * 64 + 4) * 4..][..4]).unwrap()
+        };
+        // Once before the game draws that level, once after.
+        let drawn = gpu.resolved.remove(&dest).expect("the resolve");
+        assert_eq!(at_4_4(&mut gpu), [0; 4], "as memory has it");
+        let levels = gpu.textures[&f].target.tex.mip_level_count();
+        assert_eq!(levels, 2, "none below level 2");
+        gpu.resolved.insert(dest, drawn);
+        gpu.resolve_gen += 1;
+        assert_eq!(at_4_4(&mut gpu), [255, 0, 0, 255], "as it was drawn");
+    }
+
+    #[test]
     fn a_fetch_that_differs_from_a_pending_resolve_writes_it_to_guest_memory_first() {
         let Some((mut gpu, mem, dest)) = draw_and_resolve(64, 16.0) else {
             return;

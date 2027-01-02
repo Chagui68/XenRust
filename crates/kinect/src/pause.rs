@@ -220,6 +220,15 @@ mod tests {
             let f = player(DOWN, [x, -0.02 - 0.3 * (x - 0.42), 0.0]);
             assert!(!p.update(&f, t * 33).1, "moving at {t}");
         }
+        // Nor does one that waves without ever leaving it.
+        let mut p = PausePose::default();
+        for t in 0..200u64 {
+            let angle = (46.0 + 14.0 * (t as f32 / 12.0).sin()).to_radians();
+            let hand = [0.2 + 0.55 * angle.sin(), -0.5 + 0.55 * angle.cos(), 0.0];
+            let f = player(DOWN, hand);
+            assert!(posing(&f.skeletons[0]).is_some(), "still the pose at {t}");
+            assert!(!p.update(&f, t * 33).1, "waving at {t}");
+        }
     }
 
     #[test]

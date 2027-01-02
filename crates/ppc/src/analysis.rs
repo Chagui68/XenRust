@@ -900,6 +900,48 @@ mod tests {
     }
 
     #[test]
+    fn a_function_only_called_from_the_section_after_text_is_found() {
+        const BASE: u32 = 0x8200_0000;
+        const BLR: u32 = 0x4E80_0020;
+        // The least a header can be: only how the file is packed (not at all).
+        let mut xex = vec![0u8; 0x200];
+        xex[..4].copy_from_slice(b"XEX2");
+        for (at, value) in [(0x10, 0x40u32), (0x14, 1), (0x18, 0x3FF), (0x1C, 0x20)] {
+            xex[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        xex[0x20..0x24].copy_from_slice(&8u32.to_be_bytes());
+        xex[0x150..0x154].copy_from_slice(&BASE.to_be_bytes());
+        let section = |name: &str, at: u32| PeSection {
+            name: name.into(),
+            virtual_address: BASE + at,
+            virtual_size: 0x10,
+            raw_offset: at,
+            raw_size: 0x10,
+            characteristics: 0x6000_0020,
+        };
+        // `.text`: blr four times. `BINK`: a call to the third of them, and blr.
+        let code = [BLR, BLR, BLR, BLR, 0x4BFF_FFF9, BLR, BLR, BLR];
+        let image = XexImage {
+            header: xenrust_xex::XexHeader::parse(&xex).expect("a header"),
+            key_kind: xenrust_xex::XexKeyKind::Unencrypted,
+            pe_image: code.iter().flat_map(|i| i.to_be_bytes()).collect(),
+            pe_info: xenrust_xex::PeInfo {
+                machine: 0x1F2,
+                timestamp: 0,
+                characteristics: 0,
+                entry_point_rva: 0,
+                image_base: BASE,
+                size_of_image: 0x20,
+                subsystem: 14,
+                sections: vec![section(".text", 0), section("BINK", 0x10)],
+            },
+            import_libraries: Vec::new(),
+        };
+        let found = analyze_binary(&image).functions;
+        assert!(found.contains_key(&(BASE + 8)), "{:x?}", found.keys());
+    }
+
+    #[test]
     fn data_pointers_seed_functions_that_only_tables_reach() {
         let text: Vec<u8> = [
             0x4E80_0020u32, // 0x00 blr
