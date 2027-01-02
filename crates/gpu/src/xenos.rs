@@ -568,6 +568,17 @@ struct Overlaid {
     last_used: u64,
 }
 
+/// A texture with all its levels, copied from a texture for each.
+struct Levelled {
+    target: Target,
+    from: Vec<Contents>,
+    last_used: u64,
+}
+
+/// What a kept texture holds: its id, the hash of the guest memory, and the generations of the
+/// resolves.
+type Contents = (u64, u64, Vec<u64>);
+
 /// What a resolve writes in guest memory: `log2` of the bytes per texel, and base address, pitch,
 /// width and height.
 type Shape = (Option<u32>, [u32; 4]);
@@ -891,6 +902,8 @@ pub struct XenosRenderer {
     memexport_buffers: [Option<wgpu::Buffer>; 3],
     /// Memory exports that wait to be run together, in order, and their input.
     memexports: Vec<MemExport>,
+    /// The textures of [`Self::every_level`].
+    levelled: HashMap<[u32; 6], Levelled>,
     memexport_stage: Vec<u8>,
     /// Vertex shaders that write somewhere else than their constants say.
     memexports_alone: HashSet<u64>,
@@ -1059,6 +1072,7 @@ impl XenosRenderer {
                     stage: ShaderStage::Pixel,
                     wgsl: D24S8_CLEAR_PS_WGSL.to_string(),
                     textures: Vec::new(),
+                    picks_level: 0,
                     samplers: Vec::new(),
                     vertex_fetch_consts: Vec::new(),
                     vertex_fetch_slices: Vec::new(),
@@ -1102,6 +1116,7 @@ impl XenosRenderer {
             memexport_pipelines: HashMap::new(),
             memexport_buffers: [None, None, None],
             memexports: Vec::new(),
+            levelled: HashMap::new(),
             memexport_stage: Vec::new(),
             memexports_alone: HashSet::new(),
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
@@ -1214,6 +1229,13 @@ impl XenosRenderer {
             let used = now.saturating_sub(o.last_used) <= TEX_EVICT_AGE_SWAPS;
             if !used {
                 stale.push(o.target.id);
+            }
+            used
+        });
+        self.levelled.retain(|_, l| {
+            let used = now.saturating_sub(l.last_used) <= TEX_EVICT_AGE_SWAPS;
+            if !used {
+                stale.push(l.target.id);
             }
             used
         });
@@ -1925,7 +1947,11 @@ impl XenosRenderer {
             || trace_draws_range().is_some_and(|(a, b)| (a..b).contains(&self.stats.draws));
         for &(k, dim) in &program.textures {
             let f: [u32; 6] = std::array::from_fn(|i| regs[FETCH_CONSTS + 6 * k as usize + i]);
-            let (view, view_id) = self.texture_view(mem, f, dim);
+            let (view, view_id) = if (vs_t.picks_level | ps_t.picks_level) >> k & 1 != 0 {
+                self.every_level(mem, f)
+            } else {
+                self.texture_view(mem, f, dim)
+            };
             bound.push((k, view));
             bg_tex_key.push((k, view_id, 0));
             if want_trace {
@@ -2723,7 +2749,11 @@ impl XenosRenderer {
         }
         let textures = pipe.textures.iter().map(|&(k, dim)| {
             let f: [u32; 6] = std::array::from_fn(|i| regs[FETCH_CONSTS + 6 * k as usize + i]);
-            let (view, _) = self.texture_view(mem, f, dim);
+            let (view, _) = if vs_t.picks_level >> k & 1 != 0 {
+                self.every_level(mem, f)
+            } else {
+                self.texture_view(mem, f, dim)
+            };
             (k, view)
         });
         let textures: Vec<_> = textures.collect();
@@ -3044,6 +3074,121 @@ impl XenosRenderer {
         }
         self.views.insert((f, dim), view.clone());
         view
+    }
+
+    /// The 2D texture of fetch `f` with all its levels as the game has them, for a shader that
+    /// chooses them itself: Your Shape finds its way down a pyramid of sums that way.
+    fn every_level(&mut self, mem: &GuestMemory, f: [u32; 6]) -> (wgpu::TextureView, u64) {
+        const EVERY: u32 = 4; // no dimension
+        let now = (self.cpu_epoch, self.looks, self.resolve_gen);
+        if self.views_at == now
+            && let Some(view) = self.views.get(&(f, EVERY))
+        {
+            if let Some(l) = self.levelled.get_mut(&f) {
+                l.last_used = self.stats.swaps;
+            }
+            return view.clone();
+        }
+        let t = TextureFetch::decode(f);
+        let largest = self.texture_view(mem, f, 1);
+        // Mip filter 2 is base map: the largest level only.
+        let most = if (f[3] >> 23) & 3 == 2 {
+            0
+        } else {
+            (f[4] >> 6) & 0xF
+        };
+        // shortcut: when the largest levels aren't loaded, the shader's level counts from the least
+        // that is; no title asks for that.
+        if t.dimension != 1 || t.level > 0 || most == 0 {
+            return largest;
+        }
+        let mut levels: Vec<_> = self.target_of(f, largest.1).into_iter().collect();
+        for level in 1..(most + 1).min(32 - t.width.max(t.height).leading_zeros()) {
+            let mut f = f;
+            f[4] = f[4] & !(0xFF << 2) | level << 2 | level << 6;
+            let (_, id) = self.texture_view(mem, f, 1);
+            let size = [(t.width >> level).max(1), (t.height >> level).max(1)];
+            let found = self.target_of(f, id).filter(|(l, _)| {
+                [l.tex.width(), l.tex.height()] == size
+                    && levels
+                        .first()
+                        .is_some_and(|(b, _)| b.tex.format() == l.tex.format())
+            });
+            let Some(found) = found else { break };
+            levels.push(found);
+        }
+        if levels.len() < 2 {
+            return largest;
+        }
+        let (levels, from): (Vec<Target>, Vec<Contents>) = levels.into_iter().unzip();
+        let last_used = self.stats.swaps;
+        let (size, format) = (
+            [t.width, t.height, 1, levels.len() as u32],
+            levels[0].tex.format(),
+        );
+        let same = |d: &Target| {
+            let d = &d.tex;
+            ([d.width(), d.height(), 1, d.mip_level_count()], d.format()) == (size, format)
+        };
+        let whole = match self.levelled.remove(&f) {
+            Some(old) if old.from == from => {
+                let view = (old.target.view.clone(), old.target.id);
+                self.levelled.insert(f, Levelled { last_used, ..old });
+                if self.views_at == (self.cpu_epoch, self.looks, self.resolve_gen) {
+                    self.views.insert((f, EVERY), view.clone());
+                }
+                return view;
+            }
+            Some(old) if same(&old.target) => old.target,
+            old => {
+                self.stale_textures.extend(old.map(|o| o.target.id));
+                make_texture_dim(
+                    &self.device,
+                    size,
+                    view_dimension(1),
+                    format,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                )
+            }
+        };
+        self.encode_pending_draws();
+        let device = &self.device;
+        let encoder = self
+            .encoder
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+        for (level, from) in levels.iter().enumerate() {
+            let mut to = whole.tex.as_image_copy();
+            to.mip_level = level as u32;
+            let size = wgpu::Extent3d {
+                width: from.tex.width(),
+                height: from.tex.height(),
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(from.tex.as_image_copy(), to, size);
+        }
+        let view = (whole.view.clone(), whole.id);
+        let whole = Levelled {
+            target: whole,
+            from,
+            last_used,
+        };
+        self.levelled.insert(f, whole);
+        let now = (self.cpu_epoch, self.looks, self.resolve_gen);
+        if self.views_at == now {
+            self.views.insert((f, EVERY), view.clone());
+        }
+        view
+    }
+
+    /// The texture that [`Self::texture_view`] gave `id` for, and what it holds.
+    fn target_of(&self, f: [u32; 6], id: u64) -> Option<(Target, Contents)> {
+        let kept = self.textures.get(&f).filter(|c| c.target.id == id);
+        if let Some(c) = kept {
+            return Some((c.target.clone(), (id, c.seen.hash, vec![c.source])));
+        }
+        let drawn = self.overlaid.get(&f).filter(|o| o.target.id == id)?;
+        let parts = drawn.parts.iter().map(|p| p.0).collect();
+        Some((drawn.target.clone(), (id, drawn.hash, parts)))
     }
 
     fn find_texture(
@@ -3809,10 +3954,7 @@ impl XenosRenderer {
     #[cfg(test)]
     fn texels(&mut self, mem: &GuestMemory, f: [u32; 6]) -> Option<Vec<u8>> {
         let (_, id) = self.texture_view(mem, f, 1);
-        let targets = (self.textures.get(&f).map(|c| &c.target))
-            .into_iter()
-            .chain(self.overlaid.get(&f).map(|o| &o.target));
-        let target = targets.into_iter().find(|t| t.id == id)?.clone();
+        let (target, _) = self.target_of(f, id)?;
         let (w, h) = (target.tex.width(), target.tex.height());
         Some(self.read_back_raw(&target, [0, 0, w, h]).0)
     }
@@ -10080,6 +10222,124 @@ mod tests {
         let mixed = green(own);
         assert!((0.25..0.35).contains(&mixed), "{mixed}");
         assert_eq!(green(own & !0xF), 0.0, "point asked for");
+    }
+
+    #[test]
+    fn a_shader_that_sets_the_level_reads_that_level_of_the_texture() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let phys = |va: u32| GuestMemory::virtual_to_physical(va);
+        // 64, 32 and 16 texels wide, rows of 256 bytes. The first column of each has the level's
+        // number as red, the others twenty more.
+        let largest = mem.alloc_physical(0x4000, 0x1000).expect("texture");
+        let smaller = mem.alloc_physical(0x4000, 0x1000).expect("levels");
+        for (level, at) in [(0u8, largest), (1, smaller), (2, smaller + 0x2000)] {
+            let side = 64u32 >> level;
+            for (x, y) in (0..side).flat_map(|x| (0..side).map(move |y| (x, y))) {
+                let red = level + if x == 0 { 0 } else { 20 };
+                mem.write_bytes(at + y * 256 + x * 4, &[red, 0, 0, 255])
+                    .unwrap();
+            }
+        }
+        let out = mem.alloc_physical(0x1000, 0x1000).expect("buffer");
+        let constant = |dest: u32, c: u32| {
+            [
+                dest | 0xF << 16 | 50 << 26,
+                0,
+                (c << 16) | (c << 8) | (2 << 24),
+            ]
+        };
+        // `most` is the last level the constant lets a shader have, `right` in half texels. `texels`:
+        // the place is in texels of the largest, and the fetch has the bit for a computed level too.
+        let red = |gpu: &mut XenosRenderer, lod: f32, most: u32, right: u32, texels: bool| {
+            // r1 = c1; setTexLOD r1.z; tfetch2D r1, r1.xy, tf1 at that level; eA = c0; eM0 = r1.
+            let set = [24 | 1 << 5 | 2 << 26, 0, 0];
+            let tfetch = [
+                1 | 1 << 5 | 1 << 12 | 1 << 20 | u32::from(texels) << 25 | 0b01_00 << 26,
+                0b011_010_001_000
+                    | crate::ucode::FILTER_CONST << 12
+                    | u32::from(texels) << 28
+                    | 1 << 29,
+                1 << 14 | right << 16,
+            ];
+            // ALLOC of a memory export, then EXEC_END of the five.
+            let exec = 1 | 5 << 12 | 0b01_01_00 << 16;
+            let mut vs = vec![1, (12 << 12 | 3 << 9) | exec << 16, exec >> 16 | 2 << 28];
+            let body = [
+                constant(1, 1),
+                set,
+                tfetch,
+                constant(32 | 1 << 15, 0),
+                mov(33, 1),
+            ];
+            vs.extend(body.as_flattened());
+            let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+            // 8in32, k_32_32_32_32_FLOAT, one element.
+            let format = 2 | (38 << 8) | (7 << 16) | (0x4B0 << 20);
+            let to = [1 << 30 | phys(out) >> 2, 0x4B00_0000, format, 0x4B00_0001];
+            r[ALU_CONSTS..ALU_CONSTS + 4].copy_from_slice(&to);
+            // Inside the first texel of all three.
+            // In texels, the fourth: still inside that first texel of the smallest level.
+            let at = if texels {
+                [3.0f32, 32.0]
+            } else {
+                [0.4 / 64.0, 0.5]
+            };
+            r[ALU_CONSTS + 4..ALU_CONSTS + 6].copy_from_slice(&at.map(f32::to_bits));
+            r[ALU_CONSTS + 6] = lod.to_bits();
+            let mut tf1 = fetch_8888(phys(largest), 64, 64, 64, 0, IDENTITY);
+            tf1[0] &= !(1 << 31);
+            tf1[4] |= most << 6;
+            tf1[5] |= phys(smaller);
+            r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+            let call = DrawCall {
+                prim: 1,
+                count: 1,
+                index: IndexSource::Auto,
+            };
+            gpu.draw(&r, &mem, &call, &vs, &[]);
+            gpu.finish_memexports(&mem);
+            (f32::from_bits(mem.read_be_u32(out)) * 255.0).round() as u32
+        };
+        for (lod, most, right, texels, want) in [
+            (0.0, 2, 0, false, 0),
+            (1.0, 2, 0, false, 1),
+            (2.0, 2, 0, false, 2),
+            // No further than the constant lets it.
+            (5.0, 2, 0, false, 2),
+            (2.0, 1, 0, false, 1),
+            (2.0, 0, 0, false, 0),
+            // One texel of the level read, not of the largest.
+            (2.0, 2, 2, false, 22),
+            // Places in texels are the largest's.
+            (2.0, 2, 0, true, 2),
+        ] {
+            let got = red(&mut gpu, lod, most, right, texels);
+            assert_eq!(
+                got, want,
+                "level {lod} of {most}, {right} half texels right"
+            );
+        }
+        // One that the game writes again is copied again, the same texture without a change isn't.
+        let ids = |gpu: &XenosRenderer| gpu.levelled.values().map(|l| l.from.clone()).collect();
+        let before: Vec<Vec<Contents>> = ids(&gpu);
+        gpu.cpu_epoch += 1;
+        assert_eq!(red(&mut gpu, 1.0, 2, 0, false), 1);
+        assert_eq!(before, ids(&gpu));
+        for y in 0..32 {
+            mem.write_bytes(smaller + y * 256, &[9, 0, 0, 255]).unwrap();
+        }
+        gpu.cpu_epoch += 1;
+        assert_eq!(red(&mut gpu, 1.0, 2, 0, false), 9);
+        // And one that isn't used for long is thrown away.
+        let old: Vec<u64> = gpu.levelled.values().map(|l| l.target.id).collect();
+        gpu.stats.swaps += TEX_EVICT_AGE_SWAPS + 1;
+        gpu.maybe_evict_textures();
+        assert!(gpu.levelled.is_empty());
+        assert!(old.iter().all(|id| gpu.stale_textures.contains(id)));
     }
 
     /// Command processor with a shader that copies one vertex of 16 bytes with a memory export: its

@@ -54,6 +54,8 @@ pub struct Translated {
     pub vertex_fetch_slices: Vec<VertexFetchSlice>,
     /// Textures the shader samples, sorted by fetch constant.
     pub textures: Vec<TextureUse>,
+    /// One bit for each of `textures` the shader chooses the levels of itself.
+    pub picks_level: u32,
     pub samplers: Vec<SamplerUse>,
     pub writes_depth: bool,
     /// The pixel shader writes a second colour, for the second render target.
@@ -82,6 +84,7 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
         vfetch_slices: BTreeMap::new(),
         r0x_is_vid: stage == ShaderStage::Vertex,
         textures: BTreeSet::new(),
+        picks_level: 0,
         samplers: Vec::new(),
         writes_depth: false,
         writes_second: false,
@@ -128,6 +131,7 @@ struct Gen<'a> {
     vfetch_slices: BTreeMap<u32, Option<VertexFetchSlice>>,
     r0x_is_vid: bool,
     textures: BTreeSet<TextureUse>,
+    picks_level: u32,
     samplers: Vec<SamplerUse>,
     writes_depth: bool,
     writes_second: bool,
@@ -413,6 +417,16 @@ impl Gen<'_> {
                 let c = |i: u32| XYZW[((t.src_swizzle >> (2 * i)) & 3) as usize];
                 let (tex, smp) = (format!("t{k}"), self.sampler(k, t.filter));
                 self.line("{");
+                // shortcut: only for 2D textures, and in a pixel shader not on top of the level the
+                // size on screen asks for (`tex2Dbias`). A vertex shader has no such level.
+                let picks = dim == 1 && t.set_lod && !(t.computed_lod && self.is_pixel());
+                if picks {
+                    self.picks_level |= 1 << k;
+                    let bias = t.lod_bias as f32 / 16.0;
+                    self.line(&format!(
+                        "let level = clamp(lod + {bias:?}, 0.0, f32(textureNumLevels({tex}) - 1u));"
+                    ));
+                }
                 let coord = match dim {
                     1 => {
                         self.line(&format!(
@@ -420,10 +434,14 @@ impl Gen<'_> {
                             c(0),
                             c(1)
                         ));
-                        self.line(&format!("let tsz = vec2<f32>(textureDimensions({tex}));"));
                         if t.unnormalized {
-                            self.line("uv = uv / tsz;");
+                            self.line(&format!("uv = uv / vec2<f32>(textureDimensions({tex}));"));
                         }
+                        // The offset is in texels of the level that is read.
+                        let of = if picks { ", u32(level + 0.5)" } else { "" };
+                        self.line(&format!(
+                            "let tsz = vec2<f32>(textureDimensions({tex}{of}));"
+                        ));
                         if t.offset[0] != 0 || t.offset[1] != 0 {
                             self.line(&format!(
                                 "uv = uv + vec2<f32>({:.1}, {:.1}) / tsz;",
@@ -463,7 +481,9 @@ impl Gen<'_> {
                         c(2)
                     ),
                 };
-                let sample = if self.is_pixel() {
+                let sample = if picks {
+                    format!("textureSampleLevel({tex}, {smp}, {coord}, level)")
+                } else if self.is_pixel() {
                     format!("textureSample({tex}, {smp}, {coord})")
                 } else {
                     format!("textureSampleLevel({tex}, {smp}, {coord}, 0.0)")
@@ -508,6 +528,11 @@ impl Gen<'_> {
                 ));
                 self.fetch_store(&dest, "tf", t.dest_swizzle);
                 self.line("}");
+            }
+            24 => {
+                let src = Self::temp(t.src, t.src_rel);
+                let c = XYZW[(t.src_swizzle & 3) as usize];
+                self.line(&format!("lod = {src}.{c};"));
             }
             16..=19 => self.fetch_store(&dest, "vec4<f32>(0.0)", t.dest_swizzle),
             _ => {}
@@ -892,6 +917,10 @@ impl Gen<'_> {
             w.push_str("fn xvs(vid: u32) -> VsRaw {\n");
         }
         w.push_str(LOCALS);
+        // Not in LOCALS: most shaders have no use for it.
+        let lod = "  var lod: f32 = 0.0;\n";
+        let lod = if self.body.contains("lod") { lod } else { "" };
+        w.push_str(lod);
         if pixel {
             for i in 0..16 {
                 let _ = writeln!(w, "  r[{i}] = input.i{i};");
@@ -936,6 +965,7 @@ impl Gen<'_> {
             c.push_str(MEMEXPORT_CS_DECLS);
             c.push_str("fn xvs_memexport(vid: u32) {\n");
             c.push_str(LOCALS);
+            c.push_str(lod);
             c.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
             c.push_str(
                 "  var oi: array<vec4<f32>, 16>;\n  var opos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n  var osize = vec4<f32>(-1.0);\n",
@@ -955,6 +985,7 @@ impl Gen<'_> {
             vertex_fetch_consts: self.vfetch.into_iter().collect(),
             vertex_fetch_slices: self.vfetch_slices.into_values().flatten().collect(),
             textures: self.textures.into_iter().collect(),
+            picks_level: self.picks_level,
             samplers: self.samplers,
             writes_depth: self.writes_depth,
             writes_second: self.writes_second,

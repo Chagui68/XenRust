@@ -145,6 +145,10 @@ pub struct TextureFetch {
     pub filter: u32,
     /// In 1/16 of a mip level.
     pub lod_bias: i32,
+    /// Reads the level that opcode 24 set last.
+    pub set_lod: bool,
+    /// Reads the level that the size on screen asks for. With `set_lod`: that many further.
+    pub computed_lod: bool,
     pub fetch_valid_only: bool,
     pub predicate: Option<bool>,
 }
@@ -299,6 +303,8 @@ pub fn decode_fetch(dw: [u32; 3]) -> Fetch {
         offset: [sbits(d2, 16, 5), sbits(d2, 21, 5), sbits(d2, 26, 5)],
         filter: bits(d1, 12, 9),
         lod_bias: sbits(d2, 2, 7),
+        set_lod: bit(d1, 29),
+        computed_lod: bit(d1, 28),
         fetch_valid_only: bit(d0, 19),
         predicate: bit(d1, 31).then_some(bit(d2, 31)),
     })
