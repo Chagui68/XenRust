@@ -2042,6 +2042,34 @@ mod tests {
         );
     }
 
+    /// Your Shape: Fitness Evolved takes every joint through this before it looks for a wave.
+    #[test]
+    fn a_depth_pixel_is_at_twice_its_place_in_the_colour_picture() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        let (x, y, view) = (out, out + 4, out + 8);
+        let hook = nui_hook::COLOR_PIXEL_FROM_DEPTH_PIXEL;
+        let mut place = |view, at: [i32; 2]| {
+            let args = [2, view, at[0] as u32, at[1] as u32, 2000 << 3, x, y];
+            assert_eq!(nui_hook_call(&rt, &mut ctx, hook, &args), 0);
+            [x, y].map(|a| rt.memory.read_be_u32(a) as i32)
+        };
+        assert_eq!(place(0, [100, 70]), [200, 140]);
+        assert_eq!(place(0, [-3, 239]), [-6, 478]);
+        assert_eq!(place(view, [100, 70]), [200, 140], "no zoom");
+        // Twice as large, with the middle moved by (10, -20).
+        for (i, v) in [1, 10, -20i32].into_iter().enumerate() {
+            rt.memory.write_be_u32(view + 4 * i as u32, v as u32);
+        }
+        assert_eq!(place(view, [100, 70]), [70, 60]);
+        let args = [2, 0, 1, 1, 0, 0, y];
+        assert_eq!(nui_hook_call(&rt, &mut ctx, hook, &args), 0x8007_0057);
+    }
+
     #[test]
     fn nui_depth_streams_deliver_the_player_silhouette_once_per_skeleton() {
         let rt = XenRuntime::new().expect("create runtime");

@@ -48,6 +48,7 @@ pub mod nui_hook {
     pub const IMAGE_STREAM_OPEN: u32 = 6;
     pub const IMAGE_STREAM_GET_NEXT_FRAME: u32 = 7;
     pub const SKELETON_TRACKING_DISABLE: u32 = 8;
+    pub const COLOR_PIXEL_FROM_DEPTH_PIXEL: u32 = 9;
 }
 
 /// `xam.xex` ordinals Kinect Sports imports that Just Dance 2015 does not (ADR-039): sockets
@@ -1094,6 +1095,30 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
                 }
                 None => 0x8301_0001, // E_NUI_FRAME_NO_DATA: the game skips the stream
             };
+        }
+        nui_hook::COLOR_PIXEL_FROM_DEPTH_PIXEL => {
+            // NuiImageGetColorPixelCoordinatesFromDepthPixel(eColorResolution, pcViewArea,
+            // lDepthX, lDepthY, usDepthValue, plColorX, plColorY), for a 640x480 colour picture.
+            // shortcut: right when one camera gives both pictures, as with a webcam. A Kinect's two
+            // are apart, which makes some 25 pixels for a player at 2 m.
+            let [view, x, y] = [4, 5, 6].map(|r| ctx.r[r] as u32);
+            let (out_x, out_y) = (ctx.r[8] as u32, ctx.r[9] as u32);
+            if out_x == 0 || out_y == 0 {
+                ctx.r[3] = 0x8007_0057; // E_INVALIDARG
+                return;
+            }
+            let mut at = [x, y].map(|v| (v as i32).wrapping_mul(2));
+            // NUI_IMAGE_VIEW_AREA { eDigitalZoom, lCenterX, lCenterY }: 1 shows the middle twice
+            // as large.
+            if view != 0 && rt.memory.read_be_u32(view) == 1 {
+                for (i, (v, middle)) in at.iter_mut().zip([160, 120]).enumerate() {
+                    let centre = rt.memory.read_be_u32(view + 4 + 4 * i as u32) as i32;
+                    *v = v.wrapping_sub(middle).wrapping_mul(2).wrapping_sub(centre);
+                }
+            }
+            rt.memory.write_be_u32(out_x, at[0] as u32);
+            rt.memory.write_be_u32(out_y, at[1] as u32);
+            ctx.r[3] = 0;
         }
         _ => {
             ctx.r[3] = 0;
