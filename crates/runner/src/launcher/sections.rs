@@ -1208,6 +1208,22 @@ pub fn draw_camera(app: &mut Launcher, ui: &mut Ui, ctx: &egui::Context) {
                 app.settings.camera = CameraMode::None;
                 app.save_settings();
             }
+
+            if app.settings.camera != CameraMode::None {
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut app.settings.pause_pose,
+                        lang.t(
+                            "Pose de pausa: el brazo izquierdo extendido a un lado y hacia abajo durante 3 s pulsa Start",
+                            "Pause pose: the left arm held out and down for 3 s presses Start",
+                        ),
+                    )
+                    .changed()
+                {
+                    app.save_settings();
+                }
+            }
         },
     );
 

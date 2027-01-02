@@ -1790,6 +1790,7 @@ fn cmd_run(
     avatar_path: Option<PathBuf>,
     initial_size: (u32, u32),
     fullscreen: bool,
+    pause_pose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     anchor_runtime_symbols();
     let (xex, iso_path) = load_xex_from_arg(path)?;
@@ -1803,6 +1804,9 @@ fn cmd_run(
             lang.xam_id(),
             lang.default_country()
         );
+    }
+    if !pause_pose {
+        rt.turn_off_pause_pose();
     }
     if let Some(av_path) = avatar_path {
         match AvatarProfile::load_file(&av_path) {
@@ -2383,6 +2387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|w| w[1].parse::<u32>().ok())
                 .unwrap_or(720);
             let fullscreen = args.iter().any(|a| a == "--fullscreen");
+            let pause_pose = !args.iter().any(|a| a == "--no-pause-pose");
             cmd_run(
                 &path,
                 windowed,
@@ -2398,6 +2403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 avatar_path,
                 (width, height),
                 fullscreen,
+                pause_pose,
             )
         }
         "boot" => {

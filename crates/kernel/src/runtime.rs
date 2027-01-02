@@ -285,8 +285,9 @@ pub struct XenRuntime {
     windowed: AtomicBool,
     /// Currently open Kinect Guide (`0x0356`) or Kinect Tuner (`0x046B`) overlay (`KinectUiMode`).
     kinect_ui: AtomicU8,
-    /// The console's pause pose, and how far its countdown is (percent, 0: not shown).
-    pause_pose: Mutex<xenrust_kinect::pause::PausePose>,
+    /// The console's pause pose, None when it is turned off, and how far its countdown is (percent,
+    /// 0: not shown).
+    pause_pose: Mutex<Option<xenrust_kinect::pause::PausePose>>,
     pause_countdown: AtomicU8,
     /// Latest camera RGB + motor tilt + auto-tuner status rendered by the Kinect Guide/Tuner UI.
     kinect_preview: Mutex<KinectPreview>,
@@ -385,7 +386,7 @@ impl XenRuntime {
             kinect_tune: AtomicBool::new(false),
             windowed: AtomicBool::new(false),
             kinect_ui: AtomicU8::new(KinectUiMode::None as u8),
-            pause_pose: Mutex::default(),
+            pause_pose: Mutex::new(Some(Default::default())),
             pause_countdown: AtomicU8::new(0),
             kinect_preview: Mutex::new(KinectPreview::default()),
             kinect_motor_cmds: Mutex::new(VecDeque::new()),
@@ -751,6 +752,9 @@ impl XenRuntime {
     fn watch_pause_pose(&self, frame: &SkeletonFrame, captured_at: Instant) {
         let ms = captured_at.saturating_duration_since(self.start_time);
         let mut pose = self.pause_pose.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pose) = pose.as_mut() else {
+            return;
+        };
         if self.is_ui_active() {
             *pose = Default::default();
         }
@@ -1488,6 +1492,11 @@ impl XenRuntime {
         self.language.store(lang.xam_id(), Ordering::Relaxed);
         self.country
             .store(lang.default_country(), Ordering::Relaxed);
+    }
+
+    /// Stops watching for the pause pose: a dance may hold the left arm like that.
+    pub fn turn_off_pause_pose(&self) {
+        *self.pause_pose.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Installs a user-supplied Xbox 360 avatar profile for `XamAvatar*` calls.
