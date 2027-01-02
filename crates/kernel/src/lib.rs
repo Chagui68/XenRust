@@ -2043,6 +2043,29 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_pose_presses_start_unless_it_is_turned_off() {
+        use std::time::{Duration, Instant};
+        let pose = xenrust_kinect::HandScript::parse("0:-0.25/0.1/0/0.59/-0.11/0").unwrap();
+        let pressed = |off: bool| {
+            let rt = XenRuntime::new().expect("create runtime");
+            if off {
+                rt.turn_off_pause_pose();
+            }
+            let start = Instant::now();
+            let mut shown = false;
+            for ms in (0..3100).step_by(33) {
+                rt.update_skeleton_at(pose.player(1.0), start + Duration::from_millis(ms));
+                shown |= rt.pause_countdown() > 0;
+            }
+            let mut input = rt.input.lock().unwrap();
+            let buttons = input.get_state(0).unwrap().gamepad.buttons;
+            (shown, buttons & xenrust_input::buttons::START != 0)
+        };
+        assert_eq!(pressed(false), (true, true));
+        assert_eq!(pressed(true), (false, false));
+    }
+
+    #[test]
     fn nui_depth_streams_deliver_the_player_silhouette_once_per_skeleton() {
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(

@@ -202,6 +202,8 @@ pub struct Settings {
     pub camera: CameraMode,
     pub camera_index: u32,
     pub pose_backend: PoseBackendPref,
+    /// The left arm held out and down for 3 seconds presses START.
+    pub pause_pose: bool,
     pub ui_lang: UiLang,
     /// Per-title selected Xbox 360 language (`title_id -> XboxLanguage`).
     pub game_langs: BTreeMap<u32, XboxLanguage>,
@@ -239,6 +241,7 @@ impl Default for Settings {
             camera: CameraMode::Kinect,
             camera_index: 0,
             pose_backend: PoseBackendPref::Auto,
+            pause_pose: true,
             ui_lang: UiLang::Es,
             game_langs: BTreeMap::new(),
             gpu_adapter: "auto".into(),
@@ -312,6 +315,7 @@ impl Settings {
                 "camera" => s.camera = CameraMode::parse(v),
                 "camera_index" => s.camera_index = v.parse().unwrap_or(0),
                 "pose_backend" => s.pose_backend = PoseBackendPref::parse(v),
+                "pause_pose" => s.pause_pose = parse_bool(v),
                 "ui_lang" => s.ui_lang = UiLang::parse(v),
                 "gpu_adapter" if !v.is_empty() => s.gpu_adapter = v.to_string(),
                 "gpu_backend" => s.gpu_backend = GpuBackendKind::parse(v),
@@ -369,6 +373,7 @@ impl Settings {
         out.push_str(&format!("camera={}\n", self.camera.key()));
         out.push_str(&format!("camera_index={}\n", self.camera_index));
         out.push_str(&format!("pose_backend={}\n", self.pose_backend.env_value()));
+        out.push_str(&format!("pause_pose={}\n", self.pause_pose));
         out.push_str(&format!("ui_lang={}\n", self.ui_lang.key()));
         for (tid, lang) in &self.game_langs {
             out.push_str(&format!("game_lang.{tid:08X}={}\n", lang.code()));
@@ -454,6 +459,9 @@ impl Settings {
         // For the Kinect too: without one the game takes the webcam.
         if self.camera != CameraMode::None && self.camera_index > 0 {
             args.extend(["--camera-index".into(), self.camera_index.to_string()]);
+        }
+        if !self.pause_pose {
+            args.push("--no-pause-pose".into());
         }
         if supports_dlc && !self.dlc.is_empty() {
             args.extend(["--dlc".to_string(), self.dlc.clone()]);

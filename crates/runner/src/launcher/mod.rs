@@ -2914,6 +2914,7 @@ mod tests {
             camera_index: 1,
             gpu_adapter: "NVIDIA GeForce GTX 1650".into(),
             gpu_backend: GpuBackendKind::Dx12,
+            pause_pose: false,
             ..Settings::default()
         };
         s.game_langs.insert(0x5553_08CD, XboxLanguage::Spanish);
@@ -2931,6 +2932,11 @@ mod tests {
         s.camera = CameraMode::Kinect;
         let kinect_args = s.run_args(true, XboxLanguage::Spanish);
         assert!(kinect_args.contains(&"--camera-index".to_string()));
+        // The pause pose is on unless it was turned off, also in an older settings file.
+        assert!(kinect_args.contains(&"--no-pause-pose".to_string()));
+        s.pause_pose = Settings::parse("camera=kinect\n").pause_pose;
+        let pose_args = s.run_args(true, XboxLanguage::Spanish);
+        assert!(!pose_args.contains(&"--no-pause-pose".to_string()));
         // When the title does NOT support DLC, --dlc must be omitted!
         let no_dlc_args = s.run_args(false, XboxLanguage::English);
         assert!(!no_dlc_args.contains(&"--dlc".to_string()));
